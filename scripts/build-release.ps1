@@ -38,6 +38,13 @@ if (Test-Path $WhisperSrc) {
     Copy-Item (Join-Path $WhisperSrc "*") $WhisperDst -Recurse -Force
 }
 
+# The uninstaller removes files by name, so every shipped file must be on its list
+$Nsi = Get-Content (Join-Path $PSScriptRoot "glide-installer.nsi") -Raw
+foreach ($file in Get-ChildItem $OutDir -Recurse -File -Force) {
+    $rel = $file.FullName.Substring($OutDir.Length + 1)
+    if (-not $Nsi.Contains('Delete "$INSTDIR\' + $rel + '"')) { throw "The uninstaller doesn't remove $rel. Add it to glide-installer.nsi." }
+}
+
 $SignScript = Join-Path $PSScriptRoot "sign-azure.ps1"
 
 # Sign all shipped executables BEFORE creating ZIP & NSIS installer

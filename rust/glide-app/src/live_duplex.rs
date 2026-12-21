@@ -65,6 +65,8 @@ struct Session {
     transcripts: HashMap<String, (bool, String)>,
     /// Results that finished while the connection was being replaced.
     results: Vec<Value>,
+    /// The newest picture that hasn't been sent.
+    picture: Option<String>,
     rx_in: mpsc::UnboundedReceiver<LiveClientInput>,
     tx_out: mpsc::UnboundedSender<LiveServerEvent>,
 }
@@ -86,6 +88,7 @@ pub fn spawn(
         id: None,
         transcripts: HashMap::new(),
         results: Vec::new(),
+        picture: None,
         rx_in,
         tx_out,
     };
@@ -211,19 +214,11 @@ impl Session {
                         }
                         Ok(())
                     }
-                    // Google drops anything faster than one picture a second.
+                    // The newest one waits for its turn below. A screen that
+                    // doesn't change is never sent again.
                     Some(LiveClientInput::VideoJpegB64(b64)) => {
-                        let due = last_picture.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-                        if ready && due {
-                            last_picture = Some(Instant::now());
-                            send(&mut write, &json!({
-                                "event_type": "input.video.append",
-                                "mime_type": "image/jpeg",
-                                "data": b64
-                            })).await
-                        } else {
-                            Ok(())
-                        }
+                        self.picture = Some(b64);
+                        Ok(())
                     }
                     Some(LiveClientInput::ToolResponse { id, result }) => {
                         let msg = json!({
@@ -249,6 +244,20 @@ impl Session {
                             return End::Closed("Gemini Live didn’t answer. Try again.".into());
                         }
                         continue;
+                    }
+                    // Google drops anything faster than one picture a second.
+                    if last_picture.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                        if let Some(b64) = self.picture.take() {
+                            last_picture = Some(Instant::now());
+                            let msg = json!({
+                                "event_type": "input.video.append",
+                                "mime_type": "image/jpeg",
+                                "data": b64
+                            });
+                            if send(&mut write, &msg).await.is_err() {
+                                return End::Closed(live_close_message(None, ""));
+                            }
+                        }
                     }
                     let whole = sound.len() - sound.len() % CHUNK;
                     quiet_ticks = if whole > 0 { 0 } else { quiet_ticks + 1 };
@@ -558,14 +567,18 @@ mod tests {
         let (google, url) = Google::start().await;
         let (tx, mut rx) = client(url);
         let (mut ws, _) = google.accept().await;
+        tx.send(LiveClientInput::VideoJpegB64("early".into())).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
         say(&mut ws, json!({"event_type": "interaction.created", "interaction_id": "i1"})).await;
         assert!(matches!(next(&mut rx).await, LiveServerEvent::Ready));
+        assert_eq!(receive_type(&mut ws, "input.video.append").await["data"], "early");
         for i in 0..4 {
             tx.send(LiveClientInput::VideoJpegB64(format!("picture{i}"))).unwrap();
         }
         tx.send(LiveClientInput::Text("typed".into())).unwrap();
         let (mut silent, mut pictures) = (0, Vec::new());
-        while silent < 5 {
+        // Well over a second of silence.
+        while silent < 15 {
             let v = receive(&mut ws).await;
             match v["event_type"].as_str().unwrap() {
                 "input.audio.append" => {
@@ -576,7 +589,8 @@ mod tests {
                 other => panic!("unexpected {other}"),
             }
         }
-        assert_eq!(pictures, ["picture0"]);
+        // What the screen looks like now always gets there.
+        assert_eq!(pictures, ["picture3"]);
         // A long desktop action must not be followed by old sound.
         for _ in 0..200 {
             tx.send(LiveClientInput::AudioPcm16k(vec![1; 640])).unwrap();

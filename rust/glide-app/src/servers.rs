@@ -2,7 +2,7 @@
 //! - `glide-uia.exe` (pure-Rust Win32 COM UI Automation helper)
 //! - `whisper-server.exe` / `whisper-server-compat.exe` (local offline STT)
 //!
-//! Security invariants (`SECURITY.md`):
+//! Security invariants (see “Helper processes” in CLAUDE.md):
 //! - Loopback-only (`127.0.0.1:<random>`) with random 16-byte secret URL prefix for Whisper.
 //! - Strip all `*_API_KEY` / `OPENAI_*` / `GEMINI_*` / `ANTHROPIC_*` env vars from child processes.
 //! - `CREATE_NO_WINDOW` so child servers never flash console windows.
@@ -489,11 +489,23 @@ struct RawUiaView {
 #[derive(Debug, Deserialize)]
 struct RawUiaFollowReply {
     #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
     focus: Option<RawUiaFocus>,
     #[serde(default)]
     view: Option<RawUiaView>,
     #[serde(default)]
     invoked: Option<bool>,
+}
+
+/// Read the helper's answer to question `id`, and nothing else.
+fn read_reply(line: &str, id: u64) -> Result<RawUiaFollowReply, String> {
+    let reply: RawUiaFollowReply =
+        serde_json::from_str(line.trim()).map_err(|e| format!("UIA JSON parse error: {e}"))?;
+    if reply.id != Some(id) {
+        return Err("UIA helper answered another question.".to_string());
+    }
+    Ok(reply)
 }
 
 pub struct UiaClient {
@@ -554,28 +566,40 @@ impl UiaClient {
         Ok(())
     }
 
-    async fn send_follow(&mut self, payload: serde_json::Value) -> Result<RawUiaFollowReply, String> {
+    /// Ask the helper one question. After any failure the helper is stopped, so
+    /// a late answer can never be taken for the answer to the next question.
+    async fn send_follow(&mut self, mut payload: serde_json::Value) -> Result<RawUiaFollowReply, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        payload["id"] = id.into();
         self.ensure_started().await?;
-        let line = format!("{}\n", serde_json::to_string(&payload).unwrap_or_default());
-        if let Some(ref mut stdin) = self.stdin {
-            stdin
-                .write_all(line.as_bytes())
-                .await
-                .map_err(|e| format!("UIA write failed: {e}"))?;
-            stdin.flush().await.map_err(|e| format!("UIA flush failed: {e}"))?;
+        let reply = self.ask(&payload, id).await;
+        if reply.is_err() {
+            self.stop().await;
         }
+        reply
+    }
+
+    async fn ask(&mut self, payload: &serde_json::Value, id: u64) -> Result<RawUiaFollowReply, String> {
+        let (Some(stdin), Some(reader)) = (&mut self.stdin, &mut self.stdout) else {
+            return Err("UIA helper isn’t running.".to_string());
+        };
+        let line = format!("{payload}\n");
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("UIA write failed: {e}"))?;
+        stdin.flush().await.map_err(|e| format!("UIA flush failed: {e}"))?;
         let mut out = String::new();
-        if let Some(ref mut reader) = self.stdout {
-            let n = tokio::time::timeout(std::time::Duration::from_secs(3), reader.read_line(&mut out))
-                .await
-                .map_err(|_| "UIA helper timed out.".to_string())?
-                .map_err(|e| format!("UIA read failed: {e}"))?;
-            if n == 0 {
-                self.stop().await;
-                return Err("UIA helper closed stream.".to_string());
-            }
+        // The helper itself may use 3 seconds to list the controls of a large page.
+        let n = tokio::time::timeout(std::time::Duration::from_secs(4), reader.read_line(&mut out))
+            .await
+            .map_err(|_| "UIA helper timed out.".to_string())?
+            .map_err(|e| format!("UIA read failed: {e}"))?;
+        if n == 0 {
+            return Err("UIA helper closed stream.".to_string());
         }
-        serde_json::from_str(out.trim()).map_err(|e| format!("UIA JSON parse error: {e}"))
+        read_reply(&out, id)
     }
 
     fn normalize_box(p: &RawUiaPlace, mon: glide_core::system::MonitorRect) -> glide_core::bounds::BoxRect {
@@ -614,12 +638,9 @@ impl UiaClient {
         &mut self,
         mon: glide_core::system::MonitorRect,
     ) -> Result<Option<glide_core::bounds::FocusSnapshot>, String> {
-        let id = self.next_id;
-        self.next_id += 1;
         let reply = self
             .send_follow(serde_json::json!({
                 "follow": true,
-                "id": id,
                 "self": std::process::id(),
             }))
             .await?;
@@ -638,12 +659,9 @@ impl UiaClient {
         &mut self,
         mon: glide_core::system::MonitorRect,
     ) -> Result<(String, Vec<UiaControlItem>), String> {
-        let id = self.next_id;
-        self.next_id += 1;
         let reply = self
             .send_follow(serde_json::json!({
                 "follow": true,
-                "id": id,
                 "self": std::process::id(),
                 "named": true,
             }))
@@ -671,12 +689,9 @@ impl UiaClient {
         if window_id.is_empty() {
             return Ok(None);
         }
-        let id = self.next_id;
-        self.next_id += 1;
         let reply = self
             .send_follow(serde_json::json!({
                 "follow": true,
-                "id": id,
                 "self": std::process::id(),
                 "window": window_id,
                 "x": px_x,
@@ -700,12 +715,9 @@ impl UiaClient {
         if window_id.is_empty() || control_id.is_empty() {
             return Ok(false);
         }
-        let id = self.next_id;
-        self.next_id += 1;
         let reply = self
             .send_follow(serde_json::json!({
                 "follow": true,
-                "id": id,
                 "self": std::process::id(),
                 "window": window_id,
                 "x": px_x,
@@ -723,5 +735,19 @@ impl UiaClient {
         if let Some(mut ch) = self.child.take() {
             let _ = ch.kill().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_to_another_question_is_refused() {
+        let line = r#"{"id":7,"focus":null,"view":{"window":"w","controls":[{"id":"a","name":"Home"}]}}"#;
+        assert!(read_reply(line, 7).unwrap().view.is_some());
+        assert!(read_reply(line, 8).is_err());
+        assert!(read_reply(r#"{"id":null,"focus":null}"#, 8).is_err());
+        assert!(read_reply("", 1).is_err());
     }
 }

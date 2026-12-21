@@ -73,6 +73,32 @@ enum ActiveView {
 struct PendingApproval {
     prompt: ApprovalPrompt,
     shown_at: Instant,
+    /// Every word has been on screen, so it can be allowed (ASK-9).
+    read: bool,
+}
+
+impl PendingApproval {
+    /// What will be done, one step to a line.
+    fn detail(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        if !self.prompt.reason.is_empty() {
+            lines.push(self.prompt.reason.clone());
+        }
+        lines.extend(self.prompt.items.iter().map(|i| match &i.cost_tag {
+            Some(tag) => format!("{} [{tag}]", i.summary),
+            None => i.summary.clone(),
+        }));
+        lines.join("\n")
+    }
+}
+
+/// How high the text of a question may be. Longer text scrolls.
+fn approval_text_height(detail: &str) -> f32 {
+    let lines: usize = detail
+        .lines()
+        .map(|l| l.chars().count().div_ceil(48).max(1))
+        .sum();
+    lines.clamp(1, 9) as f32 * 20.0
 }
 
 fn parse_hotkey(spec: &str) -> HotKey {
@@ -97,6 +123,8 @@ struct GlideApp {
 
     own_hwnd: u64,
     visible: bool,
+    /// The window to go back to once a hidden Glide has come up with a question.
+    give_focus_back: Option<u64>,
     current_size: egui::Vec2,
     _tray: Option<TrayIcon>,
     tray_show_id: Option<MenuId>,
@@ -222,6 +250,11 @@ impl GlideApp {
         let monitors = glide_core::system::enum_monitors();
         let selected_screen = cfg.screen_index.min(monitors.len().saturating_sub(1));
         let mic_devices = audio_io::list_input_devices();
+        let load_note = cfg.load_note.clone();
+        let initial_view = match initial_view {
+            ActiveView::Bar if load_note.is_some() => ActiveView::Reply,
+            view => view,
+        };
 
         Self {
             draft_cfg: cfg.clone(),
@@ -232,6 +265,7 @@ impl GlideApp {
             ui_rx,
             own_hwnd,
             visible: true,
+            give_focus_back: None,
             current_size: init_size,
             _tray: tray,
             tray_show_id,
@@ -252,7 +286,7 @@ impl GlideApp {
             mic_devices,
             view: initial_view,
             reply_text: String::new(),
-            error_text: None,
+            error_text: load_note,
             verify_status: None,
             all_models: None,
             model_search: String::new(),
@@ -296,7 +330,7 @@ impl GlideApp {
         }
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.ui_rx.try_recv() {
             match ev {
                 UiEvent::Status { text, wave } => {
@@ -333,8 +367,15 @@ impl GlideApp {
                     self.pending_approval = Some(PendingApproval {
                         prompt,
                         shown_at: Instant::now(),
+                        read: false,
                     });
                     self.view = ActiveView::Approval;
+                    // A question nobody can see would only count as a no.
+                    if !self.visible {
+                        self.visible = true;
+                        self.give_focus_back = Some(glide_core::system::active_window());
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    }
                 }
                 UiEvent::MicState(on) => {
                     self.mic_active = on;
@@ -350,6 +391,13 @@ impl GlideApp {
                     self.numbers_count = count;
                 }
                 UiEvent::MonitorsUpdated(mons, idx) => {
+                    // Saved settings carry the screen too. With the chosen one
+                    // unplugged, the choice stays for when it's back.
+                    let last = mons.len().saturating_sub(1);
+                    if self.cfg.screen_index.min(last) != idx {
+                        self.cfg.screen_index = idx;
+                        self.draft_cfg.screen_index = idx;
+                    }
                     self.monitors = mons;
                     self.selected_screen = idx;
                 }
@@ -487,6 +535,9 @@ impl GlideApp {
     }
 
     fn desired_size(&self) -> egui::Vec2 {
+        if let (ActiveView::Approval, Some(pending)) = (self.view, &self.pending_approval) {
+            return vec2(BAR_SHEET_W, 188.0 + approval_text_height(&pending.detail()));
+        }
         compute_window_size(
             self.view,
             self.mic_active,
@@ -754,12 +805,19 @@ impl GlideApp {
             return;
         }
         let settled = elapsed >= Duration::from_millis(APPROVAL_SETTLE_MS);
+        let read = pending.read;
+        // Someone pressed Stop in the meantime.
+        if pending.prompt.reply.is_closed() {
+            self.resolve_approval(false);
+            return;
+        }
 
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.resolve_approval(false);
             return;
         }
         if settled
+            && read
             && ui.input(|i| {
                 i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Enter)
             })
@@ -769,25 +827,8 @@ impl GlideApp {
         }
 
         let title = pending.prompt.title.clone();
-        let detail = if !pending.prompt.items.is_empty() {
-            let items_str = pending
-                .prompt
-                .items
-                .iter()
-                .map(|i| match &i.cost_tag {
-                    Some(tag) => format!("{} [{tag}]", i.summary),
-                    None => i.summary.clone(),
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
-            if pending.prompt.reason.is_empty() {
-                items_str
-            } else {
-                format!("{} — {}", pending.prompt.reason, items_str)
-            }
-        } else {
-            pending.prompt.reason.clone()
-        };
+        let detail = pending.detail();
+        let scroll_id = pending.shown_at;
 
         self.draw_bar_header(ui, ctx, true);
         let y = ui.cursor().top();
@@ -797,6 +838,7 @@ impl GlideApp {
         );
 
         let mut decision: Option<bool> = None;
+        let mut at_end = false;
 
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(16, 14))
@@ -807,14 +849,27 @@ impl GlideApp {
                         .font(font_semibold(17.5)),
                 );
                 ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&detail)
-                            .color(TEXT_2)
-                            .font(font_regular(14.0)),
-                    )
-                    .wrap(),
-                );
+                let page_down = ui.input(|i| {
+                    i.key_pressed(egui::Key::PageDown) || i.key_pressed(egui::Key::ArrowDown)
+                });
+                let text = egui::ScrollArea::vertical()
+                    .id_salt(scroll_id)
+                    .max_height(approval_text_height(&detail))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if page_down {
+                            ui.scroll_with_delta(vec2(0.0, -60.0));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&detail)
+                                    .color(TEXT_2)
+                                    .font(font_regular(14.0)),
+                            )
+                            .wrap(),
+                        );
+                    });
+                at_end = text.state.offset.y + text.inner_rect.height() >= text.content_size.y - 2.0;
                 ui.add_space(14.0);
 
                 // Side-by-side equal buttons matching `ask-pay.jpg`
@@ -825,7 +880,7 @@ impl GlideApp {
                     }
                     ui.add_space(2.0);
                     let allow_label = if settled { "Allow" } else { "Wait…" };
-                    if primary_button(ui, allow_label, vec2(btn_w, 38.0), settled).clicked() {
+                    if primary_button(ui, allow_label, vec2(btn_w, 38.0), settled && read).clicked() {
                         decision = Some(true);
                     }
                 });
@@ -833,7 +888,8 @@ impl GlideApp {
                 ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(format!(
-                        "Click Allow to continue. Denies automatically in {:.0}s.",
+                        "{} Denies automatically in {:.0}s.",
+                        if read { "Click Allow to continue." } else { "Scroll to the end first." },
                         remaining.ceil()
                     ))
                     .color(TEXT_2)
@@ -841,6 +897,9 @@ impl GlideApp {
                 );
             });
 
+        if let Some(p) = self.pending_approval.as_mut() {
+            p.read |= at_end;
+        }
         if let Some(allow) = decision {
             self.resolve_approval(allow);
         }
@@ -1528,7 +1587,7 @@ impl GlideApp {
                         if primary_button(ui, "Save", vec2(110.0, 36.0), true).clicked()
                             && self.keep_typed_key()
                         {
-                            // Per PRODUCT.md AI-6 & SECURITY.md: switching AI resets "Never" back to "Only when it matters"
+                            // AI-6: switching AI resets "Never" back to "Only when it matters"
                             // and turns off "Share button names".
                             if self.draft_cfg.provider != self.cfg.provider {
                                 if self.draft_cfg.review == ReviewMode::Never {
@@ -2155,6 +2214,8 @@ impl GlideApp {
                     if radio_choice_row(ui, self.selected_screen == i, &title, &sub, None).clicked()
                     {
                         self.selected_screen = i;
+                        self.cfg.screen_index = i;
+                        self.draft_cfg.screen_index = i;
                         let _ = self.runtime.cmd_tx.send(AppCommand::SelectScreen(i));
                     }
                 }
@@ -2689,8 +2750,12 @@ impl GlideApp {
 
 impl eframe::App for GlideApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The window has come up since the last frame. Whoever was typing goes on.
+        if let Some(hwnd) = self.give_focus_back.take() {
+            glide_core::system::focus_window(hwnd);
+        }
         self.track_target_window();
-        self.drain_events();
+        self.drain_events(ctx);
         self.poll_system_events(ctx);
         self.sync_window_geometry(ctx);
 
@@ -2930,6 +2995,14 @@ fn compute_window_size(
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    #[test]
+    fn a_long_question_gets_more_room_and_then_scrolls() {
+        assert_eq!(approval_text_height("Click at (1, 2)"), 20.0);
+        assert_eq!(approval_text_height("In Mail\nPress keys: Enter"), 40.0);
+        assert_eq!(approval_text_height(&"ö".repeat(100)), 60.0);
+        assert_eq!(approval_text_height(&"a\n".repeat(5000)), 180.0);
+    }
 
     #[test]
     fn bar_size_is_stable_and_never_oscillates_on_hover() {

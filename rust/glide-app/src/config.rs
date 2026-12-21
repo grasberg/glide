@@ -88,7 +88,7 @@ impl Provider {
 }
 
 /// Whose key this looks like, when that clearly isn't `provider`. A key may only
-/// be sent to the company it belongs to (PRODUCT.md AI-3). Unknown shapes pass.
+/// be sent to the company it belongs to (AI-3). Unknown shapes pass.
 fn foreign_key_owner(provider: Provider, key: &str) -> Option<&'static str> {
     let (owner, name) = if key.starts_with("AIza") || key.starts_with("AQ.") {
         (Some(Provider::Gemini), "Google Gemini")
@@ -123,6 +123,34 @@ fn drop_old_provider(saved: &mut serde_json::Value) -> Option<String> {
     }
     let known = OLD_PROVIDERS.iter().find(|(old, _)| *old == id);
     Some(known.map_or("the AI you used", |(_, name)| name).to_string())
+}
+
+/// Every saved setting that can be read. One that can't gets its default and
+/// doesn't take the others with it.
+fn readable_settings(saved: serde_json::Value) -> AppConfig {
+    let serde_json::Value::Object(mut saved) = saved else {
+        return AppConfig::default();
+    };
+    if let Some(keys) = saved.get_mut("encrypted_keys").and_then(|k| k.as_object_mut()) {
+        keys.retain(|_, key| key.is_string());
+    }
+    saved.retain(|name, value| {
+        let alone = serde_json::json!({ name: value });
+        serde_json::from_value::<AppConfig>(alone).is_ok()
+    });
+    serde_json::from_value(saved.into()).unwrap_or_default()
+}
+
+/// Keep the settings file as it is, and say so. Keys in it stay encrypted.
+fn keep_unread_copy(path: &std::path::Path) -> String {
+    let copy = path.with_extension("unread.json");
+    match fs::copy(path, &copy) {
+        Ok(_) => format!(
+            "Some of your settings couldn’t be read, so check Settings. The old file is saved as {}.",
+            copy.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        Err(_) => "Your settings couldn’t be read, so check Settings.".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,13 +298,16 @@ pub struct AppConfig {
     /// An AI this person used that Glide no longer offers. Set until they choose another.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_ai: Option<String>,
+    /// What to tell someone whose saved settings couldn't all be read.
+    #[serde(skip)]
+    pub load_note: Option<String>,
     pub review: ReviewMode,
     /// Opt-in setting (off by default, human-toggleable only in Settings):
     /// disables all approval prompts, focus/pixel/takeover pauses, and app/shell blocks on this PC.
     /// Stop / Esc cancellation, DPAPI key encryption, and process isolation always stay active.
     #[serde(default)]
     pub allow_all: bool,
-    /// Opt-in setting (off by default, per SECURITY.md): share up to 48 sanitized UIA button/link
+    /// Opt-in setting (off by default): share up to 48 sanitized UIA button/link
     /// names and temporary single-use references with the active AI so it can call `click_control`.
     /// Also active automatically when `allow_all` is enabled.
     #[serde(default)]
@@ -442,6 +473,7 @@ impl Default for AppConfig {
             provider: Provider::default(),
             model: Provider::default().default_model().to_string(),
             old_ai: None,
+            load_note: None,
             review: ReviewMode::Matters,
             allow_all: false,
             share_controls: false,
@@ -531,14 +563,28 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &PathBuf) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            let mut cfg = Self::default();
-            cfg.apply_env_defaults();
-            return cfg;
+        let raw = match fs::read(path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                let mut cfg = Self::default();
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    cfg.load_note = Some(keep_unread_copy(path));
+                }
+                cfg.apply_env_defaults();
+                return cfg;
+            }
         };
         let mut saved: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
         let old_ai = drop_old_provider(&mut saved);
-        let mut cfg: Self = serde_json::from_value(saved).unwrap_or_default();
+        let mut unread = !saved.is_object();
+        let mut cfg: Self = serde_json::from_value(saved.clone()).unwrap_or_else(|_| {
+            unread = true;
+            readable_settings(saved)
+        });
+        // Before anything is saved over it.
+        if unread {
+            cfg.load_note = Some(keep_unread_copy(path));
+        }
         if old_ai.is_some() {
             cfg.old_ai = old_ai;
             // The same as when someone switches AI in Settings (AI-6).
@@ -759,6 +805,50 @@ mod tests {
             Some("sk-test-12345")
         );
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn one_unreadable_setting_never_takes_the_others_with_it() {
+        let dir = std::env::temp_dir().join(format!("glide_unread_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (path, copy) = (dir.join("preferences.json"), dir.join("preferences.unread.json"));
+        let mut cfg = AppConfig {
+            setup_done: true,
+            provider: Provider::Claude,
+            instructions: "Kort svar".into(),
+            screen_index: 1,
+            ..Default::default()
+        };
+        cfg.set_api_key(Provider::Claude, "sk-ant-test-12345").unwrap();
+        cfg.save_to(&path).unwrap();
+        assert!(AppConfig::load_from(&path).load_note.is_none());
+        assert!(!copy.exists());
+
+        let mut saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        saved["speech_mode"] = "telepathy".into();
+        saved["review"] = "sometimes".into();
+        saved["allow_all"] = "yes".into();
+        let newer = saved.to_string();
+        fs::write(&path, &newer).unwrap();
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded.provider, Provider::Claude);
+        assert_eq!(loaded.instructions, "Kort svar");
+        assert_eq!(loaded.screen_index, 1);
+        assert_eq!(loaded.api_key(Provider::Claude).as_deref(), Some("sk-ant-test-12345"));
+        assert_eq!(loaded.speech_mode, SpeechMode::LocalWhisper);
+        assert_eq!(loaded.review, ReviewMode::Matters);
+        assert!(!loaded.allow_all && !loaded.needs_setup());
+        assert!(loaded.load_note.is_some_and(|n| n.contains("preferences.unread.json")));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), newer);
+
+        // Half a file, as after a power cut.
+        fs::write(&path, &newer[..newer.len() / 2]).unwrap();
+        let loaded = AppConfig::load_from(&path);
+        assert!(loaded.load_note.is_some() && loaded.needs_setup());
+        assert_eq!(fs::read_to_string(&copy).unwrap(), newer[..newer.len() / 2]);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(AppConfig::load_from(&path).load_note.is_none(), "a first start isn't a problem");
     }
 
     #[test]

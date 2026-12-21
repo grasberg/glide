@@ -97,6 +97,18 @@ fn cost_regexes() -> &'static CostRegexes {
             "купить",
             "zapłać",
             "kup",
+            "betala",
+            "köpa?",
+            "slutför (?:köpet|köp|beställningen|betalningen)",
+            "beställa?",
+            "lägg (?:order|beställning)",
+            "(?:gå )?till kassan",
+            "boka",
+            "reservera",
+            "prenumerera",
+            "donera",
+            "överföra?",
+            "ta ut pengar",
         ];
         let delete_latin = [
             "delete",
@@ -125,6 +137,17 @@ fn cost_regexes() -> &'static CostRegexes {
             "verwijderen",
             "удалить",
             "usuń",
+            "ta bort",
+            "radera",
+            "släng",
+            "kassera",
+            "avinstallera",
+            "rensa (?:allt|alla|historik|historiken|data)",
+            "töm (?:papperskorgen|allt)",
+            "spara inte",
+            "(?:avsluta|inaktivera|stäng) (?:kontot|konto|mitt konto)",
+            "återställ (?:allt|inställningar|inställningarna|enheten|datorn)",
+            "formatera",
         ];
         let send_latin = [
             "send",
@@ -152,8 +175,24 @@ fn cost_regexes() -> &'static CostRegexes {
             "отправить",
             "опубликовать",
             "wyślij",
+            "skicka",
+            "skicka in",
+            "publicera",
+            "lägg upp",
+            "dela",
+            "bjud in",
+            "lämna in",
         ];
-        let move_latin = ["move", "rename", "new folder with selection", "replace"];
+        let move_latin = [
+            "move",
+            "rename",
+            "new folder with selection",
+            "replace",
+            "flytta",
+            "byt namn",
+            "döp om",
+            "ersätt",
+        ];
         let agree_latin = [
             "allow",
             "authori[sz]e",
@@ -164,9 +203,18 @@ fn cost_regexes() -> &'static CostRegexes {
             "deploy",
             "merge",
             "i agree",
+            "tillåt",
+            "godkänn(?:er)?",
+            "auktorisera",
+            "installera",
+            "signera",
+            "skriv under",
+            "underteckna",
         ];
 
-        let mk_pat = |words: &[&str]| format!("(?i)(?:{})", words.join("|"));
+        // The end of the word is part of the pattern, so "install" can't hide "installera".
+        let mk_pat =
+            |words: &[&str]| format!(r"(?i)(?:{})(?:$|[^\p{{L}}\p{{N}}])", words.join("|"));
         let latin_pats = [
             mk_pat(&pay_latin),
             mk_pat(&delete_latin),
@@ -223,7 +271,7 @@ fn cost_regexes() -> &'static CostRegexes {
     })
 }
 
-/// Check if `re` matches `text` at a Unicode letter/number boundary:
+/// Check if `re`, which ends at a Unicode letter/number boundary, also starts at one:
 /// `(?<![\p{L}\p{N}])(?:...)(?![\p{L}\p{N}])`.
 fn matches_word_bounded(re: &Regex, text: &str) -> bool {
     let mut pos = 0;
@@ -235,11 +283,7 @@ fn matches_word_bounded(re: &Regex, text: &str) -> bool {
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_alphanumeric());
-        let after_ok = text[m.end()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if before_ok && after_ok {
+        if before_ok {
             return true;
         }
         // Advance past the start of this rejected match so overlapping matches can still be found.
@@ -638,6 +682,39 @@ mod tests {
         assert_eq!(named_cost("購入"), Some("pay"));
         assert_eq!(named_cost("Löschen"), Some("delete"));
         assert_eq!(named_cost("Send message"), Some("send"));
+        for (name, kind) in [
+            ("Betala", "pay"),
+            ("Betala 129 kr", "pay"),
+            ("Köp nu", "pay"),
+            ("Köpa", "pay"),
+            ("Beställ", "pay"),
+            ("Beställa", "pay"),
+            ("Överföra pengar", "pay"),
+            ("SLUTFÖR KÖP", "pay"),
+            ("Till kassan", "pay"),
+            ("Ta bort", "delete"),
+            ("Radera chatt", "delete"),
+            ("Töm papperskorgen", "delete"),
+            ("Spara inte", "delete"),
+            ("Skicka", "send"),
+            ("Publicera inlägg", "send"),
+            ("Dela", "send"),
+            ("Flytta till…", "move"),
+            ("Byt namn", "move"),
+            ("Godkänn", "agree"),
+            ("Jag godkänner villkoren", "agree"),
+            ("Installera", "agree"),
+            ("Installera nu", "agree"),
+            ("Reservera", "pay"),
+            ("Boka", "pay"),
+            ("Delete", "delete"),
+            ("(Install)", "agree"),
+        ] {
+            assert_eq!(named_cost(name), Some(kind), "{name}");
+        }
+        for name in ["Installation", "Resend", "Köphistorik", "Beställningar", "Betalningar", "Delade filer", "Skickat", "Spara", "Avbryt", "Borttagna"] {
+            assert_eq!(named_cost(name), None, "{name}");
+        }
         assert_eq!(named_cost("Move up"), None);
         assert_eq!(named_cost("Move to folder"), Some("move"));
         assert_eq!(named_cost("I agree"), Some("agree"));
@@ -645,7 +722,7 @@ mod tests {
 
     #[test]
     fn needs_review_matches_original_guard_rules() {
-        // Non-reviewable actions (PRODUCT.md: "Open, scroll, read, point -> No")
+        // Non-reviewable actions (open, scroll, read, point)
         assert!(!needs_review("open", Some("chrome")));
         assert!(!needs_review("scroll", None));
         assert!(!needs_review("move", None));

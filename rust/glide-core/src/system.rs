@@ -613,6 +613,38 @@ pub fn active_window() -> u64 {
     unsafe { GetForegroundWindow() as usize as u64 }
 }
 
+/// The process that owns the window in front, or 0.
+pub fn active_window_pid() -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if !hwnd.is_null() {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+    }
+    pid
+}
+
+const ESCAPE: u16 = 27;
+/// When Glide itself last pressed Escape.
+static OWN_ESCAPE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn note_own_escape() {
+    if let Ok(mut at) = OWN_ESCAPE.lock() {
+        *at = Some(std::time::Instant::now());
+    }
+}
+
+/// True when the person presses Escape in any app. Glide's own Escape doesn't
+/// count. Ask often: a short tap is only remembered until the next question.
+pub fn escape_pressed() -> bool {
+    let pressed = unsafe { GetAsyncKeyState(ESCAPE as i32) } != 0;
+    pressed
+        && OWN_ESCAPE.lock().is_ok_and(|at| {
+            at.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(200))
+        })
+}
+
 pub fn focus_window(hwnd: u64) -> bool {
     if hwnd == 0 {
         return false;
@@ -804,24 +836,54 @@ fn exe_stem_lower(exe: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
-fn window_matches_app(w: &WindowInfo, exe_hint: Option<&str>, app_query: &str) -> bool {
-    let w_stem = exe_stem_lower(&w.exe_name);
-    if let Some(hint) = exe_hint {
-        let h_stem = exe_stem_lower(hint);
-        if !h_stem.is_empty() && w_stem == h_stem {
-            return true;
-        }
-    }
-    let q_norm = crate::app_index::norm_alnum(app_query);
-    if q_norm.len() < 3 {
+/// Windows apps from the Store all run inside this program, so its name says nothing.
+const STORE_APP_HOST: &str = "applicationframehost";
+
+/// True when the window's own program is the one that was asked for.
+fn runs_app(w: &WindowInfo, exe_hint: Option<&str>, app_query: &str) -> bool {
+    let stem = exe_stem_lower(&w.exe_name);
+    if stem.is_empty() {
         return false;
     }
-    let w_compact = crate::app_index::norm_alnum(&w_stem);
-    if !w_compact.is_empty() && w_compact == q_norm {
-        return true;
+    if exe_hint.is_some_and(|h| exe_stem_lower(h) == stem) {
+        return stem != STORE_APP_HOST || title_names_app(w, app_query);
     }
-    let title_compact = crate::app_index::norm_alnum(&w.title);
-    title_compact.contains(&q_norm)
+    let query = crate::app_index::norm_alnum(app_query);
+    query.chars().count() >= 3 && crate::app_index::norm_alnum(&stem) == query
+}
+
+/// True when the title has the app's name as whole words. A browser shows the
+/// title of a page, which can say anything.
+fn title_names_app(w: &WindowInfo, app_query: &str) -> bool {
+    if matches!(
+        exe_stem_lower(&w.exe_name).as_str(),
+        "chrome" | "msedge" | "firefox" | "brave" | "opera" | "vivaldi" | "arc"
+    ) {
+        return false;
+    }
+    let words = |s: &str| -> Vec<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let (title, query) = (words(&w.title), words(app_query));
+    query.concat().chars().count() >= 3 && title.windows(query.len()).any(|part| part == query)
+}
+
+fn matching_window<'a>(
+    wins: &'a [WindowInfo],
+    exe_hint: Option<&str>,
+    app_query: &str,
+) -> Option<&'a WindowInfo> {
+    wins.iter()
+        .find(|w| runs_app(w, exe_hint, app_query))
+        // With a known program, a title that mentions it is some other window.
+        .or_else(|| match exe_hint {
+            Some(_) => None,
+            None => wins.iter().find(|w| title_names_app(w, app_query)),
+        })
 }
 
 /// Find an already-open visible window matching `exe_hint` or `app_query`.
@@ -830,18 +892,7 @@ pub fn find_matching_window(
     app_query: &str,
     self_pid: u32,
 ) -> Option<WindowInfo> {
-    let wins = list_windows(self_pid);
-    // Prefer exact exe match first, then title match
-    if let Some(hint) = exe_hint {
-        let h_stem = exe_stem_lower(hint);
-        if !h_stem.is_empty() {
-            if let Some(w) = wins.iter().find(|w| exe_stem_lower(&w.exe_name) == h_stem) {
-                return Some(w.clone());
-            }
-        }
-    }
-    wins.into_iter()
-        .find(|w| window_matches_app(w, exe_hint, app_query))
+    matching_window(&list_windows(self_pid), exe_hint, app_query).cloned()
 }
 
 /// Poll until a launched app creates a visible top-level window (or foreground switches to a new app).
@@ -861,10 +912,11 @@ pub fn wait_for_app_window(
         }
         let wins = list_windows(self_pid);
         // 1. Brand-new window matching the app/exe hint
-        if let Some(w) = wins
-            .iter()
-            .find(|w| !pre_existing_hwnds.contains(&w.hwnd) && window_matches_app(w, exe_hint, app_query))
-        {
+        // Something just launched, so a title is enough even if a launcher started it.
+        if let Some(w) = wins.iter().find(|w| {
+            !pre_existing_hwnds.contains(&w.hwnd)
+                && (runs_app(w, exe_hint, app_query) || title_names_app(w, app_query))
+        }) {
             return Some(w.clone());
         }
         // 2. Foreground switched to a different non-Glide window after launch
@@ -1175,6 +1227,10 @@ fn send_vk(code: u16, down: bool, unicode: bool) -> Result<(), &'static str> {
 
 pub fn send_chord(chord: &str) -> Result<(), &'static str> {
     let codes = crate::input_guard::windows_chord_codes(chord).ok_or("Unsupported shortcut")?;
+    let escape = codes.contains(&(ESCAPE as i32));
+    if escape {
+        note_own_escape();
+    }
     let mut held = Vec::with_capacity(codes.len());
     let mut press_err = None;
     for c in codes {
@@ -1189,6 +1245,9 @@ pub fn send_chord(chord: &str) -> Result<(), &'static str> {
         if let Err(e) = send_vk(c, false, false) {
             release_err = release_err.or(Some(e));
         }
+    }
+    if escape {
+        note_own_escape();
     }
     if let Some(e) = press_err.or(release_err) {
         return Err(e);
@@ -1622,7 +1681,39 @@ fn _keep_jpeg_types(_: Option<(Encoder<Vec<u8>>, ColorType)>) {}
 
 #[cfg(test)]
 mod tests {
-    use super::is_safe_https_url;
+    use super::{is_safe_https_url, matching_window, WindowInfo};
+
+    fn window(hwnd: u64, exe: &str, title: &str) -> WindowInfo {
+        WindowInfo {
+            hwnd,
+            pid: 1,
+            exe_name: exe.into(),
+            title: title.into(),
+            minimized: false,
+            monitor_index: 0,
+        }
+    }
+
+    #[test]
+    fn opening_an_app_never_picks_a_window_that_only_mentions_it() {
+        let wins = [
+            window(1, "chrome.exe", "Password manager - Google Chrome"),
+            window(2, "obsidian.exe", "Knowledge base"),
+            window(3, "ApplicationFrameHost.exe", "Settings"),
+            window(4, "chrome.exe", "Photoshop tutorial"),
+            window(5, "Photoshop.exe", "Untitled-1 @ 100 %"),
+            window(6, "launcher.exe", "Affinity Designer 2"),
+        ];
+        let pick = |hint, name| matching_window(&wins, hint, name).map(|w| w.hwnd);
+        assert_eq!(pick(Some("WINWORD.EXE"), "word"), None);
+        assert_eq!(pick(Some("msedge.exe"), "edge"), None);
+        assert_eq!(pick(Some("ApplicationFrameHost.exe"), "calculator"), None);
+        assert_eq!(pick(None, "word"), None);
+        assert_eq!(pick(None, "photoshop"), Some(5));
+        assert_eq!(pick(None, "affinity designer"), Some(6));
+        assert_eq!(pick(Some("chrome.exe"), "chrome"), Some(1));
+        assert_eq!(pick(None, ""), None);
+    }
 
     #[test]
     fn safe_https_url_validation() {

@@ -1,4 +1,4 @@
-//! Pixel-faithful Glide visual design system — matching `DESIGN.md`, `design/tokens.json`,
+//! Pixel-faithful Glide visual design system — matching `design/tokens.json`,
 //! `assets/icon.svg`, and `design/screens/*.jpg`.
 //!
 //! Uses native Windows `Segoe UI` & `Segoe UI Semibold` fonts, flat sea-ink surfaces,
@@ -111,7 +111,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.button_padding = vec2(12.0, 7.0);
     style.spacing.interact_size.y = 30.0;
 
-    // Exact type scale from DESIGN.md
+    // Type scale
     style.text_styles.insert(TextStyle::Small, font_regular(13.0));
     style.text_styles.insert(TextStyle::Body, font_regular(14.5));
     style.text_styles.insert(TextStyle::Button, font_semibold(14.0));
@@ -182,7 +182,7 @@ pub enum WaveMode {
 }
 
 // ============================================================================
-// Crisp Vector Icons (matching assets/icon.svg and DESIGN.md 24px / 1.8px grid)
+// Crisp Vector Icons (matching assets/icon.svg, on a 24px / 1.8px grid)
 // ============================================================================
 
 /// Draw the exact Glide sailboat logo (`assets/icon.svg`) inside `rect`.

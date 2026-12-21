@@ -102,7 +102,26 @@ Section "Uninstall"
 
   Delete "$DESKTOP\Glide.lnk"
   RMDir /r "$SMPROGRAMS\Glide"
-  RMDir /r "$INSTDIR"
+
+  ; Only what Glide installed. People can choose any folder, also one with
+  ; other things in it. Keep this list in step with build-release.ps1.
+  ; Without /r, RMDir only removes a folder that is empty.
+  Delete "$INSTDIR\Glide.exe"
+  Delete "$INSTDIR\glide-uia.exe"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\whisper\.build"
+  Delete "$INSTDIR\whisper\LICENSE"
+  Delete "$INSTDIR\whisper\ggml-base-q5_1.bin"
+  Delete "$INSTDIR\whisper\whisper-server.exe"
+  Delete "$INSTDIR\whisper\whisper-server-compat.exe"
+  RMDir "$INSTDIR\whisper"
+  ; Up to 2.0.16
+  Delete "$INSTDIR\llama\.build"
+  Delete "$INSTDIR\llama\LICENSE"
+  Delete "$INSTDIR\llama\llama-server.exe"
+  RMDir "$INSTDIR\llama"
+  Delete "$INSTDIR\Uninstall Glide.exe"
+  RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Glide"
 SectionEnd

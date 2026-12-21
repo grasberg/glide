@@ -422,7 +422,7 @@ fn openai_responses_body(model: &str, system_prompt: &str, history: &[ChatMessag
         "tools": [tool],
         "tool_choice": "auto",
         "stream": true,
-        // Ask OpenAI not to keep the reply. See SECURITY.md.
+        // Ask OpenAI not to keep the reply.
         "store": false
     });
     // Older models refuse this. The newer ones think longer without it.
@@ -764,7 +764,7 @@ fn chat_body(model: &str, system_prompt: &str, history: &[ChatMessage], grid: Gr
 }
 
 /// Every step in a call to `desktop`, or nothing when any of them can’t be read.
-/// Leaving one out would run only part of the group. See RUN-2 in PRODUCT.md.
+/// Leaving one out would run only part of the group. See RUN-2 in CLAUDE.md.
 fn read_steps(args: &Value) -> Option<Vec<Step>> {
     let steps = Vec::<Step>::deserialize(args.get("steps")?).ok()?;
     (!steps.is_empty()).then_some(steps)
@@ -797,10 +797,9 @@ fn extract_error_message(body: &str) -> String {
         }
     }
     let trimmed = body.trim();
-    if trimmed.len() > 220 {
-        format!("{}…", &trimmed[..220])
-    } else {
-        trimmed.to_string()
+    match trimmed.char_indices().nth(220) {
+        Some((end, _)) => format!("{}…", &trimmed[..end]),
+        None => trimmed.to_string(),
     }
 }
 
@@ -1056,9 +1055,11 @@ fn spawn_live_session(
             return;
         }
 
-        // Google asks clients to send nothing until `setupComplete`. Sound and
-        // pictures from before that are dropped, and typed text waits.
+        // Google asks clients to send nothing until `setupComplete`. Sound from
+        // before that is dropped. Typed text and the newest picture wait, since
+        // a screen that doesn't change is never sent again.
         let mut ready = false;
+        let mut waiting_picture: Option<String> = None;
         let mut waiting_text: Vec<String> = Vec::new();
         loop {
             tokio::select! {
@@ -1070,6 +1071,10 @@ fn spawn_live_session(
                         }
                         Some(LiveClientInput::Text(text)) if !ready => {
                             waiting_text.push(text);
+                            continue;
+                        }
+                        Some(LiveClientInput::VideoJpegB64(b64)) if !ready => {
+                            waiting_picture = Some(b64);
                             continue;
                         }
                         Some(_) if !ready => continue,
@@ -1122,6 +1127,10 @@ fn spawn_live_session(
                         _ => {}
                     }
                     if ready {
+                        if let Some(b64) = waiting_picture.take() {
+                            let msg = live_media_message("video", "image/jpeg", &b64).to_string();
+                            let _ = write.send(WsMessage::Text(msg.into())).await;
+                        }
                         // A failed send shows up as a close on the next read.
                         for text in waiting_text.drain(..) {
                             let msg = live_text_message(&text).to_string();
@@ -1391,6 +1400,9 @@ mod live_tests {
         let (tx, mut rx) = session(url);
         tx.send(LiveClientInput::AudioPcm16k(b"early".to_vec())).unwrap();
         tx.send(LiveClientInput::Text("typed early".into())).unwrap();
+        for picture in ["old picture", "new picture"] {
+            tx.send(LiveClientInput::VideoJpegB64(picture.into())).unwrap();
+        }
         assert!(matches!(next(&mut rx).await, LiveServerEvent::Ready));
         tx.send(LiveClientInput::AudioPcm16k(b"later".to_vec())).unwrap();
         tx.send(LiveClientInput::Stop).unwrap();
@@ -1399,9 +1411,20 @@ mod live_tests {
             .unwrap()
             .unwrap();
         assert_eq!(got[0]["setup"]["model"], "models/gemini-live-1");
-        assert_eq!(got[1]["realtimeInput"]["text"], "typed early");
-        assert_eq!(got[2]["realtimeInput"]["audio"]["data"], STANDARD.encode(b"later"));
-        assert_eq!(got.len(), 3, "early sound is dropped: {got:?}");
+        assert_eq!(got[1]["realtimeInput"]["video"]["data"], "new picture");
+        assert_eq!(got[2]["realtimeInput"]["text"], "typed early");
+        assert_eq!(got[3]["realtimeInput"]["audio"]["data"], STANDARD.encode(b"later"));
+        assert_eq!(got.len(), 4, "early sound is dropped: {got:?}");
+    }
+
+    #[test]
+    fn a_long_error_page_is_cut_between_letters() {
+        for page in ["ö".repeat(400), format!("a{}", "ö".repeat(400)), "日本".repeat(300)] {
+            let cut = extract_error_message(&page);
+            assert_eq!(cut.chars().count(), 221, "{cut}");
+            assert!(cut.ends_with('…'));
+        }
+        assert_eq!(extract_error_message(" Fel på vägen "), "Fel på vägen");
     }
 
     #[test]
