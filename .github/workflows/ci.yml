@@ -1,0 +1,57 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    name: Desktop · Windows (Pure Rust)
+    timeout-minutes: 25
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Lint workspace with Clippy
+        shell: pwsh
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust unit and security tests
+        shell: pwsh
+        working-directory: rust
+        run: cargo test --workspace
+
+      - name: Build pure-Rust release binaries
+        shell: pwsh
+        working-directory: rust
+        run: cargo build --release --workspace
+
+      - name: Run headless Glide self-check (--check)
+        shell: pwsh
+        run: |
+          $tmp = New-TemporaryFile
+          $p = Start-Process -FilePath ".\rust\target\release\Glide.exe" -ArgumentList "--check" -PassThru -Wait -RedirectStandardOutput $tmp.FullName
+          Get-Content $tmp.FullName
+          Remove-Item $tmp.FullName -Force
+          if ($p.ExitCode -ne 0) { throw "Glide.exe --check failed with code $($p.ExitCode)" }
+
+      - name: Package portable Windows release
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1

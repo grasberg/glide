@@ -1,0 +1,42 @@
+name: Verify release downloads
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, e.g. v2.0.1
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify Windows release checksums and self-check
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Expected vMAJOR.MINOR.PATCH" }
+          $ver = $env:TAG.Substring(1)
+          $zip = "Glide-$ver-win-x64.zip"
+          $base = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:TAG"
+          Set-Location $env:RUNNER_TEMP
+          Invoke-WebRequest "$base/SHA256SUMS" -OutFile "SHA256SUMS"
+          Invoke-WebRequest "$base/$zip" -OutFile $zip
+          $sums = Get-Content -LiteralPath SHA256SUMS
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower()
+          if ("$hash  $zip" -notin $sums) { throw "SHA-256 mismatch for $zip" }
+          $portable = Join-Path $env:RUNNER_TEMP "portable"
+          Expand-Archive -LiteralPath $zip -DestinationPath $portable -Force
+          $tmp = New-TemporaryFile
+          $p = Start-Process -FilePath (Join-Path $portable "Glide.exe") -ArgumentList "--check" -PassThru -Wait -RedirectStandardOutput $tmp.FullName
+          Get-Content $tmp.FullName
+          Remove-Item $tmp.FullName -Force
+          if ($p.ExitCode -ne 0) { throw "Packaged Glide.exe --check failed with code $($p.ExitCode)" }

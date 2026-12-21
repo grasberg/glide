@@ -1,0 +1,63 @@
+# Glide
+
+**Pure-Rust Windows desktop assistant — zero Electron, zero Node.js, zero WebView2.**
+
+*Ren Rust-desktopassistent för Windows — röst- och kommandostyrning över flera skärmar med lokal Whisper, Windows UI Automation, klickgenomsläppliga skärmöverlägg och fritt val av AI-modell (Gemini Live, OpenAI, DeepSeek, OpenRouter, Ollama & lokal llama-server).*
+
+---
+
+## Key Features
+
+- **100 % Native Rust GUI (`eframe` / `egui` + Win32):** ~8,3 MB executable, instant startup, native Windows system tray (`tray-icon`), customizable global hotkey (`Ctrl+Space` / `Alt+Space` / `Ctrl+Shift+Space`), and automatic `WDA_EXCLUDEFROMCAPTURE` screenshot exclusion.
+- **Full-Duplex Voice & Local Offline Speech:**
+  - **Local Whisper (`whisper-server.exe`)** over loopback with random secret URL prefix and pure-Rust WASAPI (`cpal`) capture + energy VAD.
+  - **Gemini Live API (WebSocket):** Real-time audio + 1 fps screen video with 5 ms anti-pop barge-in interruption.
+- **Selectable AI Providers:** Google Gemini, OpenAI, DeepSeek, OpenRouter, TrustedRouter, Vercel AI Gateway, Custom OpenAI-compatible gateways, Ollama, or on-device GGUF models (`llama-server.exe` with native Windows file picker).
+- **Transparent Click-Through Win32 Overlays:**
+  - Numbered UI Automation controls (`"Visa nummer"` / `"Show numbers"` → `"Klicka 7"` / `"Click 7"`) powered by `glide-uia.exe` (pure-Rust COM `IUIAutomation`).
+  - Visual screen annotations (`label`, `box`, `line`) and active-monitor border.
+- **Instant Swedish & English Local Commands (zero AI latency):**
+  - Open apps & folders: `"Öppna anteckningar"`, `"Öppna miniräknaren"`, `"Open Calculator"`, `"Open Downloads"`
+  - Scroll & shortcuts: `"Skrolla ner"`, `"Kopiera"`, `"Klistra in"`, `"Ny flik"`, `"Scroll down"`
+  - Multi-monitor switching: `"Skärm 2"`, `"Byt skärm"`, `"Switch to screen 2"`
+  - Diagnostics: `"Kolla min dator"` / `"Check my computer"`
+- **Safety & Privacy First:**
+  - Full batch validation before the first desktop action (`glide_core::validate::validate_steps`)
+  - UIA target probing (`glide-uia.exe`) + 15-language risk classification (`classify_cost`)
+  - Human-in-the-loop approval sheet with BiDi/control-char revelation (`visible()`), 400 ms click settle guard, and 24 s timeout-means-no
+  - Pre-input focus-field (`guard_key_area`), pixel-patch (`patch_matches_data_url`), scroll-verification (`scroll_check_data_url`), and takeover checks
+  - Windows DPAPI encrypted API keys in `%APPDATA%\Glide\preferences.json`, stripped from all child environments
+
+---
+
+## Development & Building (Windows)
+
+Requires **Rust 1.80+** (`cargo` / `rustc` MSVC toolchain) on Windows 10/11 (x64).
+
+```powershell
+cd rust
+cargo test --workspace                                   # Run all Rust unit & security tests
+cargo clippy --workspace --all-targets -- -D warnings    # Lint check
+cargo run -p glide-app                                   # Run Glide from source
+```
+
+Build and package a standalone portable release (`dist\Glide-<version>-win-x64\` + `.zip` + `SHA256SUMS`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+.\dist\Glide-2.0.1-win-x64\Glide.exe --check
+```
+
+---
+
+## Architecture (`rust/`)
+
+- `rust/glide-core` — Pure-Rust core library (Win32 capture/input/DPAPI, pixel/audio DSP, EN/SV command parser, batch validator, SSE stream parser, approval sanitizer, URL gateway rules, UIA geometry).
+- `rust/glide-uia` — Isolated pure-Rust Win32 COM `IUIAutomation` child helper (`glide-uia.exe`).
+- `rust/glide-app` — Native `eframe`/`egui` GUI, Win32 layered click-through overlay, WASAPI audio, local server managers, and AI agent executor (`Glide.exe`).
+
+---
+
+## License
+
+Released under the **MIT License** — see [LICENSE](LICENSE).

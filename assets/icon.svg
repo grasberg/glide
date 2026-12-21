@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<!-- Glide: a sail on sea ink. Fog-white mainsail, signal-yellow jib, a swell below. -->
+<rect width="128" height="128" rx="28" fill="#11333f"/>
+<path fill="#f3f5f2" d="M66 18c15 20 27 46 34 76H66z"/>
+<path fill="#f5c518" d="M59 30v64H30c6-24 16-46 29-64z"/>
+<path fill="none" stroke="#2b8fae" stroke-width="7" stroke-linecap="round" d="M24 106c14-6 26-6 40 0s26 6 40 0"/>
+</svg>

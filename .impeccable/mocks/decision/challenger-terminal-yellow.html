@@ -1,0 +1,72 @@
+<!doctype html><html lang="sv"><head><meta charset="utf-8"><title>Segelflygplanet</title><style>
+*{box-sizing:border-box;margin:0}
+body{width:1440px;height:900px;overflow:hidden;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;color:#1d2125;background:linear-gradient(160deg,#e9eef2 0%,#d7dfe6 55%,#cfd8e0 100%);position:relative}
+.task{position:absolute;left:0;right:0;bottom:0;height:48px;background:#f2f3f3;border-top:1px solid #d6dadd;display:flex;justify-content:center;gap:10px;align-items:center}
+.task i{width:28px;height:28px;border-radius:6px;background:#c9d0d6;display:block}.task i.g{background:#f6f7f5;border:1px solid #c3c9ce;position:relative}.task i.g:after{content:"";position:absolute;left:5px;right:5px;top:12px;height:3px;background:#1d2125;border-radius:2px;box-shadow:12px 0 0 -0px #ff5b1f}
+.xl{position:absolute;left:60px;top:120px;width:760px;height:640px;background:#fff;border-radius:8px;box-shadow:0 10px 30px #0b141c22;overflow:hidden}
+.xl .h{height:44px;background:#107c41;color:#fff;font-size:14px;padding:12px 16px}
+.xl table{border-collapse:collapse;width:100%;font-size:14px}.xl td{border:1px solid #e3e6e8;padding:9px 12px;color:#30363b}.xl td.n{text-align:right;font-variant-numeric:tabular-nums}.xl td.r{color:#b42318;background:#fdf0ee}
+/* the bar: a slender white wing with a day-glo nose */
+.bar{position:absolute;left:320px;top:28px;width:240px;height:42px;background:#f6f7f5;border:1px solid #d3d8dc;border-radius:10px;box-shadow:0 1px 0 #fff inset,0 10px 28px #11171c33;display:flex;align-items:center;gap:10px;padding:0 6px 0 0;overflow:hidden}
+.nose{width:8px;align-self:stretch;background:#ff5b1f}
+.mark{width:24px;height:24px}
+.yaw{flex:1;height:24px}
+.stop{width:30px;height:30px;border-radius:50%;background:#1d2125;display:grid;place-items:center}.stop:after{content:"";width:10px;height:10px;background:#f6f7f5;border-radius:2px}
+.sheet{position:absolute;left:320px;top:78px;width:352px;background:#f6f7f5;border:1px solid #d3d8dc;border-radius:10px;box-shadow:0 18px 40px #11171c38;overflow:hidden}
+.sheet .row{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-top:1px solid #e1e4e6;font-size:14px}.sheet .row:first-child{border-top:0}
+.row b{font-weight:600}.row span{color:#5d656c;font-size:13px}
+.sw{width:40px;height:22px;border-radius:11px;background:#ff5b1f;position:relative}.sw:after{content:"";position:absolute;right:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#fff}
+.ask{position:absolute;left:600px;top:470px;width:340px;background:#f6f7f5;border:1px solid #d3d8dc;border-left:8px solid #ff5b1f;border-radius:10px;box-shadow:0 18px 40px #11171c40;padding:18px 20px}
+.ask h3{font-size:17px;font-weight:650;letter-spacing:-.01em}.ask p{font-size:14px;color:#4b535a;margin:6px 0 12px}.ask .msg{background:#fff;border:1px solid #e1e4e6;border-radius:6px;padding:10px 12px;font-size:14px}
+.btns{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}.btn{height:34px;padding:0 16px;border-radius:6px;font-size:14px;font-weight:600;display:grid;place-items:center}.q{border:1px solid #c3c9ce;color:#1d2125}.p{background:#ff5b1f;color:#1d2125}
+/* setup: the glide path descends to a landing, the opposite of a climb */
+.setup{position:absolute;right:56px;top:96px;width:520px;height:690px;background:#f6f7f5;border:1px solid #d3d8dc;border-radius:12px;box-shadow:0 24px 60px #11171c33;padding:56px 56px 40px;overflow:hidden}
+.setup .k{font-size:13px;letter-spacing:.14em;text-transform:uppercase;color:#8b939b;font-weight:600}
+.setup h1{font-family:"Segoe UI Variable Display","Segoe UI",sans-serif;font-size:52px;line-height:1.02;font-weight:700;letter-spacing:-.03em;margin:14px 0 14px}
+.setup h1 em{font-style:normal;color:#ff5b1f}
+.setup p{font-size:16px;color:#4b535a;max-width:380px;line-height:1.45}
+.path{position:absolute;left:56px;right:40px;top:360px;height:230px}
+.setup .go{position:absolute;right:40px;bottom:40px;height:40px;padding:0 22px;border-radius:6px;background:#ff5b1f;color:#1d2125;font-weight:650;font-size:15px;display:grid;place-items:center}
+body{background:#dcdcdc}
+.bar,.setup .k{background:#ffcc00;border-color:#111;color:#111}.bar{border-radius:2px}
+.nose{width:42px;background:#111}.yaw path:first-child{stroke:#111}.stop{background:#111;border-radius:2px}.stop:after{background:#ffcc00}
+.sheet,.ask,.setup{background:#111;color:#fff;border-color:#111;border-radius:2px}.sheet .row{border-color:#333}.row span,.ask p,.setup p{color:#cfcfcf}
+.sw{background:#ffcc00;border-radius:2px}.sw:after{border-radius:1px;background:#111}
+.ask{border-left:0;border-top:42px solid #ffcc00}.ask .msg{background:#222;border-color:#333;color:#fff}.btn{border-radius:2px}.q{border-color:#555;color:#fff}.p{background:#ffcc00;color:#111}
+.setup .k{display:inline-block;padding:6px 10px;font-size:15px}.setup h1{font-size:72px}.setup h1 em{color:#ffcc00}.setup .go{background:#ffcc00;border-radius:2px}
+.path path{stroke:#ffcc00}.path circle{fill:#ffcc00}.path text{fill:#cfcfcf}
+
+</style></head><body>
+<div class="xl"><div class="h">Månadsbudget – Excel</div><table>
+<tr><td><b>December</b></td><td class="n"><b>Budget</b></td><td class="n"><b>Spenderat</b></td><td class="n"><b>Kvar</b></td></tr>
+<tr><td>Hyra</td><td class="n">9 800</td><td class="n">9 800</td><td class="n">0</td></tr>
+<tr><td>Mat</td><td class="n">4 200</td><td class="n">4 940</td><td class="n r">−740</td></tr>
+<tr><td>Restaurang</td><td class="n">1 500</td><td class="n">2 310</td><td class="n r">−810</td></tr>
+<tr><td>Resor</td><td class="n">1 100</td><td class="n">960</td><td class="n">140</td></tr>
+<tr><td>Internet</td><td class="n">399</td><td class="n">399</td><td class="n">0</td></tr>
+<tr><td>Nöje</td><td class="n">1 200</td><td class="n">830</td><td class="n">370</td></tr>
+<tr><td><b>Totalt</b></td><td class="n"><b>18 199</b></td><td class="n"><b>19 239</b></td><td class="n r"><b>−1 040</b></td></tr>
+</table></div>
+<div class="bar"><div class="nose"></div>
+<svg class="mark" viewBox="0 0 24 24"><path d="M2 14 L21 9 L22 10.5 L4 15.5 Z" fill="#1d2125"/><path d="M19 9.6 L22 10.5 L21.2 12 Z" fill="#ff5b1f"/><path d="M10 13 L12 18 L13.4 17.6 L12.4 12.4Z" fill="#1d2125"/></svg>
+<svg class="yaw" viewBox="0 0 140 24" preserveAspectRatio="none"><path d="M0 12 C 18 12, 24 5, 40 8 S 66 19, 82 13 S 110 6, 140 11" fill="none" stroke="#ff5b1f" stroke-width="2.2" stroke-linecap="round"/><path d="M0 12 C 30 12, 60 14, 140 13" fill="none" stroke="#c3c9ce" stroke-width="1"/></svg>
+<div class="stop"></div></div>
+<div class="sheet">
+<div class="row"><div><b>Din AI</b><br><span>ChatGPT · GPT-6.1 Terra</span></div><span>›</span></div>
+<div class="row"><div><b>Hjärna</b><br><span>DeepSeek Flash</span></div><span>›</span></div>
+<div class="row"><div><b>Röst</b><br><span>Tolkas på den här datorn</span></div><span>›</span></div>
+<div class="row"><div><b>Fråga före</b><br><span>Flytta, skicka, köpa, radera</span></div><span>›</span></div>
+<div class="row"><b>Följ aktiv skärm</b><div class="sw"></div></div>
+<div class="row"><b>Öppna vid inloggning</b><div class="sw"></div></div>
+</div>
+<div class="ask"><h3>Skicka till Sam?</h3><p>Glide trycker Retur i Teams. Det här skickas:</p>
+<div class="msg">Vi ligger 1 040 kr över budget i december.</div>
+<div class="btns"><div class="btn q">Skicka inte</div><div class="btn p">Tillåt</div></div></div>
+<div class="setup"><div class="k">Steg 2 av 5 · AI</div>
+<h1><em>→</em> Röst<br>2 AI</h1>
+<p>Glide ser skärmen och klickar åt dig. Det frågar först när ett misstag skulle kosta något.</p>
+<svg class="path" viewBox="0 0 424 230"><path d="M6 20 C 120 40, 250 120, 418 214" fill="none" stroke="#c3c9ce" stroke-width="1.5" stroke-dasharray="2 6"/><path d="M6 20 C 60 29, 110 44, 150 60" fill="none" stroke="#1d2125" stroke-width="2.5" stroke-linecap="round"/>
+<g fill="#1d2125" font-size="13" font-family="Segoe UI"><circle cx="6" cy="20" r="4"/><text x="0" y="6">Röst</text><circle cx="150" cy="60" r="7" fill="#ff5b1f"/><text x="132" y="44">AI</text><circle cx="250" cy="113" r="4" fill="#c3c9ce"/><text x="232" y="97" fill="#8b939b">Åtkomst</text><circle cx="335" cy="163" r="4" fill="#c3c9ce"/><text x="300" y="147" fill="#8b939b">Kortkommando</text><circle cx="418" cy="214" r="4" fill="#c3c9ce"/><text x="372" y="200" fill="#8b939b">Klar</text></g></svg>
+<div class="go">Använd ChatGPT</div></div>
+<div class="task"><i></i><i></i><i></i><i class="g"></i><i></i></div>
+</body></html>
