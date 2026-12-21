@@ -134,6 +134,8 @@ pub fn spawn_runtime(
 
             let mut active_mic: Option<MicCapture> = None;
             let mut active_live_tx: Option<mpsc::UnboundedSender<LiveClientInput>> = None;
+            // The duplex model only listens, so typed text goes to the main AI.
+            let mut live_takes_text = true;
             let mut active_player: Option<AudioPlayer> = None;
             let (mic_tx, mut mic_rx) = mpsc::unbounded_channel::<MicEvent>();
             let (live_ev_tx, mut live_ev_rx) = mpsc::unbounded_channel::<LiveServerEvent>();
@@ -375,6 +377,8 @@ pub fn spawn_runtime(
                                             live_ev_tx.clone(),
                                         );
                                         active_live_tx = Some(ltx);
+                                        live_takes_text =
+                                            !crate::live_duplex::is_duplex(&c.gemini_live_model);
                                         // Only start speaker output when user wants voice replies (`Text only` stays silent!)
                                         active_player = if c.gemini_live_reply_audio {
                                             AudioPlayer::start(level_bg.clone()).ok()
@@ -439,7 +443,7 @@ pub fn spawn_runtime(
                                 }
 
                                 // In Gemini Live mode, forward typed instructions seamlessly into the live session!
-                                if let Some(ref ltx) = active_live_tx {
+                                if let Some(ltx) = active_live_tx.as_ref().filter(|_| live_takes_text) {
                                     let _ = ltx.send(LiveClientInput::Text(trimmed));
                                     emit(UiEvent::Status { text: "Sent to Gemini Live…".into(), wave: WaveMode::Thinking });
                                     continue;
@@ -653,7 +657,10 @@ pub fn spawn_runtime(
                                 if let Some(ref p) = active_player {
                                     p.push_pcm16(&pcm, 24_000);
                                 }
-                                emit(UiEvent::Status { text: "Speaking…".into(), wave: WaveMode::Speaking });
+                                // The duplex model streams the pauses between words too.
+                                if glide_core::audio::is_loud(&pcm) {
+                                    emit(UiEvent::Status { text: "Speaking…".into(), wave: WaveMode::Speaking });
+                                }
                             }
                             LiveServerEvent::InputTranscript(heard) => {
                                 let short = glide_core::approval::visible(heard.trim());

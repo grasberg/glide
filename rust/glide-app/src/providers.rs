@@ -124,7 +124,7 @@ fn openai_desktop_tool_schema() -> Value {
     })
 }
 
-fn gemini_desktop_tool_schema() -> Value {
+pub(crate) fn gemini_desktop_tool_schema() -> Value {
     json!({
         "functionDeclarations": [{
             "name": "desktop",
@@ -659,6 +659,19 @@ pub fn spawn_gemini_live(
     rx_in: mpsc::UnboundedReceiver<LiveClientInput>,
     tx_out: mpsc::UnboundedSender<LiveServerEvent>,
 ) {
+    if crate::live_duplex::is_duplex(&model_name) {
+        let url = crate::live_duplex::ENDPOINT.to_string();
+        crate::live_duplex::spawn(
+            url,
+            api_key,
+            &model_name,
+            &voice_name,
+            &system_prompt,
+            rx_in,
+            tx_out,
+        );
+        return;
+    }
     let ws_url = format!(
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={api_key}"
     );
@@ -875,7 +888,7 @@ fn live_text_message(text: &str) -> Value {
     json!({ "realtimeInput": { "text": text } })
 }
 
-fn close_frame_message(frame: Option<CloseFrame>) -> String {
+pub(crate) fn close_frame_message(frame: Option<CloseFrame>) -> String {
     match frame {
         Some(f) => live_close_message(Some(f.code.into()), f.reason.as_str()),
         None => live_close_message(None, ""),
@@ -903,7 +916,7 @@ where
 
 /// Drop anything that looks like an API key, so a server or library message
 /// can be shown without leaking the key from the WebSocket address.
-fn scrub_key(text: &str) -> String {
+pub(crate) fn scrub_key(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find("key=") {
@@ -921,7 +934,7 @@ fn scrub_key(text: &str) -> String {
 
 /// What to show when Google closes the live session. Google puts the cause,
 /// such as an unknown model or a refused key, in the close reason.
-fn live_close_message(code: Option<u16>, reason: &str) -> String {
+pub(crate) fn live_close_message(code: Option<u16>, reason: &str) -> String {
     let mut reason: String = scrub_key(reason.trim()).chars().take(300).collect();
     if reason.contains("is not found") || reason.contains("not supported for bidi") {
         reason.push_str(" Choose another model in Settings → Voice.");

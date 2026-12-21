@@ -236,8 +236,20 @@ pub enum SpeechMode {
 pub const GEMINI_LIVE_MODELS: [&str; 3] = [
     "gemini-live-1",
     "gemini-4-live",
-    "gemini-3.8-live",
+    "gemini-live-duplex-1",
 ];
+
+/// What Settings says about a live model. Empty for one someone typed in.
+pub fn gemini_live_model_note(model: &str) -> &'static str {
+    match model {
+        "gemini-live-1" => "Recommended. Speaks Swedish, English and over 70 other languages.",
+        "gemini-4-live" => "The version before, for comparison. Also speaks over 70 languages.",
+        "gemini-live-duplex-1" => {
+            "For talking, not for control: in our test it said it was working but never sent an action. Listens while it talks. Best in English. Google bills every minute the microphone is on, even in silence. It can’t take typed text, so that goes to your main AI. One picture of the screen a second at most."
+        }
+        _ => "",
+    }
+}
 
 /// Models earlier versions of Glide offered. Google has retired them or no
 /// longer lists them, so a saved choice moves to the first model above.
@@ -805,6 +817,14 @@ mod tests {
     }
 
     #[test]
+    fn every_live_model_on_the_list_is_explained() {
+        for m in GEMINI_LIVE_MODELS {
+            assert!(!gemini_live_model_note(m).is_empty(), "{m}");
+            assert!(!OLD_GEMINI_LIVE_MODELS.contains(&m));
+        }
+    }
+
+    #[test]
     fn a_retired_live_model_is_replaced_and_a_custom_one_kept() {
         let tmp = std::env::temp_dir().join("glide_test_live_model.json");
         for (saved, expected) in [
@@ -812,6 +832,7 @@ mod tests {
             ("models/gemini-2.0-flash-live-001", "gemini-live-1"),
             ("", "gemini-live-1"),
             ("gemini-4-live", "gemini-4-live"),
+            ("gemini-live-duplex-1", "gemini-live-duplex-1"),
             ("my-own-live-model", "my-own-live-model"),
         ] {
             fs::write(

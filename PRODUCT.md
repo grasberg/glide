@@ -400,6 +400,7 @@ Voice works as soon as you install Glide. A speech program called Whisper is ins
 | **VOICE-12** | A final, standalone local voice command to stop ends the current session without a new picture, model request or desktop action. A partial transcript, typed message or late result from an older turn cannot trigger it. |
 | **VOICE-13** | If a Gemini Live session can’t start or ends by itself, the microphone turns off and Glide shows why, without your key. Sound and pictures are sent only after Google says the session is ready. A saved live model that Glide no longer offers moves to the current one from Google, and one you typed yourself is kept. |
 | **VOICE-14** | Glide doesn’t interrupt itself. While Gemini Live talks through your speakers, its own voice is kept out of what the microphone sends. You can still talk over it, if you’re clearly louder than the speakers at the microphone. Stop and Esc always work. |
+| **VOICE-15** | **Settings → Voice** offers `gemini-live-1`, `gemini-4-live` and `gemini-live-duplex-1`, and says what each is for. In a test against Google on 21 December 2026, the duplex model heard, saw and spoke but never sent a desktop action, although it said it was working. Settings warns about that. It can’t take typed text, so what you type goes to your main AI. It bills for every minute it’s connected, so turning the microphone off also ends the session at Google. |
 
 ### Screens
 

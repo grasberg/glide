@@ -3,6 +3,7 @@
 mod audio_io;
 mod config;
 mod executor;
+mod live_duplex;
 mod overlay;
 mod providers;
 mod servers;
@@ -1865,6 +1866,17 @@ impl GlideApp {
                                             self.save_config_now();
                                         }
                                     });
+                                let note = config::gemini_live_model_note(
+                                    self.draft_cfg.gemini_live_model.trim(),
+                                );
+                                if !note.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(note)
+                                            .color(TEXT_3)
+                                            .font(font_regular(13.0)),
+                                    );
+                                }
 
                                 ui.add_space(10.0);
                                 ui.label(
