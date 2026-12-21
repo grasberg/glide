@@ -399,6 +399,7 @@ Voice works as soon as you install Glide. A speech program called Whisper is ins
 | **VOICE-11** | Releasing the screen after a request leaves the microphone alone, even if it’s still starting. If the cancelled request was still opening the screen, the next request can start immediately. A late screen belongs only to the cancelled request and is released. Stop releases both the screen and the microphone. |
 | **VOICE-12** | A final, standalone local voice command to stop ends the current session without a new picture, model request or desktop action. A partial transcript, typed message or late result from an older turn cannot trigger it. |
 | **VOICE-13** | If a Gemini Live session can’t start or ends by itself, the microphone turns off and Glide shows why, without your key. Sound and pictures are sent only after Google says the session is ready. A saved live model that Glide no longer offers moves to the current one from Google, and one you typed yourself is kept. |
+| **VOICE-14** | Glide doesn’t interrupt itself. While Gemini Live talks through your speakers, its own voice is kept out of what the microphone sends. You can still talk over it, if you’re clearly louder than the speakers at the microphone. Stop and Esc always work. |
 
 ### Screens
 

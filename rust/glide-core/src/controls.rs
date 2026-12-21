@@ -270,8 +270,7 @@ pub fn named_cost(name: &str) -> Option<&'static str> {
     if !l_matches.matched_any() && u_matches.as_ref().is_none_or(|m| !m.matched_any()) {
         return None;
     }
-    for i in 0..5 {
-        let (kind, latin_re) = &re.latin[i];
+    for (i, (kind, latin_re)) in re.latin.iter().enumerate() {
         if (l_matches.matched(i) && matches_word_bounded(latin_re, name))
             || u_matches.as_ref().is_some_and(|m| m.matched(i))
         {

@@ -397,6 +397,7 @@ pub fn spawn_runtime(
                                         emit_early,
                                         pref,
                                         level_bg.clone(),
+                                        active_player.as_ref().map(AudioPlayer::playback_peak),
                                         mic_tx.clone(),
                                     ) {
                                         Ok(mic) => {

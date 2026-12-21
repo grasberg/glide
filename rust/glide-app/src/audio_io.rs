@@ -209,6 +209,105 @@ pub enum MicEvent {
     LivePcm16(Vec<u8>),
 }
 
+/// Loudest speaker output since it was last read, as `f32` bits.
+pub type PlaybackPeak = Arc<AtomicU32>;
+
+/// Keeps Glide's own voice, picked up by the microphone, from reaching a live
+/// AI. Google hears that echo as someone talking and cuts the reply short.
+///
+/// While the speakers play, and shortly after, silence is sent instead of the
+/// microphone. The gate learns how loud the echo is here and opens when the
+/// microphone is clearly louder than that, so people can still talk over Glide.
+/// Works on 20 ms blocks.
+struct EchoGate {
+    playback: VecDeque<f32>,
+    held: VecDeque<Vec<u8>>,
+    /// Microphone level per unit of playback level, following the peaks.
+    coupling: f32,
+    loud: usize,
+    quiet: usize,
+    open: bool,
+}
+
+impl EchoGate {
+    /// Covers speaker latency and the room's own tail: 400 ms.
+    const TAIL_BLOCKS: usize = 20;
+    /// Sent when someone talks over Glide, so the first word survives: 300 ms.
+    const HELD_BLOCKS: usize = 15;
+    /// How long a voice must stand out before it counts: 100 ms.
+    const VOICE_BLOCKS: usize = 5;
+    /// How long after the voice the gate closes again: 500 ms.
+    const CLOSE_BLOCKS: usize = 25;
+    const SILENT_PLAYBACK: f32 = 0.002;
+    const QUIETEST_VOICE: f32 = 380.0 / 32768.0;
+    const VOICE_OVER_ECHO: f32 = 2.0;
+
+    fn new() -> Self {
+        Self {
+            playback: VecDeque::with_capacity(Self::TAIL_BLOCKS),
+            held: VecDeque::with_capacity(Self::HELD_BLOCKS),
+            // Start by expecting a loud echo. It settles within seconds.
+            coupling: 3.0,
+            loud: 0,
+            quiet: 0,
+            open: false,
+        }
+    }
+
+    /// Take one microphone block and the playback level since the last one.
+    /// Returns what to send.
+    fn process(&mut self, block: Vec<u8>, playback: f32) -> Vec<Vec<u8>> {
+        if self.playback.len() == Self::TAIL_BLOCKS {
+            self.playback.pop_front();
+        }
+        self.playback.push_back(playback);
+        let playing = self.playback.iter().copied().fold(0.0, f32::max);
+        if playing < Self::SILENT_PLAYBACK {
+            // Someone may have started just as Glide finished.
+            let mut out: Vec<_> = if self.loud > 0 {
+                self.held.drain(..).collect()
+            } else {
+                Vec::new()
+            };
+            self.held.clear();
+            self.loud = 0;
+            self.open = false;
+            out.push(block);
+            return out;
+        }
+
+        let (power, count) = glide_core::audio::pcm16_power(&block);
+        let mic = ((power as f64 / count.max(1) as f64).sqrt() / 32768.0) as f32;
+        let voice =
+            mic > Self::QUIETEST_VOICE && mic > self.coupling * playing * Self::VOICE_OVER_ECHO;
+        if self.open {
+            self.quiet = if voice { 0 } else { self.quiet + 1 };
+            if self.quiet < Self::CLOSE_BLOCKS {
+                return vec![block];
+            }
+            self.open = false;
+            self.loud = 0;
+        }
+        if voice {
+            self.loud += 1;
+        } else {
+            self.loud = 0;
+            self.coupling = (mic / playing).max(self.coupling * 0.99).clamp(0.02, 4.0);
+        }
+        let silence = vec![0; block.len()];
+        if self.held.len() == Self::HELD_BLOCKS {
+            self.held.pop_front();
+        }
+        self.held.push_back(block);
+        if self.loud >= Self::VOICE_BLOCKS {
+            self.open = true;
+            self.quiet = 0;
+            return self.held.drain(..).collect();
+        }
+        vec![silence]
+    }
+}
+
 /// List available WASAPI microphone input device names for Settings.
 pub fn list_input_devices() -> Vec<String> {
     let host = cpal::default_host();
@@ -241,6 +340,8 @@ impl MicCapture {
         emit_early: bool,
         preferred_device: Option<&str>,
         level_bits: Arc<AtomicU32>,
+        // Set when a live AI answers through the speakers.
+        playback: Option<PlaybackPeak>,
         tx: tokio::sync::mpsc::UnboundedSender<MicEvent>,
     ) -> Result<Self, String> {
         let host = cpal::default_host();
@@ -273,6 +374,8 @@ impl MicCapture {
         let pcm_acc = Arc::new(Mutex::new(Vec::<u8>::with_capacity(4096)));
         let block_bytes = (target_rate as usize / 50) * 2;
 
+        let echo = Mutex::new(playback.map(|peak| (peak, EchoGate::new())));
+
         let process_mono = move |mono: &[f32]| {
             if !active_cb.load(Ordering::Relaxed) {
                 return;
@@ -286,7 +389,18 @@ impl MicCapture {
                 if live_mode {
                     let (_, lvl) = glide_core::audio::measure_audio(&block);
                     level_bits.store((lvl as f32).to_bits(), Ordering::Relaxed);
-                    let _ = tx_cb.send(MicEvent::LivePcm16(block));
+                    // Decided here, next to the sound itself: the app's event loop can
+                    // be busy with a desktop action and see the block much later.
+                    let blocks = match echo.lock().unwrap().as_mut() {
+                        Some((peak, gate)) => {
+                            let played = f32::from_bits(peak.swap(0, Ordering::Relaxed));
+                            gate.process(block, played)
+                        }
+                        None => vec![block],
+                    };
+                    for block in blocks {
+                        let _ = tx_cb.send(MicEvent::LivePcm16(block));
+                    }
                 } else if let Ok(mut v) = vad_cb.lock() {
                     let (lvl, done_wav, early_wav) = v.push_block_streaming(&block, emit_early);
                     level_bits.store(lvl.to_bits(), Ordering::Relaxed);
@@ -404,6 +518,7 @@ pub struct AudioPlayer {
     fade_samples: Arc<AtomicU32>,
     out_rate: u32,
     level_bits: Arc<AtomicU32>,
+    peak: PlaybackPeak,
 }
 
 impl AudioPlayer {
@@ -425,6 +540,8 @@ impl AudioPlayer {
         let fade_samples = Arc::new(AtomicU32::new(0));
         let fade_cb = fade_samples.clone();
         let lvl_cb = level_bits.clone();
+        let peak = PlaybackPeak::default();
+        let peak_cb = peak.clone();
         let fade_total = ((out_rate as f32) * 0.005).max(1.0); // 5 ms anti-pop ramp
 
         let next_sample = move |q: &mut VecDeque<f32>| -> f32 {
@@ -462,6 +579,8 @@ impl AudioPlayer {
                         if n > 0 {
                             let rms = (sum_sq / n as f32).sqrt().clamp(0.0, 1.0);
                             lvl_cb.store((rms * 2.5).min(1.0).to_bits(), Ordering::Relaxed);
+                            // Non-negative floats sort the same as their bits.
+                            peak_cb.fetch_max(rms.to_bits(), Ordering::Relaxed);
                         }
                     },
                     err_fn,
@@ -487,6 +606,8 @@ impl AudioPlayer {
                         if n > 0 {
                             let rms = (sum_sq / n as f32).sqrt().clamp(0.0, 1.0);
                             lvl_cb.store((rms * 2.5).min(1.0).to_bits(), Ordering::Relaxed);
+                            // Non-negative floats sort the same as their bits.
+                            peak_cb.fetch_max(rms.to_bits(), Ordering::Relaxed);
                         }
                     },
                     err_fn,
@@ -504,7 +625,13 @@ impl AudioPlayer {
             fade_samples,
             out_rate,
             level_bits,
+            peak,
         })
+    }
+
+    /// For the microphone, so it can tell Glide's voice from a person's.
+    pub fn playback_peak(&self) -> PlaybackPeak {
+        self.peak.clone()
     }
 
     /// Push little-endian PCM16 mono audio (e.g. 24 kHz from Gemini Live).
@@ -573,6 +700,94 @@ mod tests {
         let w = wav.expect("VAD should emit completed WAV");
         assert_eq!(&w[0..4], b"RIFF");
         assert_eq!(&w[8..12], b"WAVE");
+    }
+
+    /// A 20 ms block at this RMS level.
+    fn block_at(rms: f32) -> Vec<u8> {
+        (0..320)
+            .flat_map(|i| {
+                let s = (i as f32 * 0.4).sin() * rms * std::f32::consts::SQRT_2;
+                ((s * 32768.0).clamp(-32768.0, 32767.0) as i16).to_le_bytes()
+            })
+            .collect()
+    }
+
+    /// Speech-like playback: syllables with short dips and longer pauses.
+    fn voice_level(i: usize) -> f32 {
+        if i % 120 > 100 {
+            0.0
+        } else {
+            0.02 + 0.13 * ((i as f32) * 0.45).sin().abs()
+        }
+    }
+
+    /// Glide talks for `blocks` with its echo reaching the microphone after
+    /// `delay` blocks at `coupling`, over faint room noise.
+    fn hear_echo(gate: &mut EchoGate, blocks: usize, coupling: f32, delay: usize) -> Vec<Vec<u8>> {
+        (0..blocks)
+            .flat_map(|i| {
+                let heard = if i < delay { 0.0 } else { voice_level(i - delay) };
+                gate.process(block_at(heard * coupling + 0.002), voice_level(i))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn glides_own_voice_never_reaches_a_live_ai() {
+        for coupling in [0.05_f32, 0.3, 1.0, 2.5] {
+            for delay in [1, 5, 14] {
+                let mut gate = EchoGate::new();
+                // Without the gate, all but the faintest echo passes for speech.
+                assert_eq!(
+                    glide_core::audio::is_loud(&block_at(0.15 * coupling)),
+                    coupling >= 0.1
+                );
+                let sent = hear_echo(&mut gate, 3000, coupling, delay);
+                assert_eq!(sent.len(), 3000, "the stream keeps its pace");
+                let leaked = sent.iter().filter(|b| b.iter().any(|&v| v != 0)).count();
+                assert_eq!(leaked, 0, "coupling {coupling}, delay {delay}");
+            }
+        }
+    }
+
+    #[test]
+    fn talking_over_glide_gets_through_with_the_first_word() {
+        // Headphones, quiet speakers and louder ones.
+        for (coupling, voice) in [(0.0, 0.03), (0.1, 0.06), (0.3, 0.15)] {
+            let mut gate = EchoGate::new();
+            hear_echo(&mut gate, 600, coupling, 5);
+            let mut sent = Vec::new();
+            let mut opened = None;
+            for i in 0..50 {
+                let mic = voice + voice_level(i) * coupling;
+                let out = gate.process(block_at(mic), voice_level(i));
+                if opened.is_none() && out.iter().any(|b| b.iter().any(|&v| v != 0)) {
+                    opened = Some(i);
+                    // Every block since the person started is in what is sent.
+                    assert!(out.len() > i, "the first word is cut: {} of {i}", out.len());
+                }
+                sent.extend(out);
+            }
+            assert!(opened.is_some_and(|i| i < 15), "coupling {coupling}: {opened:?}");
+            // Afterwards the gate closes and the echo stays out again.
+            hear_echo(&mut gate, 60, coupling, 5);
+            let later = hear_echo(&mut gate, 200, coupling, 5);
+            assert!(later.iter().all(|b| b.iter().all(|&v| v == 0)));
+        }
+    }
+
+    #[test]
+    fn the_microphone_is_untouched_when_glide_is_quiet() {
+        let mut gate = EchoGate::new();
+        for _ in 0..100 {
+            assert_eq!(gate.process(block_at(0.01), 0.0), vec![block_at(0.01)]);
+        }
+        hear_echo(&mut gate, 200, 0.2, 5);
+        // The tail of the echo is still held back, then it opens fully.
+        for _ in 0..EchoGate::TAIL_BLOCKS {
+            gate.process(block_at(0.001), 0.0);
+        }
+        assert_eq!(gate.process(block_at(0.05), 0.0), vec![block_at(0.05)]);
     }
 
     #[test]
