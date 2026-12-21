@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thank you for the idea!
-        Check the [roadmap](https://github.com/grasberg/glide/blob/main/ROADMAP.md) and existing issues first.
+        Check the [existing issues](https://github.com/grasberg/glide/issues) first.
         Use invented examples. [Report vulnerabilities privately](https://github.com/grasberg/glide/security/advisories/new).
   - type: textarea
     id: problem

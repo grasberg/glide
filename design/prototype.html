@@ -4850,7 +4850,7 @@
       $("#jump").innerHTML = STEPS.map(
         (s) => `<button data-s="${s[0]}">${s[1]}</button>`,
       ).join("");
-      /* Every screen in Glide. DESIGN.md, the pictures and the tests are built from this list. */
+      /* Every screen in Glide. The pictures are built from this list. */
       const press = (q) => {
         const e = $(q);
         if (!e) throw Error("No " + q);

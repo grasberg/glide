@@ -6,6 +6,3 @@ contact_links:
   - name: Ask a setup or usage question
     url: https://github.com/grasberg/glide/discussions/categories/q-a
     about: Find an answer or ask the community for help.
-  - name: Roadmap and testing opportunities
-    url: https://github.com/grasberg/glide/blob/main/ROADMAP.md
-    about: Find current priorities and an existing issue to help with.
