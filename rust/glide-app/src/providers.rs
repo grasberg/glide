@@ -155,6 +155,7 @@ pub fn build_system_prompt(cfg: &AppConfig, screen_desc: &str, grid: Grid) -> St
          Supported actions: `open`, `switch_screen`, `move`, `click`, `click_control`, `double_click`, `right_click`, `drag`, `scroll`, `press`, `type`, `copy_region`, `wait`.\n\
          For `drag`, set start `(x, y)` and destination `(to_x, to_y)` {drag_note}.\n\
          Use `open` with any installed app or folder name (e.g. `chrome`, `spotify`, `discord`, `notepad`, `downloads`) and `effect: \"none\"`.\n\
+         To visit a website in a browser that is in front, never click the address bar: the bookmarks bar is right below it and easy to hit by mistake. In one call, `press` `ctrl+l`, `type` the address and `press` `enter`, all with `effect: \"none\"`. If no browser is in front, `open` one first in its own call.\n\
          Every step MUST include `effect` describing ONLY what that step itself causes:\n\
          - `pay`: buys, pays, books, subscribes, or places an order.\n\
          - `delete`: deletes, removes, uninstalls, or discards data.\n\
@@ -168,12 +169,18 @@ pub fn build_system_prompt(cfg: &AppConfig, screen_desc: &str, grid: Grid) -> St
     )
 }
 
+/// Said in the tool too, because live models follow that more closely.
+const DESKTOP_TOOL: &str = "Execute 1 to 8 desktop actions on the active Windows monitor using 0..1000 coordinates. \
+     To visit a website, press ctrl+l and type the address. Don't click the address bar.";
+const DESKTOP_TOOL_PIXELS: &str = "Execute 1 to 8 desktop actions on the active Windows monitor. Places are pixels in the screenshot. \
+     To visit a website, press ctrl+l and type the address. Don't click the address bar.";
+
 fn desktop_tool(grid: Grid) -> Value {
     let mut tool = json!({
         "type": "function",
         "function": {
             "name": "desktop",
-            "description": "Execute 1 to 8 desktop actions on the active Windows monitor using 0..1000 coordinates.",
+            "description": DESKTOP_TOOL,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -217,8 +224,7 @@ fn desktop_tool(grid: Grid) -> Value {
         }
     });
     if grid != Grid::Thousandths {
-        tool["function"]["description"] =
-            "Execute 1 to 8 desktop actions on the active Windows monitor. Places are pixels in the screenshot.".into();
+        tool["function"]["description"] = DESKTOP_TOOL_PIXELS.into();
         let step = &mut tool["function"]["parameters"]["properties"]["steps"]["items"]["properties"];
         for name in ["x", "y", "to_x", "to_y", "w", "h"] {
             if let Some(range) = step[name].as_object_mut() {
@@ -233,7 +239,7 @@ pub(crate) fn gemini_desktop_tool_schema() -> Value {
     json!({
         "functionDeclarations": [{
             "name": "desktop",
-            "description": "Execute 1 to 8 desktop actions on the active Windows monitor using 0..1000 coordinates.",
+            "description": DESKTOP_TOOL,
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -1708,6 +1714,36 @@ mod main_ai_tests {
         ] {
             let out = reply_from(cfg, kind, body).await.unwrap();
             assert_eq!((out.text.as_str(), out.steps.len()), ("Sure.", steps));
+        }
+    }
+
+    /// The bookmarks bar sits right below the address bar, and models hit it by mistake.
+    #[test]
+    fn every_model_is_told_to_reach_a_website_with_the_keyboard() {
+        let cfg = AppConfig::default();
+        for grid in [Grid::Thousandths, Grid::Pixels(1920.0, 1080.0)] {
+            let prompt = build_system_prompt(&cfg, "Screen 1", grid);
+            assert!(prompt.contains("ctrl+l") && prompt.contains("bookmarks bar"), "{prompt}");
+            let tool = desktop_tool(grid);
+            assert!(tool["function"]["description"].as_str().unwrap().contains("ctrl+l"));
+        }
+        // Gemini Live uses this one.
+        let tool = gemini_desktop_tool_schema();
+        assert!(tool["functionDeclarations"][0]["description"].as_str().unwrap().contains("ctrl+l"));
+
+        // The steps they are told to use pass the checks as they are.
+        let mut steps: Vec<Step> = serde_json::from_value(json!([
+            {"action": "press", "text": "ctrl+l", "effect": "none"},
+            {"action": "type", "text": "svt.se", "effect": "none"},
+            {"action": "press", "text": "enter", "effect": "none"}
+        ])).unwrap();
+        glide_core::validate::validate_steps(&mut steps, true).unwrap();
+        // Nothing here is worth a question under "Only when it matters".
+        for s in &steps {
+            let cost = glide_core::controls::classify_cost(
+                &s.action, s.effect.as_deref(), s.text.as_deref(), false, None, Some("chrome.exe"),
+            );
+            assert_eq!(cost, None, "{s:?}");
         }
     }
 

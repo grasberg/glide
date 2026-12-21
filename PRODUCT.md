@@ -137,7 +137,7 @@ An AI has one tool, called `desktop`, and these are the only things it can do wi
 
 With every step, the AI must also say what the step causes: pay, delete, send, move, run, agree or nothing. That can only make Glide ask more often, never less.
 
-Places on the screen are thousandths of its width and height. Claude points better in pixels, so Glide tells it how large the picture is and converts its answer before the checks. A place outside the picture stops the whole group.
+Places on the screen are thousandths of its width and height. Claude points better in pixels, so Glide tells it how large the picture is and converts its answer before the checks. A place outside the picture stops the whole group. To visit a website, Glide asks the AI to press <kbd>Ctrl</kbd> <kbd>L</kbd> and type the address instead of clicking the address bar, because the bookmarks bar is right below it.
 
 ### Rules
 
