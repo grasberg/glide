@@ -199,12 +199,16 @@ fn map_app_name(text: &str) -> String {
         "microsoft excel" => "excel".into(),
         "microsoft teams" => "teams".into(),
         "visual studio code" | "vs code" => "vscode".into(),
-        "finder" | "file explorer" | "utforskaren" | "filer" | "filutforskaren" => "files".into(),
-        "system settings" | "system preferences" | "inställningar" => "settings".into(),
+        "finder" | "file explorer" | "utforskaren" | "utforskare" | "filer" | "filutforskaren" => {
+            "files".into()
+        }
+        "system settings" | "system preferences" | "inställningar" | "inställningarna" => {
+            "settings".into()
+        }
         "photo booth" | "kamera" | "kameran" => "camera".into(),
         "apple music" | "musik" => "music".into(),
         "miniräknaren" | "miniräknare" | "kalkylatorn" | "kalkylator" => "calculator".into(),
-        "anteckningar" => "notepad".into(),
+        "anteckningar" | "anteckningsblock" => "notepad".into(),
         "kalender" | "kalendern" => "calendar".into(),
         "mejl" | "epost" | "e-post" => "mail".into(),
         "skrivbordet" | "skrivbord" => "desktop".into(),

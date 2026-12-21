@@ -26,15 +26,17 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::{VT_BOOL, VT_I4};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationTreeWalker,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
     UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_HyperlinkControlTypeId,
     UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
     UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_IsTogglePatternAvailablePropertyId,
     UIA_MenuItemControlTypeId, UIA_ProcessIdPropertyId, UIA_RadioButtonControlTypeId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SpinnerControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_ToggleToggleStatePropertyId, UIA_WindowControlTypeId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SpinnerControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -71,6 +73,10 @@ struct Request {
     at: Option<PointReq>,
     #[serde(default)]
     press: bool,
+    #[serde(default)]
+    invoke: bool,
+    #[serde(default)]
+    target_id: Option<String>,
 }
 
 #[derive(Serialize, Clone, PartialEq)]
@@ -146,6 +152,8 @@ struct FollowReply {
     focus: Option<FocusInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     view: Option<ViewOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invoked: Option<bool>,
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -713,19 +721,22 @@ impl<'a> ActiveWindow<'a> {
     }
 
     fn press(&self) -> bool {
+        self.activate(true)
+    }
+
+    /// Activate the probed target via COM UIA (`InvokePattern`, or `SelectionItemPattern` for
+    /// tabs/radios, or `TogglePattern` for checkboxes/switches) without moving the cursor.
+    fn activate(&self, button_only: bool) -> bool {
         let Some(ref target) = self.target else {
             return false;
         };
-        if self.controls.len() != 1 || self.controls[0].role != "button" {
+        if self.controls.len() != 1 {
+            return false;
+        }
+        if button_only && self.controls[0].role != "button" {
             return false;
         }
         unsafe {
-            let Ok(unknown) = target.GetCurrentPattern(UIA_InvokePatternId) else {
-                return false;
-            };
-            let Ok(invoke) = unknown.cast::<IUIAutomationInvokePattern>() else {
-                return false;
-            };
             let Some(ref cache) = self.cache else {
                 return false;
             };
@@ -749,7 +760,34 @@ impl<'a> ActiveWindow<'a> {
             {
                 return false;
             }
-            invoke.Invoke().is_ok()
+            if let Ok(unknown) = target.GetCurrentPattern(UIA_InvokePatternId) {
+                if let Ok(invoke) = unknown.cast::<IUIAutomationInvokePattern>() {
+                    if invoke.Invoke().is_ok() {
+                        return true;
+                    }
+                }
+            }
+            if !button_only {
+                if matches!(fresh.role.as_str(), "tab" | "radio") {
+                    if let Ok(unknown) = target.GetCurrentPattern(UIA_SelectionItemPatternId) {
+                        if let Ok(sel) = unknown.cast::<IUIAutomationSelectionItemPattern>() {
+                            if sel.Select().is_ok() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if matches!(fresh.role.as_str(), "checkbox" | "switch") {
+                    if let Ok(unknown) = target.GetCurrentPattern(UIA_TogglePatternId) {
+                        if let Ok(toggle) = unknown.cast::<IUIAutomationTogglePattern>() {
+                            if toggle.Toggle().is_ok() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
         }
     }
 
@@ -817,8 +855,32 @@ fn run_inner() -> i32 {
                 id: r.id,
                 focus: None,
                 view: None,
+                invoked: None,
             };
-            if r.named && r.self_pid > 0 {
+            if r.invoke && r.self_pid > 0 {
+                let mut did_invoke = false;
+                if let Some(ref win) = r.window {
+                    if !win.is_empty() {
+                        if let Some(mut view) = ActiveWindow::new(&uia, r.self_pid, None) {
+                            if view.window == *win {
+                                view.probe(r.x, r.y);
+                                let id_ok = r
+                                    .target_id
+                                    .as_deref()
+                                    .is_none_or(|tid| {
+                                        view.controls
+                                            .first()
+                                            .is_some_and(|c| c.id == tid)
+                                    });
+                                if id_ok {
+                                    did_invoke = view.activate(false);
+                                }
+                            }
+                        }
+                    }
+                }
+                reply.invoked = Some(did_invoke);
+            } else if r.named && r.self_pid > 0 {
                 if let Some(mut view) = ActiveWindow::new(&uia, r.self_pid, None) {
                     view.walk(true);
                     if view.active() {

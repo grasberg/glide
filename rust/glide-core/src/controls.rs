@@ -383,6 +383,9 @@ pub fn classify_cost(
     if action == "record" {
         add("record");
     }
+    if action == "drag" {
+        add("move");
+    }
     if let Some(eff) = effect {
         if matches!(eff, "pay" | "delete" | "run" | "send" | "move" | "agree") {
             add(eff);
@@ -439,7 +442,7 @@ pub fn needs_review(action: &str, text: Option<&str>) -> bool {
         let chord = text.unwrap_or("").trim();
         return !cost_regexes().safe_key.is_match(chord);
     }
-    matches!(action, "record" | "copy_region" | "type")
+    matches!(action, "record" | "copy_region" | "type" | "drag")
 }
 
 /// Priority rank matching `cost.js` (`pay` highest, `unknown` lowest).
@@ -679,6 +682,11 @@ mod tests {
         assert!(needs_review("click", None));
         assert!(needs_review("double_click", None));
         assert!(needs_review("right_click", None));
+        assert!(needs_review("drag", None));
+        assert_eq!(
+            classify_cost("drag", Some("none"), None, true, Some("file"), None),
+            Some("move")
+        );
         assert!(needs_review("type", Some("hello")));
         assert!(needs_review("record", None));
         assert!(needs_review("copy_region", None));

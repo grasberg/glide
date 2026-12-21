@@ -1,6 +1,6 @@
 [package]
 name = "glide-app"
-version = "2.0.7"
+version = "2.0.13"
 edition = "2021"
 description = "Glide — pure-Rust Windows desktop assistant"
 

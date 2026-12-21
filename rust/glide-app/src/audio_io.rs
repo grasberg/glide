@@ -18,6 +18,8 @@ pub struct SpeechVad {
     loud_streak: usize,
     quiet_streak: usize,
     max_blocks: usize,
+    early_emitted: bool,
+    last_early_block: usize,
 }
 
 impl SpeechVad {
@@ -34,6 +36,8 @@ impl SpeechVad {
             loud_streak: 0,
             quiet_streak: 0,
             max_blocks: 50 * 25, // max 25 seconds per utterance
+            early_emitted: false,
+            last_early_block: 0,
         }
     }
 
@@ -44,7 +48,19 @@ impl SpeechVad {
 
     /// Feed a 20 ms PCM16 little-endian block.
     /// Returns `(rms_level_0_1, Option<completed_wav_bytes>)`.
+    #[cfg(test)]
     pub fn push_block(&mut self, block: &[u8]) -> (f32, Option<Vec<u8>>) {
+        let (lvl, done, _) = self.push_block_streaming(block, false);
+        (lvl, done)
+    }
+
+    /// Feed a 20 ms PCM16 LE block with optional mid-sentence early partial WAV emission.
+    /// Returns `(rms_level_0_1, Option<completed_wav>, Option<early_partial_wav>)`.
+    pub fn push_block_streaming(
+        &mut self,
+        block: &[u8],
+        emit_early: bool,
+    ) -> (f32, Option<Vec<u8>>, Option<Vec<u8>>) {
         let (_, level) = glide_core::audio::measure_audio(block);
         let loud = glide_core::audio::is_loud(block);
 
@@ -60,6 +76,8 @@ impl SpeechVad {
                     // Speech onset confirmed (60 ms continuous speech)
                     self.speaking = true;
                     self.quiet_streak = 0;
+                    self.early_emitted = false;
+                    self.last_early_block = 0;
                     self.chunks.clear();
                     while let Some(b) = self.pre_roll.pop_front() {
                         self.chunks.push(b);
@@ -68,7 +86,7 @@ impl SpeechVad {
             } else {
                 self.loud_streak = 0;
             }
-            return (level as f32, None);
+            return (level as f32, None, None);
         }
 
         self.chunks.push(block.to_vec());
@@ -81,10 +99,28 @@ impl SpeechVad {
         // End utterance after ~850 ms silence (42 blocks) or max length
         if self.quiet_streak >= 42 || self.chunks.len() >= self.max_blocks {
             let wav = self.finish_wav();
-            return (level as f32, wav);
+            return (level as f32, wav, None);
         }
 
-        (level as f32, None)
+        // Emit early partial snapshot so Whisper can transcribe & act on safe local commands
+        // while the user is still speaking (after ~320 ms pause or every ~2.2 s continuous speech).
+        let early = if emit_early && self.chunks.len() >= 42 {
+            let short_pause = self.quiet_streak == 16 && !self.early_emitted;
+            let periodic_long =
+                self.chunks.len().saturating_sub(self.last_early_block) >= 110;
+            if short_pause || periodic_long {
+                self.early_emitted = true;
+                self.last_early_block = self.chunks.len();
+                let slices: Vec<&[u8]> = self.chunks.iter().map(|c| c.as_slice()).collect();
+                Some(glide_core::audio::encode_wave_bytes(&slices, self.rate))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        (level as f32, None, early)
     }
 
     /// Force flush any in-progress utterance (e.g. when user toggles mic off).
@@ -112,6 +148,8 @@ impl SpeechVad {
         self.speaking = false;
         self.loud_streak = 0;
         self.quiet_streak = 0;
+        self.early_emitted = false;
+        self.last_early_block = 0;
         self.chunks.clear();
         self.pre_roll.clear();
     }
@@ -166,6 +204,8 @@ impl MonoResampler {
 
 pub enum MicEvent {
     UtteranceWav(Vec<u8>),
+    /// Mid-sentence partial clip for speculative transcription & early action.
+    PartialWav(Vec<u8>),
     LivePcm16(Vec<u8>),
 }
 
@@ -198,6 +238,7 @@ impl MicCapture {
     pub fn start(
         target_rate: u32,
         live_mode: bool,
+        emit_early: bool,
         preferred_device: Option<&str>,
         level_bits: Arc<AtomicU32>,
         tx: tokio::sync::mpsc::UnboundedSender<MicEvent>,
@@ -247,10 +288,12 @@ impl MicCapture {
                     level_bits.store((lvl as f32).to_bits(), Ordering::Relaxed);
                     let _ = tx_cb.send(MicEvent::LivePcm16(block));
                 } else if let Ok(mut v) = vad_cb.lock() {
-                    let (lvl, done_wav) = v.push_block(&block);
+                    let (lvl, done_wav, early_wav) = v.push_block_streaming(&block, emit_early);
                     level_bits.store(lvl.to_bits(), Ordering::Relaxed);
                     if let Some(wav) = done_wav {
                         let _ = tx_cb.send(MicEvent::UtteranceWav(wav));
+                    } else if let Some(wav) = early_wav {
+                        let _ = tx_cb.send(MicEvent::PartialWav(wav));
                     }
                 }
             }
@@ -540,5 +583,35 @@ mod tests {
         rs.push_mono(&input, &mut out);
         // Should be ~1600 samples = 3200 bytes
         assert!((out.len() as isize - 3200).abs() <= 4);
+    }
+
+    #[test]
+    fn vad_emits_early_partial_wav_on_short_pause() {
+        let mut vad = SpeechVad::new(16000);
+        let silence = vec![0u8; vad.block_bytes()];
+        let mut loud = Vec::with_capacity(vad.block_bytes());
+        for i in 0..(vad.block_bytes() / 2) {
+            let s = ((i as f32 * 0.25).sin() * 10000.0) as i16;
+            loud.extend_from_slice(&s.to_le_bytes());
+        }
+
+        // 50 blocks (1000 ms) of speech
+        for _ in 0..50 {
+            let (_, done, early) = vad.push_block_streaming(&loud, true);
+            assert!(done.is_none());
+            assert!(early.is_none());
+        }
+        // Short 320 ms pause emits an early partial WAV BEFORE the final utterance closes
+        let mut early_wav = None;
+        for _ in 0..20 {
+            let (_, done, early) = vad.push_block_streaming(&silence, true);
+            assert!(done.is_none());
+            if early.is_some() {
+                early_wav = early;
+                break;
+            }
+        }
+        let ew = early_wav.expect("VAD should emit early partial WAV on short pause");
+        assert_eq!(&ew[0..4], b"RIFF");
     }
 }

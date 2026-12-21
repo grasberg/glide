@@ -39,7 +39,8 @@ Glide can click and type in apps with your desktop permissions. A model can misr
 | DeepSeek API | Whisper transcribes speech on this computer. For model requests, DeepSeek receives your text, recent conversation, tool results and a current screenshot. If a desktop call lacks a list of one to eight actions, Glide can resend that same view once to DeepSeek to request a correction. Your key is used to list models. Exact built-in commands bypass DeepSeek. |
 | OpenRouter API | OpenRouter and the providers it routes to receive text and screenshots. Whisper transcribes speech on this computer. Glide uses OpenRouter’s public catalog to list models. |
 | TrustedRouter API | Glide uses TrustedRouter’s public model catalog without credentials. For model requests, TrustedRouter and the model provider receive your prompt or transcript, custom instructions, recent conversation, tool results and current screenshots. Whisper transcribes microphone audio on this computer. Exact built-in commands bypass the gateway. |
-| Gemini Live · Google AI Studio | Google receives your microphone audio and updates from your selected screen throughout a listening session. |
+| Gemini Live · Google AI Studio | Google receives your microphone audio and updates from your selected screen throughout a listening session. Live `inputAudioTranscription` & `outputAudioTranscription` display what Gemini heard and replied. |
+| Gemini STT (cloud speech-to-text) | Only your completed spoken audio clip is sent to Google Gemini (`generateContent`) for verbatim transcription. No screenshots leave your PC for transcription. Local commands and your selected main AI provider handle actions. Uses the same DPAPI-encrypted Google Gemini key (`GEMINI_API_KEY`). |
 | Gemini Live · OpenRouter | OpenRouter and Google receive the same kinds of audio and screen updates. |
 
 ### Custom gateways
@@ -60,7 +61,7 @@ Use trusted local servers. Disable Ollama cloud features for offline use. Glide 
 
 ### While Gemini Live is listening
 
-**Sharing continues through silence.** A private notification or someone talking nearby can become part of the session. Glide samples your selected screen at up to one frame per second and sends extra images with typed commands and the results of actions. In text-only mode, it sends images on demand.
+**Sharing continues through silence.** A private notification or someone talking nearby can become part of the session. Glide samples your selected screen adaptively (1, 2 or 4 fps, skipping unchanged frames) and sends extra images with typed commands and the results of actions. In text-only mode, it sends images on demand. Stored local preferences also include `act_while_speaking`, `live_video_fps`, `cursor_speed`, and `overlay_style`.
 
 ### Browser commands
 
@@ -114,7 +115,7 @@ Glide uses a foreground handle and UI Automation identity. Use typed requests. T
 
 For numbered navigation, Glide holds the selected window's control references locally between commands for up to 20 seconds. The overlay receives only badge positions. A numbered click requires local review, including a screen preview, and consumes the list. Stop clears the list. Number commands recognized from typed input or local Whisper do not send the selection or preview to a model. This also applies when you retry a cancelled or expired selection.
 
-**Settings → More → Share button names** is off by default. Turning it on adds up to 48 control names, roles, center points and temporary references to supported model requests. Screen readers may see labels you can’t see in the app, including private text. Filtering can miss sensitive names. Treat the active connection and any upstream model provider as recipients. Changing the connection resets this option. The switch does not control text already visible in screenshots, audio, or previous requests.
+**Settings → More → Share button names** is off by default. Turning it on (or enabling **Allow everything**) adds up to 48 control names, roles, center points and temporary references to supported model requests. Screen readers may see labels you can’t see in the app, including private text. Filtering can miss sensitive names. Treat the active connection and any upstream model provider as recipients. Changing the connection resets this option. The switch does not control text already visible in screenshots, audio, or previous requests.
 
 Each list gets a new random prefix. The system’s window and control identifiers stay on your computer. Your AI can use one reference for a single click, subject to the usual approvals. Stop, a new view or using that view invalidates the list. Close-ups include no references. Glide checks the exact control again before sending input. If it can’t confirm the target or activate a referenced button directly, it pauses without trying a coordinate click.
 
@@ -176,6 +177,7 @@ Both downloads start only when you choose that AI in setup. Glide checks the siz
 
 - **ChatGPT.** If Codex isn’t installed, Glide downloads one pinned version from the npm registry. It checks the archive’s SHA-512 digest and extracts only Codex and its desktop tool host (`codex-code-mode-host`) to its data folder. It runs no install scripts. Choosing ChatGPT in setup can repair a missing helper. An existing complete CLI installation needs no download.
 - **Private on this computer.** The Qwen3-VL 2B model, 1.9 GB, from a Hugging Face repository owned by Qwen.
+- **Optional local Whisper speech models.** In **Settings → Voice**, you can optionally download larger multilingual `whisper.cpp` GGML models (`small-q5_1` 181 MB, `small-q8_0` 252 MB, `medium-q5_0` 514 MB, `large-v3-turbo-q5_0` 547 MB, `large-v3-turbo-q8_0` 834 MB) from `https://huggingface.co/ggerganov/whisper.cpp`. Downloads write to a `.part` file under `%APPDATA%\Glide\models\whisper\`, enforce exact byte length and SHA-256 verification before use, and delete partial or mismatched files automatically. Selected model ID is stored as `whisper_model`.
 
 **An API key is checked before it’s saved.** Glide makes one request to the service the key belongs to. For most services it reads the model or account information. TrustedRouter shows its models to anyone, so Glide sends it the word “Hi” instead, which can cost a fraction of a cent. If you pick the service yourself because the key could belong to several, only that one receives it.
 

@@ -27,6 +27,30 @@ pub enum OverlayAnnotation {
     Label { x: f64, y: f64, text: String },
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct AiCursor {
+    pub px: i32, // monitor-local pixel X
+    pub py: i32, // monitor-local pixel Y
+    pub clicking: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayTheme {
+    pub accent: (u8, u8, u8),
+    pub bg: (u8, u8, u8),
+    pub text: (u8, u8, u8),
+}
+
+impl Default for OverlayTheme {
+    fn default() -> Self {
+        Self {
+            accent: (245, 197, 24),
+            bg: (16, 49, 61),
+            text: (243, 245, 242),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum OverlayCmd {
     Render {
@@ -34,6 +58,8 @@ enum OverlayCmd {
         badges: Vec<NumberBadge>,
         annotations: Vec<OverlayAnnotation>,
         active_border: bool,
+        cursor: Option<AiCursor>,
+        theme: OverlayTheme,
     },
     Clear,
     Shutdown,
@@ -43,12 +69,14 @@ enum OverlayCmd {
 pub struct OverlayHandle {
     tx: mpsc::Sender<OverlayCmd>,
     hwnd_raw: Arc<Mutex<isize>>,
+    theme: Arc<Mutex<OverlayTheme>>,
 }
 
 impl OverlayHandle {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<OverlayCmd>();
         let hwnd_raw = Arc::new(Mutex::new(0isize));
+        let theme = Arc::new(Mutex::new(OverlayTheme::default()));
         let hwnd_bg = hwnd_raw.clone();
 
         #[cfg(windows)]
@@ -59,7 +87,17 @@ impl OverlayHandle {
             })
             .ok();
 
-        Self { tx, hwnd_raw }
+        Self {
+            tx,
+            hwnd_raw,
+            theme,
+        }
+    }
+
+    pub fn set_theme(&self, accent: (u8, u8, u8), bg: (u8, u8, u8), text: (u8, u8, u8)) {
+        if let Ok(mut t) = self.theme.lock() {
+            *t = OverlayTheme { accent, bg, text };
+        }
     }
 
     pub fn show(
@@ -69,11 +107,25 @@ impl OverlayHandle {
         annotations: Vec<OverlayAnnotation>,
         active_border: bool,
     ) {
+        self.show_with_cursor(mon, badges, annotations, active_border, None);
+    }
+
+    pub fn show_with_cursor(
+        &self,
+        mon: MonitorRect,
+        badges: Vec<NumberBadge>,
+        annotations: Vec<OverlayAnnotation>,
+        active_border: bool,
+        cursor: Option<AiCursor>,
+    ) {
+        let theme = self.theme.lock().map(|t| *t).unwrap_or_default();
         let _ = self.tx.send(OverlayCmd::Render {
             mon,
             badges,
             annotations,
             active_border,
+            cursor,
+            theme,
         });
         self.wake();
     }
@@ -249,11 +301,25 @@ mod win_impl {
                                 badges,
                                 annotations,
                                 active_border,
+                                cursor,
+                                theme,
                             } => {
-                                if badges.is_empty() && annotations.is_empty() && !active_border {
+                                if badges.is_empty()
+                                    && annotations.is_empty()
+                                    && !active_border
+                                    && cursor.is_none()
+                                {
                                     ShowWindow(hwnd, SW_HIDE);
                                 } else {
-                                    render_layered(hwnd, mon, &badges, &annotations, active_border);
+                                    render_layered(
+                                        hwnd,
+                                        mon,
+                                        &badges,
+                                        &annotations,
+                                        active_border,
+                                        cursor,
+                                        theme,
+                                    );
                                 }
                             }
                             OverlayCmd::Shutdown => {}
@@ -367,12 +433,93 @@ mod win_impl {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_circle_ring(
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+        cx: i32,
+        cy: i32,
+        radius: i32,
+        thick: i32,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8,
+    ) {
+        let r_out = (radius + thick).max(1);
+        let r_in = (radius - thick).max(0);
+        let out_sq = r_out * r_out;
+        let in_sq = r_in * r_in;
+        for dy in -r_out..=r_out {
+            for dx in -r_out..=r_out {
+                let d2 = dx * dx + dy * dy;
+                if d2 <= out_sq && d2 >= in_sq {
+                    put_px(buf, w, h, cx + dx, cy + dy, r, g, b, a);
+                }
+            }
+        }
+    }
+
+    /// Draw Glide's dedicated AI pointer (sharp sail-arrow with dark ink outline + optional click ring).
+    fn draw_ai_cursor(
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+        cur: AiCursor,
+        theme: OverlayTheme,
+    ) {
+        let (ar, ag, ab) = theme.accent;
+        let (br, bg, bb) = theme.bg;
+        if cur.clicking {
+            draw_circle_ring(buf, w, h, cur.px, cur.py, 15, 2, ar, ag, ab, 230);
+            draw_circle_ring(buf, w, h, cur.px, cur.py, 22, 1, ar, ag, ab, 130);
+        }
+        // Crisp 22px triangle arrow polygon pointing to `(cur.px, cur.py)`
+        let arrow_h = 22i32;
+        for dy in 0..=arrow_h {
+            let max_x = ((dy as f32) * 0.72).round() as i32;
+            for dx in 0..=max_x {
+                // Cut inner notch at bottom so it reads as a sleek pilot arrow
+                if dy > 15 && dx > 5 && dx < (max_x - 3) {
+                    continue;
+                }
+                let is_edge = dx == 0
+                    || dx == max_x
+                    || dy == 0
+                    || dy == arrow_h
+                    || (dy >= 15 && (5..=7).contains(&dx));
+                if is_edge {
+                    put_px(buf, w, h, cur.px + dx, cur.py + dy, br, bg, bb, 255);
+                } else {
+                    put_px(buf, w, h, cur.px + dx, cur.py + dy, ar, ag, ab, 255);
+                }
+            }
+        }
+        // Outer outline glow-free crisp 1px left/top edge
+        for dy in 0..=arrow_h {
+            put_px(buf, w, h, cur.px - 1, cur.py + dy, br, bg, bb, 240);
+        }
+        // Small Glide badge pill below/right of the cursor
+        let bx = cur.px + 18;
+        let by = cur.py + 18;
+        fill_rect(buf, w, h, bx, by, 14, 14, br, bg, bb, 245);
+        stroke_rect(buf, w, h, bx, by, 14, 14, 2, ar, ag, ab, 255);
+        fill_rect(buf, w, h, bx + 5, by + 4, 4, 6, ar, ag, ab, 255);
+    }
+
+    fn rgb_to_colorref(rgb: (u8, u8, u8)) -> u32 {
+        (rgb.0 as u32) | ((rgb.1 as u32) << 8) | ((rgb.2 as u32) << 16)
+    }
+
     unsafe fn render_layered(
         hwnd: HWND,
         mon: MonitorRect,
         badges: &[NumberBadge],
         annotations: &[OverlayAnnotation],
         active_border: bool,
+        cursor: Option<AiCursor>,
+        theme: OverlayTheme,
     ) {
         let w = mon.width.max(1) as usize;
         let h = mon.height.max(1) as usize;
@@ -407,9 +554,19 @@ mod win_impl {
         let buf = std::slice::from_raw_parts_mut(bits as *mut u8, w * h * 4);
         buf.fill(0);
 
-        // 1. Active monitor border (beacon teal #5fd3c2)
+        let (ar, ag, ab) = theme.accent;
+        let (br, bg, bb) = theme.bg;
+        let text_cref = rgb_to_colorref(theme.text);
+        let accent_cref = rgb_to_colorref(theme.accent);
+
+        // 1. Active monitor border (beacon teal on Fairway, theme accent otherwise)
         if active_border {
-            stroke_rect(buf, w, h, 0, 0, w as i32, h as i32, 4, 95, 211, 194, 215);
+            let (er, eg, eb) = if theme.accent == (245, 197, 24) {
+                (95, 211, 194)
+            } else {
+                (ar, ag, ab)
+            };
+            stroke_rect(buf, w, h, 0, 0, w as i32, h as i32, 4, er, eg, eb, 215);
         }
 
         // Prepare font for badges & labels
@@ -446,8 +603,8 @@ mod win_impl {
                     let py = ((*y / 1000.0) * (h as f64)).round() as i32;
                     let pw = ((*rw / 1000.0) * (w as f64)).round().max(12.0) as i32;
                     let ph = ((*rh / 1000.0) * (h as f64)).round().max(12.0) as i32;
-                    fill_rect(buf, w, h, px, py, pw, ph, 245, 197, 24, 34);
-                    stroke_rect(buf, w, h, px, py, pw, ph, 3, 245, 197, 24, 240);
+                    fill_rect(buf, w, h, px, py, pw, ph, ar, ag, ab, 34);
+                    stroke_rect(buf, w, h, px, py, pw, ph, 3, ar, ag, ab, 240);
                 }
                 OverlayAnnotation::Line {
                     x,
@@ -469,9 +626,9 @@ mod win_impl {
                     let ph = 30;
                     let lx = (px - pw / 2).clamp(6, (w as i32 - pw - 6).max(6));
                     let ly = (py - ph / 2).clamp(6, (h as i32 - ph - 6).max(6));
-                    fill_rect(buf, w, h, lx, ly, pw, ph, 16, 49, 61, 242);
-                    stroke_rect(buf, w, h, lx, ly, pw, ph, 2, 95, 211, 194, 245);
-                    SetTextColor(mem_dc, 0x00F2F5F3); // BGR for #f3f5f2
+                    fill_rect(buf, w, h, lx, ly, pw, ph, br, bg, bb, 242);
+                    stroke_rect(buf, w, h, lx, ly, pw, ph, 2, ar, ag, ab, 245);
+                    SetTextColor(mem_dc, text_cref);
                     let wide: Vec<u16> = clean.encode_utf16().collect();
                     let mut r = RECT {
                         left: lx,
@@ -497,9 +654,9 @@ mod win_impl {
             let bh = 24;
             let lx = (b.px - bw / 2).clamp(2, (w as i32 - bw - 2).max(2));
             let ly = (b.py - bh / 2).clamp(2, (h as i32 - bh - 2).max(2));
-            fill_rect(buf, w, h, lx, ly, bw, bh, 16, 49, 61, 245);
-            stroke_rect(buf, w, h, lx, ly, bw, bh, 2, 245, 197, 24, 255);
-            SetTextColor(mem_dc, 0x0018C5F5); // BGR for signal yellow #f5c518
+            fill_rect(buf, w, h, lx, ly, bw, bh, br, bg, bb, 245);
+            stroke_rect(buf, w, h, lx, ly, bw, bh, 2, ar, ag, ab, 255);
+            SetTextColor(mem_dc, accent_cref);
             let txt = b.index.to_string();
             let wide: Vec<u16> = txt.encode_utf16().collect();
             let mut r = RECT {
@@ -516,6 +673,11 @@ mod win_impl {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
             );
             restore_text_alpha(buf, w, h, lx, ly, bw, bh);
+        }
+
+        // 4. Dedicated Glide AI pointer overlay
+        if let Some(cur) = cursor {
+            draw_ai_cursor(buf, w, h, cur, theme);
         }
 
         let dst_pt = POINT { x: mon.x, y: mon.y };

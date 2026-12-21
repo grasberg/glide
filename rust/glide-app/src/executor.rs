@@ -11,7 +11,7 @@
 //! 7. Verify scroll movement (`scroll_check_data_url`) and never auto-retry clicks or typing.
 
 use crate::audio_io::{AudioPlayer, MicCapture, MicEvent};
-use crate::config::{AppConfig, Provider, ReviewMode, WorkflowStore};
+use crate::config::{AppConfig, Provider, ReviewMode, SpeechMode, WorkflowStore};
 use crate::overlay::{NumberBadge, OverlayAnnotation, OverlayHandle};
 use crate::providers::{
     build_system_prompt, call_provider, spawn_gemini_live, verify_connection, ChatMessage,
@@ -54,6 +54,16 @@ pub enum UiEvent {
     MonitorsUpdated(Vec<MonitorRect>, usize),
     VerifyResult(Result<String, String>),
     DiagnosticReport(String),
+    WhisperDownloadProgress {
+        model_id: String,
+        downloaded: u64,
+        total: u64,
+    },
+    WhisperDownloadDone {
+        model_id: String,
+        result: Result<String, String>,
+    },
+    WhisperModelDeleted(String),
 }
 
 pub enum AppCommand {
@@ -65,6 +75,9 @@ pub enum AppCommand {
     SelectScreen(usize),
     VerifyConfig(AppConfig),
     RunSelfCheck,
+    DownloadWhisperModel(String),
+    CancelWhisperDownload,
+    DeleteWhisperModel(String),
     Shutdown,
 }
 
@@ -133,13 +146,30 @@ pub fn spawn_runtime(
             let monitors = glide_core::system::enum_monitors();
             {
                 let c = cfg.lock().await;
+                let (accent, bg, text) = c.overlay_style.colors();
+                overlay.set_theme(accent, bg, text);
                 let idx = c.screen_index.min(monitors.len().saturating_sub(1));
                 emit(UiEvent::MonitorsUpdated(monitors, idx));
             }
+            // Warm the Windows app index in the background so the first "open" command is instant.
+            std::thread::spawn(|| {
+                glide_core::app_index::warm_app_index();
+            });
 
-            // Video frame ticker for Gemini Live mode (1 fps)
-            let mut live_video_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            // Adaptive video frame ticker for Gemini Live mode (1/2/4 fps with frame-diff skip)
+            let mut active_live_fps = cfg.lock().await.live_video_fps.clamp(1, 4);
+            let mut live_video_tick = tokio::time::interval(std::time::Duration::from_millis(
+                1000 / (active_live_fps as u64),
+            ));
             live_video_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_live_frame: Option<String> = None;
+
+            // Single-task steering state (enforces RUN-3: only one task controls desktop at a time)
+            let mut active_task: Option<ActiveTaskHandle> = None;
+            // Tracks an early mid-sentence local command so final transcript won't run it twice
+            let mut last_early_local_cmd: Option<String> = None;
+            // Cancel token for an active Whisper model download
+            let mut whisper_dl_cancel: Option<Arc<AtomicBool>> = None;
 
             loop {
                 tokio::select! {
@@ -147,6 +177,9 @@ pub fn spawn_runtime(
                         match cmd {
                             AppCommand::Shutdown => {
                                 cancel_bg.store(true, Ordering::SeqCst);
+                                if let Some(ref c) = whisper_dl_cancel {
+                                    c.store(true, Ordering::SeqCst);
+                                }
                                 overlay.shutdown();
                                 if let Some(m) = active_mic.take() { m.stop_and_flush(); }
                                 if let Some(ltx) = active_live_tx.take() { let _ = ltx.send(LiveClientInput::Stop); }
@@ -186,6 +219,18 @@ pub fn spawn_runtime(
                             }
                             AppCommand::UpdateConfig(new_cfg) => {
                                 let _ = new_cfg.save();
+                                let (accent, bg, text) = new_cfg.overlay_style.colors();
+                                overlay.set_theme(accent, bg, text);
+                                let new_fps = new_cfg.live_video_fps.clamp(1, 4);
+                                if new_fps != active_live_fps {
+                                    active_live_fps = new_fps;
+                                    live_video_tick = tokio::time::interval(
+                                        std::time::Duration::from_millis(1000 / (new_fps as u64)),
+                                    );
+                                    live_video_tick.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Skip,
+                                    );
+                                }
                                 #[cfg(windows)]
                                 {
                                     let _ = glide_core::system::set_open_at_login(new_cfg.open_at_login);
@@ -216,6 +261,75 @@ pub fn spawn_runtime(
                                 let report = run_diagnostics(&cfg, &uia).await;
                                 emit(UiEvent::DiagnosticReport(report));
                             }
+                            AppCommand::DownloadWhisperModel(model_id) => {
+                                if let Some(prev) = whisper_dl_cancel.take() {
+                                    prev.store(true, Ordering::SeqCst);
+                                }
+                                let dl_cancel = Arc::new(AtomicBool::new(false));
+                                whisper_dl_cancel = Some(dl_cancel.clone());
+                                let ui_dl = ui_tx.clone();
+                                let rp_dl = repaint.clone();
+                                let cfg_dl = cfg.clone();
+                                let id_clone = model_id.clone();
+                                tokio::spawn(async move {
+                                    let ui_p = ui_dl.clone();
+                                    let rp_p = rp_dl.clone();
+                                    let id_p = id_clone.clone();
+                                    let res = crate::servers::download_whisper_model(
+                                        &id_clone,
+                                        dl_cancel,
+                                        move |downloaded, total| {
+                                            let _ = ui_p.send(UiEvent::WhisperDownloadProgress {
+                                                model_id: id_p.clone(),
+                                                downloaded,
+                                                total,
+                                            });
+                                            (rp_p)();
+                                        },
+                                    )
+                                    .await;
+                                    match res {
+                                        Ok(_) => {
+                                            let mut c = cfg_dl.lock().await;
+                                            c.whisper_model = id_clone.clone();
+                                            let _ = c.save();
+                                            let label = crate::config::find_whisper_spec(&id_clone)
+                                                .map(|s| format!("{} ({})", s.label, s.size_label))
+                                                .unwrap_or_else(|| id_clone.clone());
+                                            let _ = ui_dl.send(UiEvent::WhisperDownloadDone {
+                                                model_id: id_clone,
+                                                result: Ok(format!("Ready to use {label}")),
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = ui_dl.send(UiEvent::WhisperDownloadDone {
+                                                model_id: id_clone,
+                                                result: Err(e),
+                                            });
+                                        }
+                                    }
+                                    (rp_dl)();
+                                });
+                            }
+                            AppCommand::CancelWhisperDownload => {
+                                if let Some(c) = whisper_dl_cancel.take() {
+                                    c.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            AppCommand::DeleteWhisperModel(model_id) => {
+                                let is_active = cfg.lock().await.whisper_model == model_id;
+                                if is_active {
+                                    whisper.lock().await.stop().await;
+                                    let mut c = cfg.lock().await;
+                                    c.whisper_model = "base-q5_1".to_string();
+                                    let _ = c.save();
+                                }
+                                if let Err(e) = crate::config::AppConfig::delete_whisper_model(&model_id) {
+                                    emit(UiEvent::Error(e));
+                                } else {
+                                    emit(UiEvent::WhisperModelDeleted(model_id));
+                                }
+                            }
                             AppCommand::ToggleMic => {
                                 if active_mic.is_some() {
                                     if let Some(m) = active_mic.take() {
@@ -233,33 +347,74 @@ pub fn spawn_runtime(
                                     emit(UiEvent::Status { text: "Ready".into(), wave: WaveMode::Idle });
                                 } else {
                                     let c = cfg.lock().await.clone();
-                                    let use_live = c.provider == Provider::Gemini && c.voice_live && c.api_key(Provider::Gemini).is_some();
+                                    let gemini_key = c.api_key(Provider::Gemini);
+                                    if matches!(c.speech_mode, SpeechMode::GeminiLive | SpeechMode::GeminiStt)
+                                        && gemini_key.is_none()
+                                    {
+                                        emit(UiEvent::Error(
+                                            c.missing_key_message(Provider::Gemini, "Settings → Voice"),
+                                        ));
+                                        continue;
+                                    }
+                                    let use_live = c.speech_mode == SpeechMode::GeminiLive;
                                     if use_live {
-                                        let key = c.api_key(Provider::Gemini).unwrap();
+                                        let key = gemini_key.unwrap();
                                         let mons = glide_core::system::enum_monitors();
                                         let mon = mons.get(c.screen_index).copied().unwrap_or(mons[0]);
-                                        let sys = build_system_prompt(&c, &format!("Screen {} ({}x{})", mon.index + 1, mon.width, mon.height));
+                                        let sys = build_system_prompt(
+                                            &c,
+                                            &format!("Screen {} ({}x{})", mon.index + 1, mon.width, mon.height),
+                                        );
                                         let (ltx, lrx) = mpsc::unbounded_channel();
-                                        spawn_gemini_live(key, sys, lrx, live_ev_tx.clone());
+                                        spawn_gemini_live(
+                                            key,
+                                            c.gemini_live_model.clone(),
+                                            c.gemini_live_voice.clone(),
+                                            sys,
+                                            lrx,
+                                            live_ev_tx.clone(),
+                                        );
                                         active_live_tx = Some(ltx);
-                                        active_player = AudioPlayer::start(level_bg.clone()).ok();
+                                        // Only start speaker output when user wants voice replies (`Text only` stays silent!)
+                                        active_player = if c.gemini_live_reply_audio {
+                                            AudioPlayer::start(level_bg.clone()).ok()
+                                        } else {
+                                            None
+                                        };
                                     }
                                     let pref = if c.mic_device.trim().is_empty() {
                                         None
                                     } else {
                                         Some(c.mic_device.as_str())
                                     };
-                                    match MicCapture::start(16_000, use_live, pref, level_bg.clone(), mic_tx.clone()) {
+                                    let emit_early =
+                                        c.speech_mode == SpeechMode::LocalWhisper && c.act_while_speaking;
+                                    last_early_local_cmd = None;
+                                    last_live_frame = None;
+                                    match MicCapture::start(
+                                        16_000,
+                                        use_live,
+                                        emit_early,
+                                        pref,
+                                        level_bg.clone(),
+                                        mic_tx.clone(),
+                                    ) {
                                         Ok(mic) => {
                                             active_mic = Some(mic);
                                             emit(UiEvent::MicState(true));
+                                            let label = match c.speech_mode {
+                                                SpeechMode::GeminiLive => "Gemini Live listening…",
+                                                SpeechMode::GeminiStt => "Listening (Gemini STT)…",
+                                                SpeechMode::LocalWhisper => "Listening (local Whisper)…",
+                                            };
                                             emit(UiEvent::Status {
-                                                text: if use_live { "Gemini Live listening…".into() } else { "Listening (local Whisper)…".into() },
+                                                text: label.into(),
                                                 wave: WaveMode::Listening,
                                             });
                                         }
                                         Err(e) => {
                                             active_live_tx = None;
+                                            active_player = None;
                                             emit(UiEvent::Error(e));
                                             emit(UiEvent::MicState(false));
                                         }
@@ -273,14 +428,34 @@ pub fn spawn_runtime(
                                 }
                                 if glide_core::commands::spoken_stop(&trimmed) {
                                     cancel_bg.store(true, Ordering::SeqCst);
+                                    if let Some(ref t) = active_task {
+                                        t.steer_notify.notify_waiters();
+                                    }
                                     overlay.clear();
                                     hide_numbers(&numbers, &overlay, &ui_tx, &repaint).await;
                                     emit(UiEvent::Status { text: "Stopped.".into(), wave: WaveMode::Idle });
                                     continue;
                                 }
 
+                                // In Gemini Live mode, forward typed instructions seamlessly into the live session!
+                                if let Some(ref ltx) = active_live_tx {
+                                    let _ = ltx.send(LiveClientInput::Text(trimmed));
+                                    emit(UiEvent::Status { text: "Sent to Gemini Live…".into(), wave: WaveMode::Thinking });
+                                    continue;
+                                }
+
+                                // Mid-task steering: if a task is already running, steer it instead of spawning a competing task!
+                                if let Some(ref t) = active_task {
+                                    if t.running.load(Ordering::SeqCst) {
+                                        let _ = t.steer_tx.send(trimmed);
+                                        t.steer_notify.notify_waiters();
+                                        emit(UiEvent::Status { text: "Steering active task…".into(), wave: WaveMode::Thinking });
+                                        continue;
+                                    }
+                                }
+
                                 cancel_bg.store(false, Ordering::SeqCst);
-                                spawn_prompt_task(
+                                active_task = Some(spawn_prompt_task(
                                     trimmed,
                                     &cfg,
                                     &http,
@@ -294,7 +469,7 @@ pub fn spawn_runtime(
                                     &cancel_bg,
                                     &ui_tx,
                                     &repaint,
-                                );
+                                ));
                             }
                         }
                     }
@@ -306,21 +481,135 @@ pub fn spawn_runtime(
                                     let _ = ltx.send(LiveClientInput::AudioPcm16k(pcm));
                                 }
                             }
+                            MicEvent::PartialWav(wav) => {
+                                let c = cfg.lock().await.clone();
+                                if c.speech_mode != SpeechMode::LocalWhisper || !c.act_while_speaking
+                                {
+                                    continue;
+                                }
+                                let lang = c.language.code().to_string();
+                                if let Ok(text) = whisper
+                                    .lock()
+                                    .await
+                                    .transcribe(wav, &lang, &c.whisper_model)
+                                    .await
+                                {
+                                    let clean = text.trim();
+                                    if clean.is_empty() || clean.starts_with('[') || clean.starts_with('(') {
+                                        continue;
+                                    }
+                                    if glide_core::commands::spoken_stop(clean) {
+                                        cancel_bg.store(true, Ordering::SeqCst);
+                                        if let Some(ref t) = active_task {
+                                            t.steer_notify.notify_waiters();
+                                        }
+                                        overlay.clear();
+                                        emit(UiEvent::Status { text: "Stopped.".into(), wave: WaveMode::Idle });
+                                        continue;
+                                    }
+                                    // Act mid-sentence ONLY for unambiguous safe local commands (open/scroll/switch_screen/safe keys)
+                                    if let Some(local_step) =
+                                        glide_core::commands::parse_local_with_options(clean, &lang, c.allow_all)
+                                    {
+                                        let step = step_out_to_step(local_step);
+                                        let key = format!("{}:{}", step.action, step.text.as_deref().unwrap_or(""));
+                                        if !glide_core::controls::needs_review(&step.action, step.text.as_deref())
+                                            && last_early_local_cmd.as_deref() != Some(key.as_str())
+                                        {
+                                            last_early_local_cmd = Some(key);
+                                            cancel_bg.store(false, Ordering::SeqCst);
+                                            active_task = Some(spawn_prompt_task(
+                                                clean.to_string(),
+                                                &cfg,
+                                                &http,
+                                                &llama,
+                                                &uia,
+                                                &history,
+                                                &workflows,
+                                                &numbers,
+                                                &overlay,
+                                                &target_bg,
+                                                &cancel_bg,
+                                                &ui_tx,
+                                                &repaint,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                             MicEvent::UtteranceWav(wav) => {
-                                let lang = cfg.lock().await.language.code().to_string();
-                                emit(UiEvent::Status { text: "Transcribing locally…".into(), wave: WaveMode::Thinking });
-                                let res = whisper.lock().await.transcribe(wav, &lang).await;
+                                let c = cfg.lock().await.clone();
+                                let lang = c.language.code().to_string();
+                                let res = match c.speech_mode {
+                                    SpeechMode::GeminiStt => {
+                                        emit(UiEvent::Status {
+                                            text: "Transcribing (Gemini STT)…".into(),
+                                            wave: WaveMode::Thinking,
+                                        });
+                                        match c.api_key(Provider::Gemini) {
+                                            Some(key) => {
+                                                crate::providers::transcribe_with_gemini(
+                                                    &http,
+                                                    &key,
+                                                    &c.gemini_stt_model,
+                                                    wav,
+                                                    &lang,
+                                                )
+                                                .await
+                                            }
+                                            None => Err(
+                                                c.missing_key_message(Provider::Gemini, "Settings → Voice"),
+                                            ),
+                                        }
+                                    }
+                                    _ => {
+                                        emit(UiEvent::Status {
+                                            text: "Transcribing locally…".into(),
+                                            wave: WaveMode::Thinking,
+                                        });
+                                        whisper
+                                            .lock()
+                                            .await
+                                            .transcribe(wav, &lang, &c.whisper_model)
+                                            .await
+                                    }
+                                };
+                                let prior_early = last_early_local_cmd.take();
                                 match res {
                                     Ok(text) => {
                                         let clean = text.trim();
                                         if !clean.is_empty() && !clean.starts_with('[') && !clean.starts_with('(') {
                                             if glide_core::commands::spoken_stop(clean) {
                                                 cancel_bg.store(true, Ordering::SeqCst);
+                                                if let Some(ref t) = active_task {
+                                                    t.steer_notify.notify_waiters();
+                                                }
                                                 overlay.clear();
                                                 emit(UiEvent::Status { text: "Stopped.".into(), wave: WaveMode::Idle });
                                             } else {
+                                                // Skip duplicate execution if this exact local command already ran mid-sentence
+                                                if let (Some(prev), Some(local_step)) = (
+                                                    prior_early.as_deref(),
+                                                    glide_core::commands::parse_local_with_options(clean, &lang, c.allow_all),
+                                                ) {
+                                                    let step = step_out_to_step(local_step);
+                                                    let key = format!("{}:{}", step.action, step.text.as_deref().unwrap_or(""));
+                                                    if key == prev {
+                                                        emit(UiEvent::Status { text: "Ready".into(), wave: WaveMode::Idle });
+                                                        continue;
+                                                    }
+                                                }
+                                                // Mid-task steering by voice too!
+                                                if let Some(ref t) = active_task {
+                                                    if t.running.load(Ordering::SeqCst) {
+                                                        let _ = t.steer_tx.send(clean.to_string());
+                                                        t.steer_notify.notify_waiters();
+                                                        emit(UiEvent::Status { text: "Steering active task…".into(), wave: WaveMode::Thinking });
+                                                        continue;
+                                                    }
+                                                }
                                                 cancel_bg.store(false, Ordering::SeqCst);
-                                                spawn_prompt_task(
+                                                active_task = Some(spawn_prompt_task(
                                                     clean.to_string(),
                                                     &cfg,
                                                     &http,
@@ -334,10 +623,15 @@ pub fn spawn_runtime(
                                                     &cancel_bg,
                                                     &ui_tx,
                                                     &repaint,
-                                                );
+                                                ));
                                             }
                                         } else {
-                                            emit(UiEvent::Status { text: "Listening (local Whisper)…".into(), wave: WaveMode::Listening });
+                                            let idle_lbl = if c.speech_mode == SpeechMode::GeminiStt {
+                                                "Listening (Gemini STT)…"
+                                            } else {
+                                                "Listening (local Whisper)…"
+                                            };
+                                            emit(UiEvent::Status { text: idle_lbl.into(), wave: WaveMode::Listening });
                                         }
                                     }
                                     Err(e) => {
@@ -360,6 +654,15 @@ pub fn spawn_runtime(
                                 }
                                 emit(UiEvent::Status { text: "Speaking…".into(), wave: WaveMode::Speaking });
                             }
+                            LiveServerEvent::InputTranscript(heard) => {
+                                let short = glide_core::approval::visible(heard.trim());
+                                if !short.is_empty() {
+                                    emit(UiEvent::Status {
+                                        text: format!("Heard: {short}"),
+                                        wave: WaveMode::Listening,
+                                    });
+                                }
+                            }
                             LiveServerEvent::TextDelta(t) => {
                                 emit(UiEvent::ReplyDelta(t));
                             }
@@ -371,17 +674,26 @@ pub fn spawn_runtime(
                             }
                             LiveServerEvent::ToolCall { id, steps } => {
                                 let c = cfg.lock().await.clone();
-                                let res_str = execute_validated_batch(
+                                let res_str = match execute_validated_batch(
                                     steps,
                                     &c,
                                     BatchOrigin::Model,
+                                    &[],
                                     &uia,
                                     &overlay,
                                     &target_bg,
                                     &cancel_bg,
                                     &ui_tx,
                                     &repaint,
-                                ).await.unwrap_or_else(|e| format!("Blocked: {e}"));
+                                ).await {
+                                    Ok(outcome) => {
+                                        if let Some(scr) = outcome.active_screen {
+                                            cfg.lock().await.screen_index = scr;
+                                        }
+                                        outcome.summary
+                                    }
+                                    Err(e) => format!("Blocked: {e}"),
+                                };
                                 if let Some(ref ltx) = active_live_tx {
                                     let _ = ltx.send(LiveClientInput::ToolResponse { id, result: res_str });
                                 }
@@ -389,8 +701,12 @@ pub fn spawn_runtime(
                             LiveServerEvent::Closed(msg) => {
                                 active_live_tx = None;
                                 if let Some(m) = active_mic.take() { m.stop_and_flush(); }
+                                active_player = None;
+                                level_bg.store(0.0f32.to_bits(), Ordering::Relaxed);
                                 emit(UiEvent::MicState(false));
-                                emit(UiEvent::Status { text: msg, wave: WaveMode::Idle });
+                                // The session ended without the person asking, so say why.
+                                emit(UiEvent::Error(msg));
+                                emit(UiEvent::Status { text: "Ready".into(), wave: WaveMode::Idle });
                             }
                         }
                     }
@@ -400,8 +716,12 @@ pub fn spawn_runtime(
                         let mons = glide_core::system::enum_monitors();
                         let mon = mons.get(c.screen_index).copied().unwrap_or(mons[0]);
                         if let Ok(b64) = glide_core::system::capture_monitor_jpeg_raw_b64(mon, 60) {
-                            if let Some(ref ltx) = active_live_tx {
-                                let _ = ltx.send(LiveClientInput::VideoJpegB64(b64));
+                            // Adaptive frame-diff skip: avoid re-sending identical frames at higher FPS
+                            if last_live_frame.as_deref() != Some(b64.as_str()) {
+                                if let Some(ref ltx) = active_live_tx {
+                                    let _ = ltx.send(LiveClientInput::VideoJpegB64(b64.clone()));
+                                }
+                                last_live_frame = Some(b64);
                             }
                         }
                     }
@@ -415,6 +735,20 @@ pub fn spawn_runtime(
         cancel_flag,
         audio_level,
         last_target_hwnd,
+    }
+}
+
+/// Handle for the single active desktop task, supporting mid-task steering & instant cancellation.
+struct ActiveTaskHandle {
+    running: Arc<AtomicBool>,
+    steer_tx: mpsc::UnboundedSender<String>,
+    steer_notify: Arc<tokio::sync::Notify>,
+}
+
+struct RunningGuard(Arc<AtomicBool>);
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -433,7 +767,13 @@ fn spawn_prompt_task(
     cancel: &Arc<AtomicBool>,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
-) {
+) -> ActiveTaskHandle {
+    let running = Arc::new(AtomicBool::new(true));
+    let (steer_tx, steer_rx) = mpsc::unbounded_channel::<String>();
+    let steer_notify = Arc::new(tokio::sync::Notify::new());
+
+    let running_bg = running.clone();
+    let notify_bg = steer_notify.clone();
     let cfg_c = cfg.clone();
     let http_c = http.clone();
     let llama_c = llama.clone();
@@ -447,12 +787,18 @@ fn spawn_prompt_task(
     let ui_c = ui_tx.clone();
     let rp = repaint.clone();
     tokio::spawn(async move {
+        let _guard = RunningGuard(running_bg);
         handle_user_prompt(
-            prompt, cfg_c, http_c, llama_c, uia_c, hist_c, wf_c, num_c, ov_c, tgt_c, cancel_c,
-            ui_c, rp,
+            prompt, steer_rx, notify_bg, cfg_c, http_c, llama_c, uia_c, hist_c, wf_c, num_c,
+            ov_c, tgt_c, cancel_c, ui_c, rp,
         )
         .await;
     });
+    ActiveTaskHandle {
+        running,
+        steer_tx,
+        steer_notify,
+    }
 }
 
 /// Restore focus to the user's last active non-Glide window before sending input or inspecting UIA.
@@ -552,6 +898,8 @@ async fn show_numbers(
 #[allow(clippy::too_many_arguments)]
 async fn handle_user_prompt(
     prompt: String,
+    mut steer_rx: mpsc::UnboundedReceiver<String>,
+    steer_notify: Arc<tokio::sync::Notify>,
     cfg_arc: Arc<Mutex<AppConfig>>,
     http: reqwest::Client,
     llama: Arc<Mutex<LlamaManager>>,
@@ -570,7 +918,7 @@ async fn handle_user_prompt(
         (repaint)();
     };
 
-    let cfg = cfg_arc.lock().await.clone();
+    let mut cfg = cfg_arc.lock().await.clone();
     emit(UiEvent::ReplyReset);
 
     // 1. Built-in self-check command (local)
@@ -631,6 +979,7 @@ async fn handle_user_prompt(
                         vec![step],
                         &cfg_click,
                         BatchOrigin::NumberedClick,
+                        &[],
                         &uia,
                         &overlay,
                         &last_target,
@@ -640,9 +989,10 @@ async fn handle_user_prompt(
                     )
                     .await
                     {
-                        Ok(msg) => emit(UiEvent::ReplyComplete(format!(
-                            "Clicked #{idx} ({}) — {msg}",
-                            if ctrl.name.is_empty() { &ctrl.role } else { &ctrl.name }
+                        Ok(outcome) => emit(UiEvent::ReplyComplete(format!(
+                            "Clicked #{idx} ({}) — {}",
+                            if ctrl.name.is_empty() { &ctrl.role } else { &ctrl.name },
+                            outcome.summary
                         ))),
                         Err(e) => emit(UiEvent::Error(e)),
                     }
@@ -699,6 +1049,7 @@ async fn handle_user_prompt(
             vec![step],
             &cfg,
             BatchOrigin::LocalCommand,
+            &[],
             &uia,
             &overlay,
             &last_target,
@@ -708,13 +1059,16 @@ async fn handle_user_prompt(
         )
         .await
         {
-            Ok(summary) => {
+            Ok(outcome) => {
                 let mons = glide_core::system::enum_monitors();
                 let mut c = cfg_arc.lock().await;
-                let idx = c.screen_index.min(mons.len().saturating_sub(1));
+                let idx = outcome
+                    .active_screen
+                    .unwrap_or(c.screen_index)
+                    .min(mons.len().saturating_sub(1));
                 c.screen_index = idx;
                 emit(UiEvent::MonitorsUpdated(mons, idx));
-                emit(UiEvent::ReplyComplete(summary));
+                emit(UiEvent::ReplyComplete(outcome.summary));
             }
             Err(e) => emit(UiEvent::Error(e)),
         }
@@ -748,7 +1102,9 @@ async fn handle_user_prompt(
 
     let follow_up_only = glide_core::conversation::is_conversation_followup(&prompt);
 
-    for turn in 0..6 {
+    let mut turn = 0usize;
+    let mut max_turns = 6usize;
+    while turn < max_turns {
         if cancel.load(Ordering::SeqCst) {
             overlay.clear();
             emit(UiEvent::Status {
@@ -757,6 +1113,15 @@ async fn handle_user_prompt(
             });
             return;
         }
+        // Refresh live steering updates queued while the previous batch ran
+        let mut pending_steers = Vec::new();
+        while let Ok(st) = steer_rx.try_recv() {
+            pending_steers.push(st);
+        }
+        if !pending_steers.is_empty() {
+            max_turns = (max_turns + 2).min(12);
+        }
+        turn += 1;
 
         let mons = glide_core::system::enum_monitors();
         let mon = mons.get(cfg.screen_index).copied().unwrap_or(mons[0]);
@@ -767,16 +1132,51 @@ async fn handle_user_prompt(
             glide_core::system::capture_monitor_jpeg(mon, 74).ok()
         };
 
-        let user_msg = if turn == 0 {
+        // Attach single-use UIA control refs when opted in (`share_controls`) or `allow_all` is enabled.
+        let bound_refs: Vec<BoundControlRef> = if (cfg.share_controls || cfg.allow_all)
+            && screenshot.is_some()
+        {
+            restore_target_focus(&last_target).await;
+            build_bound_control_refs(&uia, mon, 48).await
+        } else {
+            Vec::new()
+        };
+        let controls_block = format_control_refs_for_prompt(&bound_refs);
+
+        let user_msg = if turn == 1 && pending_steers.is_empty() {
+            let mut text = prompt.clone();
+            if !controls_block.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&controls_block);
+            }
             ChatMessage {
                 role: "user".into(),
-                text: prompt.clone(),
+                text,
+                image_data_url: screenshot,
+            }
+        } else if !pending_steers.is_empty() {
+            let joined = pending_steers.join(" | ");
+            let mut text = format!(
+                "USER STEERING UPDATE mid-task: {joined}\nAdjust your plan immediately using this latest screen."
+            );
+            if !controls_block.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&controls_block);
+            }
+            ChatMessage {
+                role: "user".into(),
+                text,
                 image_data_url: screenshot,
             }
         } else {
+            let mut text = "Here is the updated screen after the previous desktop step. Continue if needed, or reply concisely that it is done.".to_string();
+            if !controls_block.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&controls_block);
+            }
             ChatMessage {
                 role: "user".into(),
-                text: "Here is the updated screen after the previous desktop step. Continue if needed, or reply concisely that it is done.".into(),
+                text,
                 image_data_url: screenshot,
             }
         };
@@ -809,18 +1209,39 @@ async fn handle_user_prompt(
 
         let ui_stream = ui_tx.clone();
         let rp_stream = repaint.clone();
-        let result = call_provider(
-            &http,
-            &cfg,
-            local_llama_url.as_deref(),
-            &sys_prompt,
-            &snapshot_hist,
-            move |delta| {
-                let _ = ui_stream.send(UiEvent::ReplyDelta(delta.to_string()));
-                (rp_stream)();
-            },
-        )
-        .await;
+        let result = tokio::select! {
+            res = call_provider(
+                &http,
+                &cfg,
+                local_llama_url.as_deref(),
+                &sys_prompt,
+                &snapshot_hist,
+                move |delta| {
+                    let _ = ui_stream.send(UiEvent::ReplyDelta(delta.to_string()));
+                    (rp_stream)();
+                },
+            ) => Some(res),
+            _ = steer_notify.notified() => None,
+        };
+
+        let Some(result) = result else {
+            if cancel.load(Ordering::SeqCst) {
+                overlay.clear();
+                emit(UiEvent::Status {
+                    text: "Stopped.".into(),
+                    wave: WaveMode::Idle,
+                });
+                return;
+            }
+            // Interrupted by mid-task steering! Replan immediately on next iteration with fresh screen.
+            emit(UiEvent::ReplyReset);
+            emit(UiEvent::Status {
+                text: "Updating plan…".into(),
+                wave: WaveMode::Thinking,
+            });
+            max_turns = (max_turns + 2).min(12);
+            continue;
+        };
 
         let out = match result {
             Ok(o) => o,
@@ -862,6 +1283,7 @@ async fn handle_user_prompt(
             out.steps,
             &cfg,
             BatchOrigin::Model,
+            &bound_refs,
             &uia,
             &overlay,
             &last_target,
@@ -871,13 +1293,19 @@ async fn handle_user_prompt(
         )
         .await
         {
-            Ok(summary) => {
+            Ok(outcome) => {
+                // Keep loop & shared config in sync when `switch_screen` or `open` changed the active monitor!
+                if let Some(new_scr) = outcome.active_screen {
+                    cfg.screen_index = new_scr;
+                    cfg_arc.lock().await.screen_index = new_scr;
+                }
                 history_arc.lock().await.push(ChatMessage {
                     role: "assistant".into(),
-                    text: format!("[Executed desktop actions: {summary}]"),
+                    text: format!("[Executed desktop actions: {}]", outcome.summary),
                     image_data_url: None,
                 });
-                tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+                let settle_ms = if outcome.waited_for_window { 180 } else { 320 };
+                tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
             }
             Err(e) => {
                 overlay.clear();
@@ -1034,25 +1462,103 @@ fn step_needs_approval(
     }
 }
 
+/// Single-use UIA control binding exposed to the AI for the current turn only.
+#[derive(Debug, Clone)]
+struct BoundControlRef {
+    ref_id: String,
+    window_id: String,
+    control_id: String,
+    item: UiaControlItem,
+}
+
+#[derive(Debug, Clone)]
+struct BatchOutcome {
+    summary: String,
+    active_screen: Option<usize>,
+    waited_for_window: bool,
+}
+
+fn random_ref_prefix() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 6];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(13);
+    out.push('c');
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+async fn build_bound_control_refs(
+    uia: &Arc<Mutex<UiaClient>>,
+    mon: MonitorRect,
+    limit: usize,
+) -> Vec<BoundControlRef> {
+    let Ok((win_id, items)) = uia.lock().await.list_controls(mon).await else {
+        return Vec::new();
+    };
+    if win_id.is_empty() || items.is_empty() {
+        return Vec::new();
+    }
+    let prefix = random_ref_prefix();
+    items
+        .into_iter()
+        .filter(|c| !c.id.is_empty() && !c.name.is_empty())
+        .take(limit)
+        .enumerate()
+        .map(|(i, item)| BoundControlRef {
+            ref_id: format!("{prefix}-{}", i + 1),
+            window_id: win_id.clone(),
+            control_id: item.id.clone(),
+            item,
+        })
+        .collect()
+}
+
+fn format_control_refs_for_prompt(refs: &[BoundControlRef]) -> String {
+    if refs.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "Interactive controls on the active window (use `click_control` with exact `ref` for reliable direct clicking):\n",
+    );
+    for r in refs {
+        let name = glide_core::approval::visible(&r.item.name);
+        out.push_str(&format!(
+            "- {} [{}] \"{}\" @({:.0},{:.0})\n",
+            r.ref_id, r.item.role, name, r.item.x, r.item.y
+        ));
+    }
+    out
+}
+
 /// Core safety gate + UIA probe + pixel guard + Win32 executor for any batch of 1..=8 steps.
 #[allow(clippy::too_many_arguments)]
 async fn execute_validated_batch(
     mut steps: Vec<Step>,
     cfg: &AppConfig,
     origin: BatchOrigin,
+    bound_refs: &[BoundControlRef],
     uia: &Arc<Mutex<UiaClient>>,
     overlay: &OverlayHandle,
     last_target: &Arc<AtomicU64>,
     cancel: &Arc<AtomicBool>,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
-) -> Result<String, String> {
+) -> Result<BatchOutcome, String> {
     let from_model = origin.is_from_model();
     let allow_all = cfg.allow_all;
 
     // 1. Validate the ENTIRE batch upfront before touching desktop input!
-    glide_core::validate::validate_steps_with_options(&mut steps, from_model, allow_all)
-        .map_err(|e| format!("Blocked invalid action batch: {e}"))?;
+    glide_core::validate::validate_steps_with_refs(
+        &mut steps,
+        from_model,
+        allow_all,
+        !bound_refs.is_empty(),
+    )
+    .map_err(|e| format!("Blocked invalid action batch: {e}"))?;
 
     // Restore focus to user's target window before probing UIA & taking baseline screenshot
     let needs_target_focus = steps
@@ -1063,7 +1569,10 @@ async fn execute_validated_batch(
     }
 
     let mons = glide_core::system::enum_monitors();
-    let mon = mons.get(cfg.screen_index).copied().unwrap_or(mons[0]);
+    let mut active_screen_idx = cfg.screen_index.min(mons.len().saturating_sub(1));
+    let mut active_screen_changed: Option<usize> = None;
+    let mut waited_for_window = false;
+    let mut mon = mons[active_screen_idx];
 
     // When opt-in `allow_all` is enabled, skip UIA probing, baseline capture, and approval prompts completely.
     let mut baseline_focus = None;
@@ -1097,31 +1606,40 @@ async fn execute_validated_batch(
 
         for s in &steps {
             let reviewable = glide_core::controls::needs_review(&s.action, s.text.as_deref());
-            let probed_item: Option<UiaControlItem> =
-                if matches!(s.action.as_str(), "click" | "double_click" | "right_click") {
-                    if let (Some(x), Some(y)) = (s.x, s.y) {
-                        let (px, py) = norm_to_screen_px(mon, x, y);
-                        uia.lock()
-                            .await
-                            .probe_at(&baseline_win_id, px, py, mon)
-                            .await
-                            .ok()
-                            .flatten()
-                    } else {
-                        None
-                    }
+            let probed_item: Option<UiaControlItem> = if s.action == "click_control" {
+                s.control_ref
+                    .as_deref()
+                    .and_then(|rf| bound_refs.iter().find(|b| b.ref_id == rf))
+                    .map(|b| b.item.clone())
+            } else if matches!(s.action.as_str(), "click" | "double_click" | "right_click") {
+                if let (Some(x), Some(y)) = (s.x, s.y) {
+                    let (px, py) = norm_to_screen_px(mon, x, y);
+                    uia.lock()
+                        .await
+                        .probe_at(&baseline_win_id, px, py, mon)
+                        .await
+                        .ok()
+                        .flatten()
                 } else {
                     None
-                };
+                }
+            } else {
+                None
+            };
 
             let probed_name = probed_item
                 .as_ref()
                 .map(|c| c.name.as_str())
                 .filter(|n| !n.is_empty());
 
+            let cost_action = if s.action == "click_control" {
+                "click"
+            } else {
+                s.action.as_str()
+            };
             let cost = if reviewable {
                 glide_core::controls::classify_cost(
-                    &s.action,
+                    cost_action,
                     s.effect.as_deref(),
                     s.text.as_deref(),
                     probed_item.is_some(),
@@ -1281,9 +1799,109 @@ async fn execute_validated_batch(
         match s.action.as_str() {
             "open" => {
                 let name = s.text.as_deref().unwrap_or("");
-                glide_core::system::open_known_app_with_options(name, allow_all)?;
-                touched_ui = true;
-                done_summaries.push(format!("Opened {name}"));
+                let canonical = glide_core::commands::map_app_name_pub(name);
+                let is_folder = matches!(
+                    canonical.as_str(),
+                    "desktop" | "downloads" | "documents" | "pictures" | "videos" | "files"
+                );
+                let self_pid = std::process::id();
+                let exe_hint = glide_core::system::expected_exe_hint(&canonical).map(str::to_string);
+
+                // Focus an already-running app window instead of launching a duplicate!
+                let focused_existing = if !is_folder {
+                    if let Some(existing) = glide_core::system::find_matching_window(
+                        exe_hint.as_deref(),
+                        name,
+                        self_pid,
+                    ) {
+                        let _ = glide_core::system::focus_window(existing.hwnd);
+                        last_target.store(existing.hwnd, Ordering::Relaxed);
+                        if existing.monitor_index < mons.len() {
+                            active_screen_idx = existing.monitor_index;
+                            active_screen_changed = Some(active_screen_idx);
+                            mon = mons[active_screen_idx];
+                            let _ = ui_tx.send(UiEvent::MonitorsUpdated(mons.clone(), active_screen_idx));
+                            (repaint)();
+                        }
+                        touched_ui = true;
+                        done_summaries.push(format!("Focused {name} (already open)"));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if !focused_existing {
+                    let pre_hwnds: Vec<u64> = glide_core::system::list_windows(self_pid)
+                        .into_iter()
+                        .map(|w| w.hwnd)
+                        .collect();
+                    let launched_hint =
+                        glide_core::system::open_known_app_with_options(name, allow_all)?;
+                    let wait_hint = launched_hint.or(exe_hint);
+                    let wait_name = name.to_string();
+                    let cancel_wait = cancel.clone();
+                    let found_win = tokio::task::spawn_blocking(move || {
+                        glide_core::system::wait_for_app_window(
+                            wait_hint.as_deref(),
+                            &wait_name,
+                            &pre_hwnds,
+                            self_pid,
+                            4500,
+                            &cancel_wait,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    waited_for_window = true;
+                    if let Some(win) = found_win {
+                        let _ = glide_core::system::focus_window(win.hwnd);
+                        last_target.store(win.hwnd, Ordering::Relaxed);
+                        if win.monitor_index < mons.len() {
+                            active_screen_idx = win.monitor_index;
+                            active_screen_changed = Some(active_screen_idx);
+                            mon = mons[active_screen_idx];
+                            let _ = ui_tx.send(UiEvent::MonitorsUpdated(mons.clone(), active_screen_idx));
+                            (repaint)();
+                        }
+                        done_summaries.push(format!("Opened and focused {name}"));
+                    } else {
+                        done_summaries.push(format!("Opened {name}"));
+                    }
+                    touched_ui = true;
+                }
+            }
+            "click_control" => {
+                let ref_id = s.control_ref.as_deref().unwrap_or("");
+                let Some(bound) = bound_refs.iter().find(|b| b.ref_id == ref_id) else {
+                    overlay.clear();
+                    return Err("Paused — that control reference is stale or unknown.".to_string());
+                };
+                let (px, py) = norm_to_screen_px(mon, bound.item.x, bound.item.y);
+                let invoked = uia
+                    .lock()
+                    .await
+                    .invoke_at(&bound.window_id, &bound.control_id, px, py)
+                    .await
+                    .unwrap_or(false);
+                let display = glide_core::approval::visible(&bound.item.name);
+                if invoked {
+                    touched_ui = true;
+                    done_summaries.push(format!("Activated “{display}” via UIA"));
+                } else if allow_all {
+                    glide_core::system::send_click(px, py, false, 1).map_err(|e| e.to_string())?;
+                    touched_ui = true;
+                    done_summaries.push(format!("Clicked “{display}” at ({px},{py})"));
+                } else {
+                    overlay.clear();
+                    return Err(format!(
+                        "Paused — could not activate control “{display}” directly."
+                    ));
+                }
             }
             "click" | "double_click" | "right_click" => {
                 let (px, py) = if let (Some(x), Some(y)) = (s.x, s.y) {
@@ -1291,14 +1909,71 @@ async fn execute_validated_batch(
                 } else {
                     glide_core::system::cursor_pixels().map_err(|e| e.to_string())?
                 };
+                if from_model {
+                    animate_ai_cursor(
+                        overlay,
+                        mon,
+                        &visual_annotations,
+                        true,
+                        px,
+                        py,
+                        true,
+                        cfg.cursor_speed.move_duration_ms(),
+                        cancel,
+                    )
+                    .await;
+                }
                 let right = s.action == "right_click";
                 let count = if s.action == "double_click" { 2 } else { 1 };
                 glide_core::system::send_click(px, py, right, count).map_err(|e| e.to_string())?;
                 touched_ui = true;
                 done_summaries.push(format!("{} at ({px},{py})", s.action));
             }
+            "drag" => {
+                let (sx, sy) = norm_to_screen_px(mon, s.x.unwrap_or(500.0), s.y.unwrap_or(500.0));
+                let (ex, ey) =
+                    norm_to_screen_px(mon, s.to_x.unwrap_or(500.0), s.to_y.unwrap_or(500.0));
+                let dur = cfg.cursor_speed.move_duration_ms().max(180);
+                let ov_drag = overlay.clone();
+                let anns_drag = visual_annotations.clone();
+                let cancel_drag = cancel.clone();
+                let drag_res = tokio::task::spawn_blocking(move || {
+                    glide_core::system::send_drag(sx, sy, ex, ey, dur, &cancel_drag, |cx, cy| {
+                        ov_drag.show_with_cursor(
+                            mon,
+                            Vec::new(),
+                            anns_drag.clone(),
+                            from_model,
+                            Some(crate::overlay::AiCursor {
+                                px: cx - mon.x,
+                                py: cy - mon.y,
+                                clicking: true,
+                            }),
+                        );
+                    })
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                drag_res.map_err(|e| e.to_string())?;
+                touched_ui = true;
+                done_summaries.push(format!("Dragged ({sx},{sy}) → ({ex},{ey})"));
+            }
             "move" => {
                 let (px, py) = norm_to_screen_px(mon, s.x.unwrap_or(500.0), s.y.unwrap_or(500.0));
+                if from_model {
+                    animate_ai_cursor(
+                        overlay,
+                        mon,
+                        &visual_annotations,
+                        true,
+                        px,
+                        py,
+                        false,
+                        cfg.cursor_speed.move_duration_ms(),
+                        cancel,
+                    )
+                    .await;
+                }
                 glide_core::system::move_cursor(px, py).map_err(|e| e.to_string())?;
                 done_summaries.push(format!("Moved cursor to ({px},{py})"));
             }
@@ -1389,8 +2064,11 @@ async fn execute_validated_batch(
                 let target = if let Some(n) = s.screen {
                     ((n - 1).max(0) as usize).min(mons.len().saturating_sub(1))
                 } else {
-                    (cfg.screen_index + 1) % mons.len().max(1)
+                    (active_screen_idx + 1) % mons.len().max(1)
                 };
+                active_screen_idx = target;
+                active_screen_changed = Some(target);
+                mon = mons[target];
                 let _ = ui_tx.send(UiEvent::MonitorsUpdated(mons.clone(), target));
                 (repaint)();
                 done_summaries.push(format!("Switched to Screen {}", target + 1));
@@ -1418,13 +2096,73 @@ async fn execute_validated_batch(
         overlay.clear();
     }
 
-    Ok(done_summaries.join(" → "))
+    Ok(BatchOutcome {
+        summary: done_summaries.join(" → "),
+        active_screen: active_screen_changed,
+        waited_for_window,
+    })
 }
 
 fn norm_to_screen_px(mon: MonitorRect, x: f64, y: f64) -> (i32, i32) {
     let px = mon.x + ((mon.width as f64) * x / 1000.0).round() as i32;
     let py = mon.y + ((mon.height as f64) * y / 1000.0).round() as i32;
     (px, py)
+}
+
+/// Smoothly glide Glide's dedicated AI pointer overlay to `(target_px, target_py)` using user's `cursor_speed`.
+#[allow(clippy::too_many_arguments)]
+async fn animate_ai_cursor(
+    overlay: &OverlayHandle,
+    mon: MonitorRect,
+    annotations: &[OverlayAnnotation],
+    active_border: bool,
+    target_px: i32,
+    target_py: i32,
+    clicking: bool,
+    duration_ms: u64,
+    cancel: &Arc<AtomicBool>,
+) {
+    let (start_px, start_py) = glide_core::system::cursor_pixels().unwrap_or((target_px, target_py));
+    if duration_ms == 0 {
+        overlay.show_with_cursor(
+            mon,
+            Vec::new(),
+            annotations.to_vec(),
+            active_border,
+            Some(crate::overlay::AiCursor {
+                px: target_px - mon.x,
+                py: target_py - mon.y,
+                clicking,
+            }),
+        );
+        return;
+    }
+    let steps = (duration_ms / 18).clamp(4, 24);
+    let step_delay = std::time::Duration::from_millis((duration_ms / steps).max(8));
+    for i in 1..=steps {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let t = i as f64 / steps as f64;
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let cx = start_px + ((target_px - start_px) as f64 * eased).round() as i32;
+        let cy = start_py + ((target_py - start_py) as f64 * eased).round() as i32;
+        overlay.show_with_cursor(
+            mon,
+            Vec::new(),
+            annotations.to_vec(),
+            active_border,
+            Some(crate::overlay::AiCursor {
+                px: cx - mon.x,
+                py: cy - mon.y,
+                clicking: clicking && i == steps,
+            }),
+        );
+        tokio::time::sleep(step_delay).await;
+    }
+    if clicking {
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+    }
 }
 
 /// Sanitize every step description via `glide_core::approval::visible` so hidden BiDi/control chars are exposed.
@@ -1447,6 +2185,10 @@ fn describe_step_sanitized(s: &Step) -> String {
             s.x.unwrap_or(0.0),
             s.y.unwrap_or(0.0)
         ),
+        "click_control" => format!(
+            "Click control {}",
+            glide_core::approval::visible(s.control_ref.as_deref().unwrap_or(""))
+        ),
         "double_click" => format!(
             "Double-click at ({:.0}, {:.0})",
             s.x.unwrap_or(0.0),
@@ -1456,6 +2198,13 @@ fn describe_step_sanitized(s: &Step) -> String {
             "Right-click at ({:.0}, {:.0})",
             s.x.unwrap_or(0.0),
             s.y.unwrap_or(0.0)
+        ),
+        "drag" => format!(
+            "Drag from ({:.0}, {:.0}) to ({:.0}, {:.0})",
+            s.x.unwrap_or(0.0),
+            s.y.unwrap_or(0.0),
+            s.to_x.unwrap_or(0.0),
+            s.to_y.unwrap_or(0.0)
         ),
         "scroll" => format!("Scroll ({:.0})", s.dy.unwrap_or(0.0)),
         "copy_region" => "Copy screen region to clipboard".to_string(),
@@ -1508,6 +2257,7 @@ async fn handle_workflow_command(
                 steps,
                 cfg,
                 BatchOrigin::Workflow,
+                &[],
                 uia,
                 overlay,
                 last_target,
@@ -1515,7 +2265,8 @@ async fn handle_workflow_command(
                 ui_tx,
                 repaint,
             )
-            .await;
+            .await
+            .map(|o| o.summary);
         }
         return Err(format!("Workflow “{key}” not found."));
     }
@@ -1707,5 +2458,30 @@ mod tests {
         let ps = glide_core::commands::parse_local_with_options("öppna powershell", "sv", true).unwrap();
         let mut ps_steps = vec![step_out_to_step(ps)];
         assert!(glide_core::validate::validate_steps_with_options(&mut ps_steps, false, true).is_ok());
+
+        // 10. Single-use control ref formatting & sanitization
+        let prefix = random_ref_prefix();
+        assert_eq!(prefix.len(), 13);
+        assert!(prefix.starts_with('c'));
+        let refs = vec![BoundControlRef {
+            ref_id: format!("{prefix}-1"),
+            window_id: "win1".into(),
+            control_id: "ctrl1".into(),
+            item: UiaControlItem {
+                id: "ctrl1".into(),
+                name: "Save\u{202E}file".into(),
+                role: "button".into(),
+                left: 100.0,
+                top: 100.0,
+                w: 80.0,
+                h: 30.0,
+                x: 140.0,
+                y: 115.0,
+            },
+        }];
+        let txt = format_control_refs_for_prompt(&refs);
+        assert!(txt.contains(&format!("{prefix}-1")));
+        assert!(txt.contains("[U+202E]"));
+        assert!(txt.contains("@(140,115)"));
     }
 }

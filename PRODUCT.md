@@ -242,7 +242,7 @@ Glide doesn’t have an AI of its own. You choose one, and you can change it whe
 | --- | --- |
 | **AI-1** | The AI you have stays connected until the new one works. If you set `OPENROUTER_API_KEY`, **Switch AI** lets you return to OpenRouter without pasting the key. It checks the key only when you choose that row. |
 | **AI-2** | A key is checked before it’s saved, with one small request that carries no voice, screen or request of yours. Only the latest choice can replace the current connection, after a successful response (HTTP 2xx). A late check can’t undo a newer choice or changes you made in Settings. |
-| **AI-3** | A key is only ever sent to the company it belongs to. A server’s key belongs to one address and isn’t sent to another. |
+| **AI-3** | A key is only ever sent to the company it belongs to. A server’s key belongs to one address and isn’t sent to another. A key that clearly comes from another company is neither saved nor used, and Glide says whose it looks like. |
 | **AI-4** | Keys are encrypted by your system. If it can’t do that, Glide doesn’t save the key. |
 | **AI-5** | Glide never switches to another AI by itself, and a failed ChatGPT request never turns into API charges. |
 | **AI-6** | Switching AI turns off **Share button names**, changes **Never** ask back to **Only when it matters**, and doesn’t carry over permission to listen when the bar opens. |
@@ -398,6 +398,7 @@ Voice works as soon as you install Glide. A speech program called Whisper is ins
 | **VOICE-10** | While you pause in the middle of a request, the bar keeps listening and Stop stays in reach. Nothing goes to an AI until the pause is over. A live voice connection hears you the whole time, and decides by itself when you’re done. |
 | **VOICE-11** | Releasing the screen after a request leaves the microphone alone, even if it’s still starting. If the cancelled request was still opening the screen, the next request can start immediately. A late screen belongs only to the cancelled request and is released. Stop releases both the screen and the microphone. |
 | **VOICE-12** | A final, standalone local voice command to stop ends the current session without a new picture, model request or desktop action. A partial transcript, typed message or late result from an older turn cannot trigger it. |
+| **VOICE-13** | If a Gemini Live session can’t start or ends by itself, the microphone turns off and Glide shows why, without your key. Sound and pictures are sent only after Google says the session is ready. A saved live model that Glide no longer offers moves to the current one from Google, and one you typed yourself is kept. |
 
 ### Screens
 

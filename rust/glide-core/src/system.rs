@@ -38,11 +38,12 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_SZ,
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -54,9 +55,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, GetWindowThreadProcessId,
-    SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE,
+    BringWindowToTop, ClipCursor, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetCursorPos,
+    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, GWL_EXSTYLE, SW_RESTORE,
+    SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,6 +82,16 @@ pub struct FrontApp {
     pub name: String,
     #[serde(default)]
     pub pid: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowInfo {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub exe_name: String,
+    pub title: String,
+    pub minimized: bool,
+    pub monitor_index: usize,
 }
 
 pub fn set_dpi_aware() {
@@ -604,7 +617,294 @@ pub fn focus_window(hwnd: u64) -> bool {
     if hwnd == 0 {
         return false;
     }
-    unsafe { SetForegroundWindow(hwnd as usize as HWND) != 0 }
+    unsafe {
+        let h = hwnd as usize as HWND;
+        if IsWindow(h) == 0 {
+            return false;
+        }
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
+        }
+        if SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
+            return true;
+        }
+        // Bypass Windows foreground lock cleanly by briefly attaching thread input to the active window.
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, ptr::null_mut())
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(h, ptr::null_mut());
+        let cur_tid = GetCurrentThreadId();
+        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attached_tgt = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+        BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+        if attached_tgt {
+            AttachThreadInput(cur_tid, target_tid, 0);
+        }
+        if attached_fg {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+        GetForegroundWindow() == h
+    }
+}
+
+fn process_exe_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut sz = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_h, 0, buf.as_mut_ptr(), &mut sz);
+        CloseHandle(proc_h);
+        if ok == 0 || sz == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..sz as usize]);
+        let id = full.rsplit('\\').next()?.to_string();
+        (!id.is_empty()).then_some(id)
+    }
+}
+
+fn window_title(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if n <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..n as usize]).trim().to_string()
+    }
+}
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// Enumerate top-level visible application windows (excluding Glide itself, taskbar, and tool overlays).
+pub fn list_windows(exclude_pid: u32) -> Vec<WindowInfo> {
+    struct Ctx {
+        exclude_pid: u32,
+        mons: Vec<(usize, RECT)>,
+        out: Vec<WindowInfo>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut Ctx);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == ctx.exclude_pid {
+            return 1;
+        }
+        let cls = window_class(hwnd);
+        if matches!(
+            cls.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+        ) {
+            return 1;
+        }
+        let title = window_title(hwnd);
+        if title.is_empty() {
+            return 1;
+        }
+        let minimized = IsIconic(hwnd) != 0;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if !minimized
+            && GetWindowRect(hwnd, &mut rect) != 0
+            && (rect.right - rect.left < 120 || rect.bottom - rect.top < 80)
+        {
+            return 1;
+        }
+        let exe_name = process_exe_name(pid).unwrap_or_default();
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        let mut monitor_index = 0usize;
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                if let Some((idx, _)) = ctx.mons.iter().find(|(_, r)| {
+                    r.left == mi.rcMonitor.left
+                        && r.top == mi.rcMonitor.top
+                        && r.right == mi.rcMonitor.right
+                        && r.bottom == mi.rcMonitor.bottom
+                }) {
+                    monitor_index = *idx;
+                }
+            }
+        }
+        ctx.out.push(WindowInfo {
+            hwnd: hwnd as usize as u64,
+            pid,
+            exe_name,
+            title,
+            minimized,
+            monitor_index,
+        });
+        1
+    }
+
+    let mons = enum_monitors()
+        .into_iter()
+        .map(|m| {
+            (
+                m.index,
+                RECT {
+                    left: m.x,
+                    top: m.y,
+                    right: m.x + m.width,
+                    bottom: m.y + m.height,
+                },
+            )
+        })
+        .collect();
+    let mut ctx = Ctx {
+        exclude_pid,
+        mons,
+        out: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM);
+    }
+    ctx.out
+}
+
+fn exe_stem_lower(exe: &str) -> String {
+    let lower = exe.trim().to_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+fn window_matches_app(w: &WindowInfo, exe_hint: Option<&str>, app_query: &str) -> bool {
+    let w_stem = exe_stem_lower(&w.exe_name);
+    if let Some(hint) = exe_hint {
+        let h_stem = exe_stem_lower(hint);
+        if !h_stem.is_empty() && w_stem == h_stem {
+            return true;
+        }
+    }
+    let q_norm = crate::app_index::norm_alnum(app_query);
+    if q_norm.len() < 3 {
+        return false;
+    }
+    let w_compact = crate::app_index::norm_alnum(&w_stem);
+    if !w_compact.is_empty() && w_compact == q_norm {
+        return true;
+    }
+    let title_compact = crate::app_index::norm_alnum(&w.title);
+    title_compact.contains(&q_norm)
+}
+
+/// Find an already-open visible window matching `exe_hint` or `app_query`.
+pub fn find_matching_window(
+    exe_hint: Option<&str>,
+    app_query: &str,
+    self_pid: u32,
+) -> Option<WindowInfo> {
+    let wins = list_windows(self_pid);
+    // Prefer exact exe match first, then title match
+    if let Some(hint) = exe_hint {
+        let h_stem = exe_stem_lower(hint);
+        if !h_stem.is_empty() {
+            if let Some(w) = wins.iter().find(|w| exe_stem_lower(&w.exe_name) == h_stem) {
+                return Some(w.clone());
+            }
+        }
+    }
+    wins.into_iter()
+        .find(|w| window_matches_app(w, exe_hint, app_query))
+}
+
+/// Poll until a launched app creates a visible top-level window (or foreground switches to a new app).
+pub fn wait_for_app_window(
+    exe_hint: Option<&str>,
+    app_query: &str,
+    pre_existing_hwnds: &[u64],
+    self_pid: u32,
+    timeout_ms: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<WindowInfo> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let initial_fg = active_window();
+    while std::time::Instant::now() < deadline {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let wins = list_windows(self_pid);
+        // 1. Brand-new window matching the app/exe hint
+        if let Some(w) = wins
+            .iter()
+            .find(|w| !pre_existing_hwnds.contains(&w.hwnd) && window_matches_app(w, exe_hint, app_query))
+        {
+            return Some(w.clone());
+        }
+        // 2. Foreground switched to a different non-Glide window after launch
+        let fg = active_window();
+        if fg != 0 && fg != initial_fg && !is_taskbar_window(fg) {
+            if let Some(w) = wins.iter().find(|w| w.hwnd == fg) {
+                return Some(w.clone());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // Fallback: return any matching window even if it was already listed (e.g. single-instance app raised itself)
+    find_matching_window(exe_hint, app_query, self_pid)
+}
+
+/// Returns the known executable basename hint for a canonical app name (used to focus already-running windows).
+pub fn expected_exe_hint(name: &str) -> Option<&'static str> {
+    match crate::commands::map_app_name_pub(name).as_str() {
+        "notepad" | "notes" | "textedit" => Some("notepad.exe"),
+        "files" => Some("explorer.exe"),
+        "calculator" => Some("ApplicationFrameHost.exe"),
+        "chrome" => Some("chrome.exe"),
+        "edge" => Some("msedge.exe"),
+        "firefox" => Some("firefox.exe"),
+        "brave" => Some("brave.exe"),
+        "word" => Some("WINWORD.EXE"),
+        "excel" => Some("EXCEL.EXE"),
+        "vscode" => Some("Code.exe"),
+        "spotify" | "music" => Some("Spotify.exe"),
+        "slack" => Some("slack.exe"),
+        "discord" => Some("Discord.exe"),
+        "teams" => Some("ms-teams.exe"),
+        "whatsapp" => Some("WhatsApp.exe"),
+        "terminal" => Some("WindowsTerminal.exe"),
+        "cmd" => Some("cmd.exe"),
+        "powershell" => Some("powershell.exe"),
+        "paint" | "mspaint" => Some("mspaint.exe"),
+        "task manager" | "aktivitetshanteraren" => Some("Taskmgr.exe"),
+        _ => None,
+    }
 }
 
 pub fn is_taskbar_window(hwnd: u64) -> bool {
@@ -746,6 +1046,94 @@ pub fn send_scroll(dy: i32) {
     unsafe {
         mouse_event(MOUSEEVENTF_WHEEL, 0, 0, -dy, 0);
     }
+}
+
+/// Smoothly press, drag, and release the primary mouse button between desktop pixel coords.
+/// Calls `on_frame(cur_x, cur_y)` on each eased step so Glide's AI cursor tracks the drag live.
+/// Always releases the left mouse button if `cancel` triggers mid-drag!
+pub fn send_drag(
+    start_x: i32,
+    start_y: i32,
+    end_x: i32,
+    end_y: i32,
+    duration_ms: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_frame: impl FnMut(i32, i32),
+) -> Result<(), &'static str> {
+    let left = unsafe { GetSystemMetrics(76) } as f64;
+    let top = unsafe { GetSystemMetrics(77) } as f64;
+    let width = unsafe { GetSystemMetrics(78) }.max(1) as f64;
+    let height = unsafe { GetSystemMetrics(79) }.max(1) as f64;
+
+    let to_abs = |px: i32, py: i32| -> (i32, i32) {
+        (
+            (((px as f64 - left) * 65536.0) / width).ceil() as i32,
+            (((py as f64 - top) * 65536.0) / height).ceil() as i32,
+        )
+    };
+    let send_mouse = |dx: i32, dy: i32, flags: u32| -> Result<(), &'static str> {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        if unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) } != 1 {
+            return Err("Windows blocked input to this window.");
+        }
+        Ok(())
+    };
+
+    let (sx, sy) = to_abs(start_x, start_y);
+    send_mouse(sx, sy, 0xc001)?; // MOVE | ABSOLUTE | VIRTUALDESK
+    on_frame(start_x, start_y);
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    send_mouse(0, 0, 2)?; // LEFTDOWN
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    let steps = if duration_ms == 0 {
+        1
+    } else {
+        (duration_ms / 16).clamp(6, 40)
+    };
+    let sleep_each = if duration_ms == 0 {
+        0
+    } else {
+        (duration_ms / steps).max(8)
+    };
+
+    let mut cancelled = false;
+    for i in 1..=steps {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        let t = i as f64 / steps as f64;
+        // Smooth ease-out cubic
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let cx = start_x + ((end_x - start_x) as f64 * eased).round() as i32;
+        let cy = start_y + ((end_y - start_y) as f64 * eased).round() as i32;
+        let (ax, ay) = to_abs(cx, cy);
+        let _ = send_mouse(ax, ay, 0xc001);
+        on_frame(cx, cy);
+        if sleep_each > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(sleep_each));
+        }
+    }
+
+    // Always release LEFTUP so the user's mouse never gets stuck dragging!
+    let _ = send_mouse(0, 0, 4); // LEFTUP
+    if cancelled {
+        return Err("Stopped by user.");
+    }
+    Ok(())
 }
 
 fn send_vk(code: u16, down: bool, unicode: bool) -> Result<(), &'static str> {
@@ -903,16 +1291,22 @@ pub fn open_known_app_with_options(name: &str, allow_all: bool) -> Result<Option
             return Ok(None);
         }
         "music" | "spotify" => {
+            if let Some(entry) = crate::app_index::find_app("spotify", allow_all) {
+                return launch_app_entry(&entry, allow_all);
+            }
             shell_open("spotify:").map_err(|e| e.to_string())?;
-            return Ok(None);
+            return Ok(Some("Spotify.exe".into()));
         }
         "camera" => {
             shell_open("microsoft.windows.camera:").map_err(|e| e.to_string())?;
             return Ok(None);
         }
         "slack" => {
+            if let Some(entry) = crate::app_index::find_app("slack", allow_all) {
+                return launch_app_entry(&entry, allow_all);
+            }
             shell_open("slack:").map_err(|e| e.to_string())?;
-            return Ok(None);
+            return Ok(Some("slack.exe".into()));
         }
         "calculator" => {
             Command::new("calc.exe")
@@ -943,18 +1337,22 @@ pub fn open_known_app_with_options(name: &str, allow_all: bool) -> Result<Option
         _ => None,
     } {
         let family = app_id.split('!').next().unwrap_or("");
-        if !package_registered(family) {
-            return Err(format!(
-                "{label} was not found in a standard Windows installation."
-            ));
+        if package_registered(family) {
+            let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            let explorer = PathBuf::from(sysroot).join("explorer.exe");
+            Command::new(explorer)
+                .arg(format!("shell:AppsFolder\\{app_id}"))
+                .spawn()
+                .map_err(|_| format!("Could not open {label}."))?;
+            return Ok(expected_exe_hint(&canonical).map(str::to_string));
         }
-        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        let explorer = PathBuf::from(sysroot).join("explorer.exe");
-        Command::new(explorer)
-            .arg(format!("shell:AppsFolder\\{app_id}"))
-            .spawn()
-            .map_err(|_| format!("Could not open {label}."))?;
-        return Ok(None);
+        // Fallback: look up Classic / MSI / WinGet / updated Store package in AppIndex
+        if let Some(entry) = crate::app_index::find_app(&canonical, allow_all) {
+            return launch_app_entry(&entry, allow_all);
+        }
+        return Err(format!(
+            "{label} was not found in a standard Windows installation."
+        ));
     }
 
     // Standard installed desktop apps (fixed install roots, fast path)
@@ -1047,36 +1445,60 @@ pub fn open_known_app_with_options(name: &str, allow_all: bool) -> Result<Option
         }
     }
 
-    // 2. Windows App Paths registry (HKCU then HKLM)
-    if let Some(exe) = find_app_path_in_registry(name)
-        .or_else(|| find_app_path_in_registry(&canonical))
+    // 2. Cached AppIndex lookup across Start Menu (.lnk/.url/.appref-ms), App Paths, Store/UWP AppsFolder,
+    //    Uninstall registry, and PATH — with fuzzy matching for typos & Whisper transcription slips!
+    if let Some(entry) = crate::app_index::find_app(name, allow_all)
+        .or_else(|| crate::app_index::find_app(&canonical, allow_all))
     {
-        return spawn_clean_exe(&exe, name, allow_all);
+        return launch_app_entry(&entry, allow_all);
     }
 
-    // 3. Start Menu & Desktop installed .lnk shortcuts (exact -> starts_with -> contains)
-    if let Some(lnk) = find_start_menu_shortcut(name, allow_all)
-        .or_else(|| find_start_menu_shortcut(&canonical, allow_all))
-    {
-        let label = lnk
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string());
-        let target = lnk.to_string_lossy().to_string();
-        shell_open(&target).map_err(|e| e.to_string())?;
-        return Ok(label);
-    }
-
-    // 4. Opt-in `allow_all` fallback: let Windows ShellExecuteW launch any installed command/path/URL directly
+    // 3. Opt-in `allow_all` fallback: let Windows ShellExecuteW launch any installed command/path/URL directly
     if allow_all && crate::commands::is_valid_unrestricted_app_name(name) {
         let trimmed = name.trim();
         shell_open(trimmed).map_err(|e| e.to_string())?;
         return Ok(Some(trimmed.to_string()));
     }
 
-    Err(format!(
-        "Could not find an installed app matching “{}”.",
-        name.trim()
-    ))
+    let suggestions = crate::app_index::suggest_apps(name, allow_all, 3);
+    if suggestions.is_empty() {
+        Err(format!(
+            "Could not find an installed app matching “{}”.",
+            name.trim()
+        ))
+    } else {
+        Err(format!(
+            "Could not find an installed app matching “{}”. Closest matches: {}.",
+            name.trim(),
+            suggestions.join(", ")
+        ))
+    }
+}
+
+fn launch_app_entry(
+    entry: &crate::app_index::AppEntry,
+    allow_all: bool,
+) -> Result<Option<String>, String> {
+    match &entry.target {
+        crate::app_index::AppTarget::Exe(path) => spawn_clean_exe(path, &entry.name, allow_all),
+        crate::app_index::AppTarget::Shell(target) => {
+            if let Some(apps_id) = target.strip_prefix("shell:AppsFolder\\") {
+                let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+                let explorer = PathBuf::from(sysroot).join("explorer.exe");
+                Command::new(explorer)
+                    .arg(format!("shell:AppsFolder\\{apps_id}"))
+                    .spawn()
+                    .map_err(|_| format!("Could not open {}.", entry.name))?;
+                return Ok(expected_exe_hint(&entry.name)
+                    .map(str::to_string)
+                    .or_else(|| Some(entry.name.clone())));
+            }
+            shell_open(target).map_err(|e| e.to_string())?;
+            Ok(expected_exe_hint(&entry.name)
+                .map(str::to_string)
+                .or_else(|| Some(entry.name.clone())))
+        }
+    }
 }
 
 fn spawn_clean_exe(
@@ -1101,139 +1523,6 @@ fn spawn_clean_exe(
     cmd.spawn()
         .map_err(|_| format!("Could not open {label}."))?;
     Ok(basename)
-}
-
-fn find_app_path_in_registry(query: &str) -> Option<PathBuf> {
-    let clean = query.trim();
-    if clean.is_empty() || clean.contains('\\') || clean.contains('/') {
-        return None;
-    }
-    let exe_name = if clean.to_ascii_lowercase().ends_with(".exe") {
-        clean.to_string()
-    } else {
-        format!("{clean}.exe")
-    };
-    let subkey = to_wide(&format!(
-        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe_name}"
-    ));
-    let empty_val = to_wide("");
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        unsafe {
-            let mut hkey: HKEY = ptr::null_mut();
-            if RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
-                let mut typ = 0u32;
-                let mut buf = vec![0u16; 1024];
-                let mut bytes = (buf.len() * 2) as u32;
-                let ok = RegQueryValueExW(
-                    hkey,
-                    empty_val.as_ptr(),
-                    ptr::null_mut(),
-                    &mut typ,
-                    buf.as_mut_ptr() as *mut u8,
-                    &mut bytes,
-                ) == 0;
-                RegCloseKey(hkey);
-                if ok && bytes >= 2 {
-                    let units = (bytes as usize / 2).min(buf.len());
-                    let len = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
-                    let raw = String::from_utf16_lossy(&buf[..len])
-                        .trim()
-                        .trim_matches('"')
-                        .to_string();
-                    let p = PathBuf::from(&raw);
-                    if p.is_file() {
-                        return Some(p);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn norm_alnum(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-fn collect_lnk_files(dir: &std::path::Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth == 0 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_lnk_files(&p, depth - 1, out);
-        } else if p
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-        {
-            out.push(p);
-        }
-    }
-}
-
-fn find_start_menu_shortcut(query: &str, allow_all: bool) -> Option<PathBuf> {
-    let q_lower = query.trim().to_lowercase();
-    let q_compact = norm_alnum(&q_lower);
-    if q_compact.is_empty() {
-        return None;
-    }
-
-    let mut roots = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        roots.push(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    if let Ok(progdata) = std::env::var("ProgramData") {
-        roots.push(PathBuf::from(progdata).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        roots.push(PathBuf::from(home).join("Desktop"));
-    }
-
-    let mut links = Vec::new();
-    for r in roots {
-        collect_lnk_files(&r, 4, &mut links);
-    }
-
-    let mut best_starts: Option<PathBuf> = None;
-    let mut best_contains: Option<PathBuf> = None;
-
-    for lnk in links {
-        let Some(stem) = lnk.file_stem().map(|s| s.to_string_lossy().to_string()) else {
-            continue;
-        };
-        let s_lower = stem.to_lowercase();
-        if s_lower.contains("uninstall")
-            || s_lower.contains("avinstallera")
-            || s_lower.contains("readme")
-            || s_lower.contains("manual")
-            || s_lower.contains("help")
-            || (!allow_all && !crate::commands::is_safe_app_name(&stem))
-        {
-            continue;
-        }
-        let s_compact = norm_alnum(&s_lower);
-        if s_lower == q_lower || s_compact == q_compact {
-            return Some(lnk);
-        }
-        if best_starts.is_none()
-            && (s_lower.starts_with(&q_lower) || s_compact.starts_with(&q_compact))
-        {
-            best_starts = Some(lnk);
-        } else if best_contains.is_none()
-            && q_compact.len() >= 3
-            && (s_lower.split_whitespace().any(|w| w == q_lower) || s_compact.contains(&q_compact))
-        {
-            best_contains = Some(lnk);
-        }
-    }
-    best_starts.or(best_contains)
 }
 
 // --- Windows Open-at-Login registry entry ---
@@ -1302,6 +1591,50 @@ pub fn set_open_at_login(enabled: bool) -> Result<(), &'static str> {
     }
 }
 
+/// Return `true` only for well-formed `https://` URLs with a host and no control/quote/whitespace chars.
+pub fn is_safe_https_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 2048 {
+        return false;
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\'' || c == '`')
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "https" && parsed.has_host()
+}
+
+/// Open a validated `https://` URL in the user's default browser.
+pub fn open_https_url(raw: &str) -> Result<(), &'static str> {
+    if !is_safe_https_url(raw) {
+        return Err("Refused to open invalid or non-HTTPS link.");
+    }
+    shell_open(raw)
+}
+
 /// Remove unused import warning for Encoder/ColorType if needed.
 #[allow(dead_code)]
 fn _keep_jpeg_types(_: Option<(Encoder<Vec<u8>>, ColorType)>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_https_url;
+
+    #[test]
+    fn safe_https_url_validation() {
+        assert!(is_safe_https_url("https://aistudio.google.com/api-keys"));
+        assert!(is_safe_https_url("https://platform.openai.com/api-keys"));
+        assert!(is_safe_https_url("https://vercel.com/dashboard"));
+        assert!(!is_safe_https_url("http://platform.openai.com/api-keys"));
+        assert!(!is_safe_https_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_safe_https_url("javascript:alert(1)"));
+        assert!(!is_safe_https_url("https://example.com/a b"));
+        assert!(!is_safe_https_url("https://example.com/\"x\""));
+        assert!(!is_safe_https_url("cmd.exe"));
+        assert!(!is_safe_https_url(""));
+    }
+}

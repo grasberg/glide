@@ -591,6 +591,33 @@ pub fn quiet_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
     resp
 }
 
+/// Crisp underlined hyperlink button (`BEACON` -> `TEXT` on hover) with URL tooltip.
+pub fn link_button(ui: &mut Ui, label: &str, url: &str) -> Response {
+    let resp = ui
+        .add(
+            egui::Label::new(
+                egui::RichText::new(label)
+                    .color(BEACON)
+                    .font(font_semibold(13.0))
+                    .underline(),
+            )
+            .sense(Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(url);
+    if resp.hovered() {
+        let line_y = resp.rect.bottom() - 1.0;
+        ui.painter().line_segment(
+            [
+                Pos2::new(resp.rect.left(), line_y),
+                Pos2::new(resp.rect.right(), line_y),
+            ],
+            Stroke::new(1.0_f32, TEXT),
+        );
+    }
+    resp
+}
+
 /// Starboard-green pill toggle switch (42×24, matching `settings.jpg` & `settings-voice.jpg`).
 pub fn draw_pill_switch(painter: &Painter, rect: Rect, on: bool) {
     let r = rect.height() * 0.5;

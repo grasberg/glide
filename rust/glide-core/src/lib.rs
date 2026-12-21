@@ -1,6 +1,7 @@
 //! `glide-core`: Pure-Rust desktop intelligence, vision, audio DSP, command parsing,
 //! batch validation, approval sanitization, SSE streaming, and Windows OS primitives.
 
+pub mod app_index;
 pub mod approval;
 pub mod audio;
 pub mod bounds;
