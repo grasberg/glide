@@ -12,7 +12,7 @@ Review the latest diff, including tests, generated files, workflow changes and i
 | --- | --- |
 | Clicks, typing or replay | Stop during a wait, change focus and replace the target. No later input should reach the desktop. See [input tests](test/input-guard.test.js) and [workflow tests](test/workflows.test.js). |
 | Renderer or approval | Keep sandboxing and context isolation. The command bar cannot approve its own actions, and a broken preview must cancel. See [preload tests](test/preload.test.js) and [Electron smoke checks](scripts/smoke-controls.js). |
-| Providers or capture | Document what leaves the computer and when sharing ends. Check credential isolation, redirects, cancellation and cleanup using synthetic data. See [provider tests](test/provider-environment.test.js) and [gateway tests](test/custom-gateway.test.js). |
+| Providers or capture | Document what leaves the computer and when sharing ends. Check credential isolation, redirects, cancellation and cleanup using synthetic data. See [provider tests](test/provider-environment.test.js). |
 | Dependencies, CI or releases | Explain new code and permissions. Inspect install hooks, scripts and lockfile changes. Preserve [update verification](test/updates.test.js) and [packaged file checks](test/verify-sources.test.js). |
 
 Before approving a fork’s workflow, inspect what will run. Use read-only permissions and disposable runners for untrusted code. Keep signing and publishing separate. Pin actions to full commit SHAs. Never run PR code in a privileged workflow or give it secrets. See [GitHub’s secure use guide](https://docs.github.com/en/actions/reference/security/secure-use).
@@ -28,39 +28,25 @@ Glide can click and type in apps with your desktop permissions. A model can misr
 | Connection | What gets sent and where |
 | --- | --- |
 | Built-in commands | No model call. Screenshots replace the clipboard contents. Recordings go to local files. Clipboard managers and sync services may keep copies. Stop any live session first if you want to end sharing. |
-| Ollama | Text and screenshots go to the selected local vision server. For speech, Whisper receives command audio on this computer. An exact built-in transcript runs locally without a vision call. Whisper can mishear commands. |
-| ChatGPT via Codex | Prompts and selected screenshots go to ChatGPT through a local Codex process. While **Settings → Voice → Turn speech into text on this computer** is on, microphone audio stays here. It’s on by default. While it’s off, voice clips go to ChatGPT if the model accepts audio. It stays off after an update if you turned it off before. The same page shows who hears you. With local transcription, exact navigation and screenshot commands run locally. Other spoken requests send the transcript and a screenshot to ChatGPT. If Whisper fails, voice stops. Glide uses a temporary thread with a desktop tool. For identical screenshots, Glide usually sends an unchanged-screen note with the action result and any enabled control hints. If the screen changed and the next request only waits, Glide sends the settled image once more even if it is identical. This can add one image to the model input per screen change. Codex manages sign-in and may keep local logs or apply its own policies. |
-| Private on this computer | Nothing. Whisper and the Qwen3-VL model both run here. The one-time model download comes from [Hugging Face](https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF), which receives your IP address. |
 | OpenAI API | Whisper transcribes speech on this computer. For model requests, OpenAI receives your text, recent conversation, tool results and a current screenshot. Requests ask OpenAI not to store the response. Exact built-in commands bypass OpenAI. |
-| OpenAI Realtime | OpenAI receives microphone audio while Glide is listening, plus prompts and selected screen images. |
+| Claude API (Anthropic) | Whisper transcribes speech on this computer. For model requests, Anthropic receives your text, recent conversation, tool results and a current screenshot at `api.anthropic.com`. Glide can’t ask Anthropic not to store them. Your agreement with Anthropic decides that. Exact built-in commands bypass Anthropic. |
 | Google AI Studio without Live | Whisper transcribes speech on this computer. For model requests, Google receives your text, recent conversation, tool results and a current screenshot. On the free plan, Google may use what you send to improve its products. |
-| [OpenAI-compatible API](#custom-gateways) | The server you choose receives your prompt or transcript, custom instructions, recent conversation, tool results and current screenshots. Whisper processes microphone audio locally. Exact built-in commands bypass the server. |
-| Vercel AI Gateway | The model list comes from Vercel’s public catalog without credentials. Whisper transcribes speech on this computer. For model requests, Vercel and the selected upstream provider receive your text, recent conversation, tool results and a current screenshot. Exact built-in commands bypass the gateway. |
-| DeepSeek API | Whisper transcribes speech on this computer. For model requests, DeepSeek receives your text, recent conversation, tool results and a current screenshot. If a desktop call lacks a list of one to eight actions, Glide can resend that same view once to DeepSeek to request a correction. Your key is used to list models. Exact built-in commands bypass DeepSeek. |
-| OpenRouter API | OpenRouter and the providers it routes to receive text and screenshots. Whisper transcribes speech on this computer. Glide uses OpenRouter’s public catalog to list models. |
-| TrustedRouter API | Glide uses TrustedRouter’s public model catalog without credentials. For model requests, TrustedRouter and the model provider receive your prompt or transcript, custom instructions, recent conversation, tool results and current screenshots. Whisper transcribes microphone audio on this computer. Exact built-in commands bypass the gateway. |
+| OpenRouter API | OpenRouter and the company behind the model receive your text, recent conversation, tool results and a current screenshot. Whisper transcribes speech on this computer. Exact built-in commands bypass OpenRouter. |
 | Gemini Live · Google AI Studio | Google receives your microphone audio and updates from your selected screen throughout a listening session. Live `inputAudioTranscription` & `outputAudioTranscription` display what Gemini heard and replied. |
 | Gemini Live Duplex · Google AI Studio | The same sound and screen as Gemini Live, through Google’s Live Interactions connection (`/v1beta/interactions/live`), with at most one picture a second. Glide asks Google not to store the session (`"store": false`) and sends your key in a header, not in the address. Text you type goes to your main AI provider instead. |
 | Gemini STT (cloud speech-to-text) | Only your completed spoken audio clip is sent to Google Gemini (`generateContent`) for verbatim transcription. No screenshots leave your PC for transcription. Local commands and your selected main AI provider handle actions. Uses the same DPAPI-encrypted Google Gemini key (`GEMINI_API_KEY`). |
-| Gemini Live · OpenRouter | OpenRouter and Google receive the same kinds of audio and screen updates. |
 
-**Model lists.** **Settings → Your AI → Show all models** asks the chosen company for its list, only when you press it. OpenRouter, Vercel and TrustedRouter get no key. Google, OpenAI, DeepSeek and your own server get the key you saved for them. The request contains nothing you said, typed or have on screen.
+**Model lists.** **Settings → Your AI → Show all models** asks the chosen company for its list, only when you press it. OpenRouter gets no key. Google, OpenAI and Anthropic get the key you saved for them. The request contains nothing you said, typed or have on screen.
 
-### Custom gateways
+### Addresses
 
-Only connect to a server you trust to see your screen and suggest desktop actions. Use HTTPS for remote servers. HTTP works on `localhost`, `127.0.0.1` and `[::1]`. Since 0.9.0, HTTP also works for private network addresses (10.x, 172.16–31.x, 192.168.x, `.local` and IPv6 local addresses). Glide warns you first, because others on a shared network could read your screenshots and key.
-
-**When you connect a server in setup**, Glide asks for its model list. On a loopback address, a private IP or a `.local` address, browsing the list sends no picture. Only the model you choose receives a tiny two-color test picture when you press **Continue** or switch models in **More models**. On other addresses, Glide tests up to four models when it fetches the list. If you type a model name, Glide tests that model alone. It doesn’t send your screen until you ask for something.
-
- Glide rejects redirects, credentials in the URL, query strings and fragments. The URL is stored in plain text, so keep secrets out of the path too.
-
-Enter a key when you connect your server, if it needs one, or set both `GLIDE_CUSTOM_BASE_URL` and `GLIDE_CUSTOM_API_KEY` before starting Glide. The environment key takes precedence only at the matching API root. Glide never borrows a key from another provider. Changing the host, port, scheme or path clears the previous saved key and turns off automatic listening. A trailing slash makes no difference.
+The main AI is always one of four fixed HTTPS addresses: `openrouter.ai`, `generativelanguage.googleapis.com`, `api.openai.com` and `api.anthropic.com`. Glide rejects redirects from them, so a key can’t follow along to another address.
 
 ### Local connections
 
-The app includes a Whisper server. It starts when you first use voice, listens only on IPv4 loopback at a random port and secret path, and exits with Glide. It needs no network access and doesn't save your audio. The local vision server works the same way. It starts only if you choose **Keep it on this PC**, and has no web page, no tools and no access to your files beyond the model.
+The app includes a Whisper server. It starts when you first use voice, listens only on IPv4 loopback at a random port and secret path, and exits with Glide. It needs no network access and doesn't save your audio.
 
-Use trusted local servers. Disable Ollama cloud features for offline use. Glide restricts these requests to IPv4 loopback, rejects redirects and checks model metadata. The checks can catch a wrong server or model. They can’t authenticate another program running under your account. Keep other users and untrusted software away from the ports. The initial model and server downloads require internet access.
+Its random address doesn’t protect against another program running under your account. Keep other users and untrusted software away from the ports.
 
 ### While Gemini Live is listening
 
@@ -178,11 +164,9 @@ Opening the bar turns on the microphone when speech is turned into text on your 
 
 Both downloads start only when you choose that AI in setup. Glide checks the size and a digest built into the app before using a file, resumes after a lost connection and deletes anything that doesn’t match.
 
-- **ChatGPT.** If Codex isn’t installed, Glide downloads one pinned version from the npm registry. It checks the archive’s SHA-512 digest and extracts only Codex and its desktop tool host (`codex-code-mode-host`) to its data folder. It runs no install scripts. Choosing ChatGPT in setup can repair a missing helper. An existing complete CLI installation needs no download.
-- **Private on this computer.** The Qwen3-VL 2B model, 1.9 GB, from a Hugging Face repository owned by Qwen.
 - **Optional local Whisper speech models.** In **Settings → Voice**, you can optionally download larger multilingual `whisper.cpp` GGML models (`small-q5_1` 181 MB, `small-q8_0` 252 MB, `medium-q5_0` 514 MB, `large-v3-turbo-q5_0` 547 MB, `large-v3-turbo-q8_0` 834 MB) from `https://huggingface.co/ggerganov/whisper.cpp`. Downloads write to a `.part` file under `%APPDATA%\Glide\models\whisper\`, enforce exact byte length and SHA-256 verification before use, and delete partial or mismatched files automatically. Selected model ID is stored as `whisper_model`.
 
-**An API key is checked before it’s saved.** Glide makes one request to the service the key belongs to. For most services it reads the model or account information. TrustedRouter shows its models to anyone, so Glide sends it the word “Hi” instead, which can cost a fraction of a cent. If you pick the service yourself because the key could belong to several, only that one receives it.
+**Test** checks a key before you save it. Glide asks the service you chose for its model list, then sends the chosen model a plain red test picture and one question. No other service gets the key.
 
 ## Dependency checks
 
@@ -206,7 +190,7 @@ The updater checks the file against the SHA-512 digest in the release metadata. 
 
 - Glide ships without provider keys. It encrypts saved keys with Electron’s `safeStorage`, which uses Windows DPAPI. You can also use [environment variables](README.md#choose-a-connection).
 - On startup, Glide keeps its provider credentials in the main process and removes variables ending in `_API_KEY` from the environment it passes to other apps. This leaves your shell unchanged. If an app needs its own key, launch it separately.
-- Both OpenRouter connections use the same key. Removing it affects both. TrustedRouter, Vercel AI Gateway, DeepSeek, Google and OpenAI each have their own key.
+- OpenRouter, Google, OpenAI and Claude each have their own key. Google’s is also used for voice. Keys saved for services that Glide no longer offers are left out the next time it saves your settings.
 - Glide also stores how far you got in setup, your shortcut, where its icon appears and whether voice is on.
 - Glide stores custom instructions and connection preferences in plain text in Electron’s user data directory. Keep secrets out of custom instructions.
 - To save settings, Glide creates a temporary file named `preferences.json.<random ID>` in that directory with the same key encryption and owner-only file mode. It replaces `preferences.json` only after closing the new file. A failed save removes the temporary file. An abrupt process exit can leave a temporary copy behind.

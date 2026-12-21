@@ -72,10 +72,8 @@ Some topics have their own document, and this guide links to it instead of repea
 | Feature | Windows | Good to know |
 | --- | :-: | --- |
 | [Setup](#setup) | 🟡 | The 0.9 look still needs a try on real Windows desktops |
-| [ChatGPT](#your-ai) | 🟡 | Glide installs the connector for you |
-| [Private AI on this computer](#your-ai) | 🟡 | Not measured yet on a PC without a graphics card |
-| [API keys and your own server](#your-ai) | ✅ | |
-| [Live conversation](#your-ai) | ✅ | Google, OpenAI and OpenRouter keys |
+| [OpenRouter, Google, OpenAI and Claude](#your-ai) | ✅ | Claude is new and still needs a try with a real key |
+| [Live conversation](#your-ai) | ✅ | Google keys |
 | [Speech included in the app](#voice) | 🟡 | Needs a try on more Windows PCs |
 | [Built-in commands](#built-in-commands) | ✅ | |
 | [Its own pointer](#clicking-and-typing) | ✅ | On Windows 10 its pointer blinks |
@@ -139,7 +137,7 @@ An AI has one tool, called `desktop`, and these are the only things it can do wi
 
 With every step, the AI must also say what the step causes: pay, delete, send, move, run, agree or nothing. That can only make Glide ask more often, never less.
 
-If DeepSeek omits the action list, sends it as text or gives too few or too many steps, Glide can ask once for a fresh list. ChatGPT gets one chance per request to correct an oversized list, invalid screen coordinates or missing image bounds. On the first call only, it can also use that chance for an unsupported app name or shortcut. Glide discards the entire rejected call before any action runs. The correction uses the same screen and counts toward the 20 rounds. Stop and the usual target checks still apply.
+Places on the screen are thousandths of its width and height. Claude points better in pixels, so Glide tells it how large the picture is and converts its answer before the checks. A place outside the picture stops the whole group.
 
 ### Rules
 
@@ -149,7 +147,7 @@ If DeepSeek omits the action list, sends it as text or gives too few or too many
 | **RUN-2** | An AI can ask for 1 to 8 steps at a time. All of them are checked before the first one runs. If one is wrong, none of them run. Each step must say what it does, even if it has no lasting effect. An unknown or missing effect stops the whole group. |
 | **RUN-3** | Only one task controls the desktop at a time. |
 | **RUN-4** | What’s on the screen, and what an AI says, is never treated as an instruction from you. |
-| **RUN-5** | With an API key or your own server, Glide pauses after 20 rounds with the AI, so it can’t go on forever. |
+| **RUN-5** | Glide pauses after 20 rounds with the AI, so it can’t go on forever. |
 | **RUN-6** | When it isn’t listening, Glide closes the connection to the AI 90 seconds after your last request. |
 
 **Code and tests.** [main.js](app/main.js) decides what happens and carries out each step. [commands.js](app/commands.js) recognizes commands and checks every batch. Tests: [core](test/core.test.js), [typed command](test/typed-command.test.js), [chat completions](test/chat-completions.test.js).
@@ -210,63 +208,40 @@ The order matters. Voice comes before the AI, because hearing it work is the mom
 
 ## Your AI
 
-Glide doesn’t have an AI of its own. You choose one, and you can change it whenever you like. There are four ways in, and each one ends with a model already picked.
+Glide doesn’t have an AI of its own. You choose one, paste a key from that company and pay them for what you use. You can change it whenever you like. A model is already picked for each.
 
-| Way in | What it means | What it costs |
-| --- | --- | --- |
-| **Use ChatGPT** | Sign in with the account you have. Best for most people | Counts toward your plan |
-| **Keep it on this PC** | A model called Qwen3-VL 2B runs on your computer. Nothing you say or show leaves it | Free, after one 1.9 GB download. Needs about 8 GB of memory and 3 GB of space |
-| **Use an API key** | Paste a key. Glide recognizes whose it is | You pay that company |
-| **Connect your own server** | Ollama, LM Studio, vLLM, Azure OpenAI or anything else that speaks the OpenAI API | Up to you |
+| Main AI | What it means | Starts with | Also on the short list |
+| --- | --- | --- | --- |
+| **OpenRouter** | One key for models from OpenAI, Google, Anthropic and others. Where new people start | GPT-6.1 Terra | Gemini Helium, Claude Haiku 5.5, Claude Sonnet 5.6 |
+| **Google Gemini** | Straight from Google. Has a free plan | Gemini Helium | Gemini 4 Neon, Gemini 4 Carbon, Gemini 3.5 Flash-Lite |
+| **OpenAI** | Straight from OpenAI | GPT-6.1 Terra | GPT-6.2 Sol, GPT-6 Luna, GPT-6.3 Astra |
+| **Claude** | Straight from Anthropic | Claude Opus 5.6 | Claude Sonnet 5.6, Claude Haiku 5.5, Claude Fable 5.2 |
 
-**Which model you start with**
-
-| Key from | Starts with | Also on the list |
-| --- | --- | --- |
-| Google | Gemini Helium | Gemini 4 Neon, Gemini 4 Carbon, Gemini 3.5 Flash-Lite |
-| OpenAI | GPT-6.1 Terra | GPT-6.2 Sol, GPT-6 Luna, GPT-6.3 Astra |
-| OpenRouter, Vercel AI Gateway | GPT-6.1 Terra | Gemini Helium, Claude Haiku 5.5, Claude Sonnet 5.5 |
-| DeepSeek | DeepSeek Flash | – |
-| TrustedRouter | Claude Haiku 5.5 | GPT-6.1 Terra, Gemini Helium, Claude Sonnet 5.5 |
-
-This is the main AI. It answers what you type and what you say through Whisper or Gemini speech-to-text. A live conversation has its own model under **Settings → Voice**. These models can all see pictures and call tools. **Show all models** gets every model the company offers that answers in text, with a search field. Models that can’t see the screen or control the computer come last and say so, where the company tells. You can also type a name. If a model Glide used to start with is turned off, a saved choice moves to the one the company itself points to, never to a more expensive one. [models.rs](rust/glide-app/src/models.rs) has the list.
+This is the main AI. It answers what you type and what you say through Whisper or Gemini speech-to-text. A live conversation has its own model under **Settings → Voice**. You can also type the name of another model. If a model Glide used to start with is turned off, a saved choice moves to the one the company itself points to, never to a more expensive one. [models.rs](rust/glide-app/src/models.rs) has the lists.
 
 **Two ways to talk to an AI.** Normally, your AI gets text and a picture of your screen only when you ask for something. In a **live conversation** it hears you directly and follows along until you stop. That feels quicker and costs more, and your voice goes to that company.
 
-**Follow-up questions.** With an API key, ChatGPT or your own server, Glide remembers the conversation while the connection is open. With a key or your own server, that’s the last four questions and answers. If you ask in English about something it just said, it can answer from memory without another picture of your screen.
+**Follow-up questions.** Glide remembers the last few questions and answers while it runs. If you ask in English about something it just said, it can answer from memory without another picture of your screen.
 
-**From before 0.9.** If someone connected Ollama in 0.8, it keeps working. New Ollama connections go through **Connect your own server**. A connection Glide no longer offers is forgotten, and setup asks for a new one.
+**From before 2.0.17.** DeepSeek, TrustedRouter, Vercel AI Gateway, your own server, Ollama and AI on this computer are gone. If you used one of them, Glide opens at **Choose your AI**, says which one is gone and keeps your other settings.
 
 ### Rules
 
 | Rule | What must stay true |
 | --- | --- |
-| **AI-1** | The AI you have stays connected until the new one works. If you set `OPENROUTER_API_KEY`, **Switch AI** lets you return to OpenRouter without pasting the key. It checks the key only when you choose that row. |
+| **AI-1** | The AI you have stays until you save another one. |
 | **AI-2** | A key is checked before it’s saved, with one small request that carries no voice, screen or request of yours. Only the latest choice can replace the current connection, after a successful response (HTTP 2xx). A late check can’t undo a newer choice or changes you made in Settings. **Test** then asks the chosen model about a plain red test picture, so a model that’s gone, can’t call tools or can’t see is found before you need it. That request is billed like any other. |
-| **AI-3** | A key is only ever sent to the company it belongs to. A server’s key belongs to one address and isn’t sent to another. A key that clearly comes from another company is neither saved nor used, and Glide says whose it looks like. |
+| **AI-3** | A key is only ever sent to the company it belongs to. Glide doesn’t follow a service that points it to another address. A key that clearly comes from another company is neither saved nor used, and Glide says whose it looks like. |
 | **AI-4** | Keys are encrypted by your system. If it can’t do that, Glide doesn’t save the key. |
-| **AI-5** | Glide never switches to another AI by itself, and a failed ChatGPT request never turns into API charges. |
+| **AI-5** | Glide never switches to another AI by itself. If yours is no longer offered, Glide asks nobody until you’ve chosen a new one. |
 | **AI-6** | Switching AI turns off **Share button names**, changes **Never** ask back to **Only when it matters**, and doesn’t carry over permission to listen when the bar opens. |
-| **AI-7** | A broken entry in ChatGPT’s list doesn’t hide the other models. When you change ChatGPT models in Settings, Glide checks that your account offers the new model for pictures. If the check fails, you keep the current model. For loopback, private IP and `.local` addresses, browsing the list makes no model requests. **Continue** in setup and a new selection in **More models** check just the chosen model. For other addresses, Glide checks up to four models while fetching the list. Checks use a tiny test picture, never your screen. Setup disables listed models that fail the picture test. If the server doesn’t support listing models, you can enter a name. That model must return a usable answer. If it answers but vision is uncertain, Glide warns you before you choose it. A refused key or network failure still needs to be resolved first. |
-| **AI-8** | HTTP works only for loopback addresses, private network IP addresses and device names such as `studio.local`. Glide warns before using unencrypted HTTP on the network. Other hostnames require HTTPS even if they resolve to private addresses. |
-| **AI-9** | You can continue setup or press **Cancel** while the local model downloads or is checked. **Resume** keeps the bytes already downloaded. If a download exceeds the expected size, Glide discards the partial file and starts from the beginning next time. Only completed files reduce the space required. Glide checks each file against a built-in fingerprint before use and deletes a file that doesn’t match. If you press **Stop** while the model starts, Glide discards the pending request. |
-| **AI-10** | ChatGPT signs in through OpenAI’s own program, Codex. Glide starts it read-only, so it can’t change files. If Node is missing, Glide looks for another installation or offers setup. Replies and desktop requests must belong to the active turn, even when they arrive together with its start confirmation. |
+| **AI-7** | **Show all models** lists only models that can see the screen, control the computer and answer within seconds, as far as the company says. |
 
 ### Screens
 
 <table>
 <tr>
-<td align="center" width="33%"><img src="design/screens/ai.jpg" width="280" alt="Four ways"><br>Four ways<br><code>ai</code></td>
-<td align="center" width="33%"><img src="design/screens/chatgpt.jpg" width="280" alt="ChatGPT: sign in"><br>ChatGPT: sign in<br><code>chatgpt</code></td>
-<td align="center" width="33%"><img src="design/screens/chatgpt-done.jpg" width="280" alt="ChatGPT: connected"><br>ChatGPT: connected<br><code>chatgpt-done</code></td>
-</tr>
-<tr>
-<td align="center" width="33%"><img src="design/screens/local.jpg" width="280" alt="On this computer"><br>On this computer<br><code>local</code></td>
-<td align="center" width="33%"><img src="design/screens/local-getting.jpg" width="280" alt="On this computer: downloading"><br>On this computer: downloading<br><code>local-getting</code></td>
-<td align="center" width="33%"><img src="design/screens/local-stopped.jpg" width="280" alt="On this computer: download stopped"><br>On this computer: download stopped<br><code>local-stopped</code></td>
-</tr>
-<tr>
-<td align="center" width="33%"><img src="design/screens/local-space.jpg" width="280" alt="On this computer: not enough space"><br>On this computer: not enough space<br><code>local-space</code></td>
+<td align="center" width="33%"><img src="design/screens/ai.jpg" width="280" alt="Choose your AI"><br>Choose your AI<br><code>ai</code></td>
 <td align="center" width="33%"><img src="design/screens/key.jpg" width="280" alt="API key: empty"><br>API key: empty<br><code>key</code></td>
 <td align="center" width="33%"><img src="design/screens/key-google.jpg" width="280" alt="API key: Google"><br>API key: Google<br><code>key-google</code></td>
 </tr>
@@ -275,17 +250,9 @@ This is the main AI. It answers what you type and what you say through Whisper o
 <td align="center" width="33%"><img src="design/screens/key-which.jpg" width="280" alt="API key: which service?"><br>API key: which service?<br><code>key-which</code></td>
 <td align="center" width="33%"><img src="design/screens/key-unknown.jpg" width="280" alt="API key: not recognized"><br>API key: not recognized<br><code>key-unknown</code></td>
 </tr>
-<tr>
-<td align="center" width="33%"><img src="design/screens/server.jpg" width="280" alt="Your own server"><br>Your own server<br><code>server</code></td>
-<td align="center" width="33%"><img src="design/screens/server-done.jpg" width="280" alt="Your own server: connected"><br>Your own server: connected<br><code>server-done</code></td>
-<td align="center" width="33%"><img src="design/screens/server-name.jpg" width="280" alt="Your own server: type the model"><br>Your own server: type the model<br><code>server-name</code></td>
-</tr>
-<tr>
-<td align="center" width="33%"><img src="design/screens/server-none.jpg" width="280" alt="Your own server: no answer"><br>Your own server: no answer<br><code>server-none</code></td>
-</tr>
 </table>
 
-**Code and tests.** [ai.js](app/ai.js) lists the services and first models. [providers.js](app/providers.js) keeps the settings and keys, and [connections.js](app/connections.js) checks a key or server before it’s saved. [connector.js](app/connector.js) gets the ChatGPT program, and [on-device.js](app/on-device.js) runs the private model. Both use [download.js](app/download.js). [conversation.js](app/conversation.js) spots follow-up questions. Each service has [its own client](#the-files). Tests: [connections](test/connections.test.js), [provider environment](test/provider-environment.test.js), [custom gateway](test/custom-gateway.test.js), [subscription](test/subscription.test.js), [Gemini](test/gemini.test.js), [local vision](test/local-vision.test.js), [conversation](test/conversation.test.js).
+**Code and tests.** [config.rs](rust/glide-app/src/config.rs) keeps the settings and keys, [models.rs](rust/glide-app/src/models.rs) has the model lists and [providers.rs](rust/glide-app/src/providers.rs) talks to each company. Their tests are at the end of each file.
 
 ## Permissions
 
@@ -374,8 +341,8 @@ Voice works as soon as you install Glide. A speech program called Whisper is ins
 
 | Who hears you | When |
 | --- | --- |
-| Only your computer | The normal way, with ChatGPT, any key or your own server |
-| The AI | In a live conversation. Also with ChatGPT if you turn off **Turn speech into text on this computer** |
+| Only your computer | The normal way, with any main AI |
+| The AI | In a live conversation |
 
 **Why it feels quick.** Glide starts turning your words into text during the short pause at the end of your sentence. If you keep talking, it throws that away and waits. A built-in command such as “Scroll down” can run in about a quarter of a second.
 
@@ -911,8 +878,8 @@ Things go wrong: the internet drops, a key expires, a plan runs out. Glide says 
 
 | Rule | What must stay true |
 | --- | --- |
-| **FIX-1** | Never a dead end. Every problem offers a next step. If Ollama’s model can’t see pictures, Glide asks you to choose one that can. If Ollama takes more than two minutes, it suggests a smaller model or a shorter request. |
-| **FIX-2** | No error codes. Name the company or the thing, then the way out. If the local model can’t start, the steps help you with that model. A failed download has its own recovery steps. If a reply contains an error instead of an answer, Glide keeps the service’s raw reply private. |
+| **FIX-1** | Never a dead end. Every problem offers a next step. If a model can’t see pictures, **Test** says so. |
+| **FIX-2** | No error codes. Name the company or the thing, then the way out. A failed download has its own recovery steps. If a reply contains an error instead of an answer, Glide keeps the service’s raw reply private. |
 | **FIX-3** | Messages and logs never contain a key. |
 | **FIX-4** | Glide offers another AI. It never switches for you. When Google explicitly declines Gemini because of your location, both setup and live voice explain why. You can choose another AI. |
 
@@ -996,11 +963,8 @@ Glide speaks English and Swedish. There are three different things here, and it 
 | --- | --- | --- |
 | Built-in commands, numbers and workflows | Nobody | |
 | Separate browser window | The site you opened | HTTPS requests and what you enter on that site. A later screen share can show this window. |
-| The private AI on this computer | Nobody | |
-| ChatGPT | OpenAI | Your words and pictures of your screen. Your voice only if you chose that |
-| An API key | That company, and for OpenRouter, Vercel and TrustedRouter also the company behind the model | Your words, the recent conversation and pictures of your screen |
-| A live conversation | That company, and for OpenRouter also Google | Your voice and your screen, until you stop |
-| Your own server | That server | Your words, the recent conversation and pictures of your screen |
+| Your main AI | That company, and for OpenRouter also the company behind the model | Your words, the recent conversation and pictures of your screen |
+| A live conversation | Google | Your voice and your screen, until you stop |
 | Downloads and updates | Hugging Face, npm or GitHub | Your IP address |
 
 ### What stays on your computer
@@ -1089,11 +1053,9 @@ flowchart LR
 | Checks, questions and numbers | Everything in [app/controls](app/controls) |
 | Mouse, keyboard and screen | [native.js](app/native.js), [pointer.js](app/pointer.js), [input-guard.js](app/input-guard.js), [paste.js](app/paste.js), [share.js](app/share.js), [windows-apps.js](app/windows-apps.js) |
 | Voice | [audio.js](app/audio.js), [speech.js](app/speech.js), [whisper.js](app/whisper.js), [local-services.js](app/local-services.js) |
-| Choosing an AI | [ai.js](app/ai.js), [providers.js](app/providers.js), [connections.js](app/connections.js), [connector.js](app/connector.js), [on-device.js](app/on-device.js), [download.js](app/download.js), [gateway-url.js](app/gateway-url.js) |
-| ChatGPT | [codex.js](app/codex.js) |
-| API keys and your own server | [chat-completions.js](app/chat-completions.js) and [chat-stream.js](app/chat-stream.js) are shared. Then [openai.js](app/openai.js), also for Google without live, [openrouter.js](app/openrouter.js), [vercel.js](app/vercel.js), also for your own server, [deepseek.js](app/deepseek.js), [trustedrouter.js](app/trustedrouter.js) |
+| Choosing an AI | [config.rs](rust/glide-app/src/config.rs), [models.rs](rust/glide-app/src/models.rs) |
+| Talking to the main AI | [providers.rs](rust/glide-app/src/providers.rs) |
 | Live conversations | [gemini.js](app/gemini.js), [gemini-wire.js](app/gemini-wire.js), [realtime.js](app/realtime.js) |
-| Private AI and Ollama | [local-vision.js](app/local-vision.js) |
 | Windows | [bar.js](app/bar.js), [settings.js](app/settings.js), [setup-window.js](app/setup-window.js), [setup.js](app/setup.js), [coach.js](app/coach.js), [menu.js](app/menu.js), [overlay.js](app/overlay.js), [label.js](app/label.js) |
 | The bridge between windows and main | [preload.js](app/preload.js), [setup-preload.js](app/setup-preload.js), [menu-preload.js](app/menu-preload.js), [review-preload.js](app/controls/review-preload.js) |
 | Looks | [tokens.css](app/tokens.css), [ui.css](app/ui.css), [ui.js](app/ui.js), [wave.js](app/wave.js), [chart.js](app/chart.js), [examples.js](app/examples.js) |

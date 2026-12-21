@@ -46,10 +46,10 @@ const APPROVAL_TIMEOUT_SECS: f32 = 24.0;
 
 const HOTKEY_CHOICES: [&str; 3] = ["Ctrl+Space", "Alt+Space", "Ctrl+Shift+Space"];
 
-/// The full list of a provider's models in Settings → Your AI.
+/// All of a provider's models that work in Glide, in Settings → Your AI.
 enum ModelList {
     Loading,
-    Ready(Vec<models::Listed>),
+    Ready(Vec<String>),
     Failed(String),
 }
 
@@ -207,8 +207,13 @@ impl GlideApp {
         }
 
         let initial_view = start_view_override.unwrap_or_else(|| {
-            if !cfg.setup_done && !cfg.has_key_for(cfg.provider) {
-                ActiveView::SetupWelcome
+            if cfg.needs_setup() {
+                // Someone whose AI is gone already knows Glide.
+                if cfg.old_ai.is_some() {
+                    ActiveView::SetupChooseAi
+                } else {
+                    ActiveView::SetupWelcome
+                }
             } else {
                 ActiveView::Bar
             }
@@ -1034,7 +1039,7 @@ impl GlideApp {
 
     fn draw_api_key_overview_card(&mut self, ui: &mut egui::Ui) {
         let main_p = self.draft_cfg.provider;
-        let main_env = main_p.env_key_name().unwrap_or("local");
+        let main_env = main_p.env_key_name();
         let main_status = self.draft_cfg.api_key_status(main_p);
         let gemini_status = self.draft_cfg.api_key_status(Provider::Gemini);
         let voice_note = match self.draft_cfg.speech_mode {
@@ -1081,11 +1086,10 @@ impl GlideApp {
                     .color(TEXT_3)
                     .font(font_regular(13.0)),
                 );
-                if let Some((url, name)) = main_p.api_key_url() {
-                    ui.add_space(2.0);
-                    if link_button(ui, &format!("Get key on {name}"), url).clicked() {
-                        clicked_url = Some(url);
-                    }
+                let (url, name) = main_p.api_key_url();
+                ui.add_space(2.0);
+                if link_button(ui, &format!("Get key on {name}"), url).clicked() {
+                    clicked_url = Some(url);
                 }
 
                 ui.add_space(6.0);
@@ -1120,11 +1124,10 @@ impl GlideApp {
                     .color(TEXT_3)
                     .font(font_regular(13.0)),
                 );
-                if let Some((url, name)) = Provider::Gemini.api_key_url() {
-                    ui.add_space(2.0);
-                    if link_button(ui, &format!("Get key on {name}"), url).clicked() {
-                        clicked_url = Some(url);
-                    }
+                let (url, name) = Provider::Gemini.api_key_url();
+                ui.add_space(2.0);
+                if link_button(ui, &format!("Get key on {name}"), url).clicked() {
+                    clicked_url = Some(url);
                 }
             });
 
@@ -1177,11 +1180,10 @@ impl GlideApp {
                         .color(TEXT_3)
                         .font(font_regular(13.0)),
                 );
-                if let Some((url, name)) = Provider::Gemini.api_key_url() {
-                    ui.add_space(4.0);
-                    if link_button(ui, &format!("Get Gemini API key on {name}"), url).clicked() {
-                        open_url = Some(url);
-                    }
+                let (url, name) = Provider::Gemini.api_key_url();
+                ui.add_space(4.0);
+                if link_button(ui, &format!("Get Gemini API key on {name}"), url).clicked() {
+                    open_url = Some(url);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1244,7 +1246,7 @@ impl GlideApp {
         }
     }
 
-    /// Every model the provider has, with a search field, after a button press.
+    /// Every model from the provider that works in Glide, after a button press.
     fn draw_all_models(&mut self, ui: &mut egui::Ui) {
         let provider = self.draft_cfg.provider;
         ui.add_space(8.0);
@@ -1297,7 +1299,7 @@ impl GlideApp {
                     egui::TextEdit::singleline(&mut self.model_search)
                         .frame(false)
                         .font(font_regular(13.5))
-                        .hint_text(format!("Search {} models", models.len()))
+                        .hint_text(format!("Search {} models that work in Glide", models.len()))
                         .desired_width(f32::INFINITY),
                 );
             });
@@ -1305,7 +1307,7 @@ impl GlideApp {
         let query = self.model_search.trim().to_lowercase();
         let found: Vec<_> = models
             .iter()
-            .filter(|m| query.split_whitespace().all(|w| m.id.to_lowercase().contains(w)))
+            .filter(|id| query.split_whitespace().all(|w| id.to_lowercase().contains(w)))
             .collect();
         if found.is_empty() {
             ui.label(
@@ -1321,25 +1323,15 @@ impl GlideApp {
             .max_height(220.0)
             .auto_shrink([false, true])
             .show_rows(ui, 24.0, found.len(), |ui, rows| {
-                for m in &found[rows] {
+                for id in &found[rows] {
                     ui.horizontal(|ui| {
                         ui.set_height(24.0);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let warning = m.fit.warning();
-                            if !warning.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(warning).color(WARN).font(font_regular(13.0)),
-                                );
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let on = self.draft_cfg.model.trim() == m.id;
-                                let text = egui::RichText::new(&m.id).font(font_mono(13.0));
-                                let row = egui::Button::new(text).selected(on).frame(on).truncate();
-                                if ui.add(row).on_hover_text(&m.id).clicked() {
-                                    picked = Some(m.id.clone());
-                                }
-                            });
-                        });
+                        let on = self.draft_cfg.model.trim() == id.as_str();
+                        let text = egui::RichText::new(id.as_str()).font(font_mono(13.0));
+                        let row = egui::Button::new(text).selected(on).frame(on).truncate();
+                        if ui.add(row).on_hover_text(id.as_str()).clicked() {
+                            picked = Some(id.to_string());
+                        }
                     });
                 }
             });
@@ -1397,26 +1389,24 @@ impl GlideApp {
                         ui.add_space(4.0);
                         let provider = self.draft_cfg.provider;
                         let choices = models::choices(provider);
-                        if !choices.is_empty() {
-                            egui::ComboBox::from_id_salt("ai_model")
-                                .selected_text(&self.draft_cfg.model)
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    for c in choices {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.draft_cfg.model,
-                                                c.id.to_string(),
-                                                c.id,
-                                            )
-                                            .changed()
-                                        {
-                                            self.verify_status = None;
-                                        }
+                        egui::ComboBox::from_id_salt("ai_model")
+                            .selected_text(&self.draft_cfg.model)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for c in choices {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.draft_cfg.model,
+                                            c.id.to_string(),
+                                            c.id,
+                                        )
+                                        .changed()
+                                    {
+                                        self.verify_status = None;
                                     }
-                                });
-                            ui.add_space(6.0);
-                        }
+                                }
+                            });
+                        ui.add_space(6.0);
                         egui::Frame::new()
                             .fill(WELL)
                             .corner_radius(CornerRadius::same(RADIUS_TILE))
@@ -1426,11 +1416,7 @@ impl GlideApp {
                                     egui::TextEdit::singleline(&mut self.draft_cfg.model)
                                         .frame(false)
                                         .font(font_mono(13.5))
-                                        .hint_text(if choices.is_empty() {
-                                            "Model name on your server"
-                                        } else {
-                                            "Or type another model"
-                                        })
+                                        .hint_text("Or type another model")
                                         .desired_width(f32::INFINITY),
                                 );
                             });
@@ -1443,148 +1429,53 @@ impl GlideApp {
                                     .font(font_regular(13.0)),
                             );
                         }
-                        if provider != Provider::Here {
-                            self.draw_all_models(ui);
-                        }
+                        self.draw_all_models(ui);
 
                         ui.add_space(10.0);
-                        if self.draft_cfg.provider.needs_key() {
-                            let has = self.draft_cfg.has_key_for(self.draft_cfg.provider);
-                            let env_name = self
-                                .draft_cfg
-                                .provider
-                                .env_key_name()
-                                .unwrap_or("API_KEY");
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} API key ({env_name}) — for main AI",
-                                    self.draft_cfg.provider.label()
-                                ))
-                                .color(TEXT_2)
-                                .font(font_regular(13.0)),
-                            );
-                            ui.add_space(4.0);
-                            egui::Frame::new()
-                                .fill(WELL)
-                                .corner_radius(CornerRadius::same(RADIUS_TILE))
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.draft_key_input)
-                                            .frame(false)
-                                            .password(true)
-                                            .font(font_mono(13.5))
-                                            .hint_text(if has {
-                                                "Saved (encrypted) — paste to replace"
-                                            } else {
-                                                "Paste API key..."
-                                            })
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                });
-                            ui.add_space(4.0);
-                            let purpose_hint = if self.draft_cfg.provider == Provider::Gemini {
-                                "Reads screenshots & runs actions. Also used for Gemini STT and Gemini Live in Voice."
-                            } else {
-                                "Reads screenshots & runs actions. Gemini Voice uses GEMINI_API_KEY in Settings → Voice."
-                            };
-                            ui.label(
-                                egui::RichText::new(purpose_hint)
-                                    .color(TEXT_3)
-                                    .font(font_regular(13.0)),
-                            );
-                            if let Some((url, name)) = self.draft_cfg.provider.api_key_url() {
-                                ui.add_space(4.0);
-                                if link_button(ui, &format!("Get {name} API key"), url).clicked() {
-                                    ai_clicked_url = Some(url);
-                                }
-                            }
-                        } else if self.draft_cfg.provider == Provider::Ollama {
-                            ui.label(
-                                egui::RichText::new("Ollama address (no API key needed)")
-                                    .color(TEXT_2)
-                                    .font(font_regular(13.0)),
-                            );
-                            ui.add_space(4.0);
-                            egui::Frame::new()
-                                .fill(WELL)
-                                .corner_radius(CornerRadius::same(RADIUS_TILE))
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.draft_cfg.ollama_base_url,
-                                        )
+                        let has = self.draft_cfg.has_key_for(self.draft_cfg.provider);
+                        let env_name = provider.env_key_name();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} API key ({env_name}) — for main AI",
+                                self.draft_cfg.provider.label()
+                            ))
+                            .color(TEXT_2)
+                            .font(font_regular(13.0)),
+                        );
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(WELL)
+                            .corner_radius(CornerRadius::same(RADIUS_TILE))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.draft_key_input)
                                         .frame(false)
+                                        .password(true)
                                         .font(font_mono(13.5))
+                                        .hint_text(if has {
+                                            "Saved (encrypted) — paste to replace"
+                                        } else {
+                                            "Paste API key..."
+                                        })
                                         .desired_width(f32::INFINITY),
-                                    );
-                                });
-                            ui.add_space(4.0);
-                            if link_button(
-                                ui,
-                                "Download Ollama (ollama.com)",
-                                "https://ollama.com/download",
-                            )
-                            .clicked()
-                            {
-                                ai_clicked_url = Some("https://ollama.com/download");
-                            }
-                        } else {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Local .gguf model file (no API key needed)",
-                                )
-                                .color(TEXT_2)
-                                .font(font_regular(13.0)),
-                            );
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                egui::Frame::new()
-                                    .fill(WELL)
-                                    .corner_radius(CornerRadius::same(RADIUS_TILE))
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut self.draft_cfg.local_model_path,
-                                            )
-                                            .frame(false)
-                                            .font(font_mono(13.0))
-                                            .desired_width(248.0),
-                                        );
-                                    });
-                                if quiet_button(ui, "Browse", vec2(74.0, 34.0)).clicked() {
-                                    if let Some(p) = overlay::pick_gguf_file() {
-                                        self.draft_cfg.local_model_path = p;
-                                    }
-                                }
+                                );
                             });
-                        }
-
-                        if self.draft_cfg.provider == Provider::Custom {
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new("Base URL")
-                                    .color(TEXT_2)
-                                    .font(font_regular(13.0)),
-                            );
-                            ui.add_space(4.0);
-                            egui::Frame::new()
-                                .fill(WELL)
-                                .corner_radius(CornerRadius::same(RADIUS_TILE))
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.draft_cfg.custom_base_url,
-                                        )
-                                        .frame(false)
-                                        .font(font_mono(13.5))
-                                        .hint_text("https://gateway.example.com/v1")
-                                        .desired_width(f32::INFINITY),
-                                    );
-                                });
+                        ui.add_space(4.0);
+                        let purpose_hint = if self.draft_cfg.provider == Provider::Gemini {
+                            "Reads screenshots & runs actions. Also used for Gemini STT and Gemini Live in Voice."
+                        } else {
+                            "Reads screenshots & runs actions. Gemini Voice uses GEMINI_API_KEY in Settings → Voice."
+                        };
+                        ui.label(
+                            egui::RichText::new(purpose_hint)
+                                .color(TEXT_3)
+                                .font(font_regular(13.0)),
+                        );
+                        let (url, name) = provider.api_key_url();
+                        ui.add_space(4.0);
+                        if link_button(ui, &format!("Get {name} API key"), url).clicked() {
+                            ai_clicked_url = Some(url);
                         }
 
                         if let Some(ref res) = self.verify_status {
@@ -1646,6 +1537,7 @@ impl GlideApp {
                                 self.draft_cfg.share_controls = false;
                             }
                             self.draft_cfg.setup_done = true;
+                            self.draft_cfg.old_ai = None;
                             self.save_config_now();
                             self.view = ActiveView::SettingsRoot;
                         }
@@ -2545,7 +2437,10 @@ impl GlideApp {
         ui.painter().text(
             Pos2::new(tx, full.top() + 78.0),
             Align2::LEFT_TOP,
-            "It reads your screen and works out the steps. You can switch any time.",
+            match &self.draft_cfg.old_ai {
+                Some(old) => format!("Glide can’t use {old} any more. Your other settings are still here."),
+                None => "It reads your screen and works out the steps. You can switch any time.".to_string(),
+            },
             font_regular(14.5),
             TEXT_2,
         );
@@ -2553,7 +2448,7 @@ impl GlideApp {
         // Exact `ai.jpg` 2-column card layout: big featured card on left + 3 stacked cards on right
         let cards_top = full.top() + 118.0;
         let left_card = Rect::from_min_size(Pos2::new(tx, cards_top), vec2(246.0, 236.0));
-        let lr = ui.interact(left_card, ui.id().with("card_gemini"), Sense::click());
+        let lr = ui.interact(left_card, ui.id().with("card_openrouter"), Sense::click());
         let l_bg = if lr.hovered() {
             Color32::from_rgb(26, 94, 114)
         } else {
@@ -2584,20 +2479,20 @@ impl GlideApp {
         ui.painter().text(
             Pos2::new(left_card.left() + 18.0, left_card.bottom() - 88.0),
             Align2::LEFT_TOP,
-            "Use Google Gemini",
+            "Use OpenRouter",
             font_semibold(21.0),
             TEXT,
         );
         ui.painter().text(
             Pos2::new(left_card.left() + 18.0, left_card.bottom() - 56.0),
             Align2::LEFT_TOP,
-            "Fast vision & full-duplex live voice\nwith your own API key.",
+            "One key for models from OpenAI,\nGoogle, Anthropic and others.",
             font_regular(13.5),
             TEXT_2,
         );
         if lr.clicked() {
-            self.draft_cfg.provider = Provider::Gemini;
-            self.draft_cfg.model = Provider::Gemini.default_model().to_string();
+            self.draft_cfg.provider = Provider::OpenRouter;
+            self.draft_cfg.model = Provider::OpenRouter.default_model().to_string();
             self.view = ActiveView::SetupKey;
         }
 
@@ -2606,19 +2501,19 @@ impl GlideApp {
         let right_w = full.right() - 48.0 - right_x;
         let choices: [(&str, &str, Provider); 3] = [
             (
-                "Use an API key",
-                "OpenAI, DeepSeek, OpenRouter and more.",
+                "Use Google Gemini",
+                "Works with Google’s free plan.",
+                Provider::Gemini,
+            ),
+            (
+                "Use OpenAI",
+                "GPT models, straight from OpenAI.",
                 Provider::OpenAi,
             ),
             (
-                "Connect Ollama",
-                "Run vision models locally via Ollama.",
-                Provider::Ollama,
-            ),
-            (
-                "Keep it on this PC",
-                "Private and free with local llama-server.",
-                Provider::Here,
+                "Use Claude",
+                "Claude models, straight from Anthropic.",
+                Provider::Claude,
             ),
         ];
 
@@ -2674,17 +2569,10 @@ impl GlideApp {
         let full = self.draw_setup_chrome(ui, ctx);
         let tx = full.left() + 48.0;
 
-        let heading = if self.draft_cfg.provider.needs_key() {
-            "Paste your API key"
-        } else if self.draft_cfg.provider == Provider::Ollama {
-            "Connect to Ollama"
-        } else {
-            "Choose a local model"
-        };
         ui.painter().text(
             Pos2::new(tx, full.top() + 36.0),
             Align2::LEFT_TOP,
-            heading,
+            "Paste your API key",
             font_semibold(30.0),
             TEXT,
         );
@@ -2714,115 +2602,50 @@ impl GlideApp {
         let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         let mut setup_clicked_url: Option<&'static str> = None;
 
-        if self.draft_cfg.provider.needs_key() {
-            // Provider quick-switch pills when using API key
-            inner_ui.horizontal(|ui| {
-                for p in [
-                    Provider::Gemini,
-                    Provider::OpenAi,
-                    Provider::DeepSeek,
-                    Provider::OpenRouter,
-                ] {
-                    let sel = self.draft_cfg.provider == p;
-                    let r = if sel {
-                        primary_button(ui, p.label(), vec2(112.0, 28.0), true)
-                    } else {
-                        quiet_button(ui, p.label(), vec2(112.0, 28.0))
-                    };
-                    if r.clicked() {
-                        self.draft_cfg.provider = p;
-                        self.draft_cfg.model = p.default_model().to_string();
-                        self.verify_status = None;
-                    }
-                }
-            });
-            inner_ui.add_space(10.0);
-            egui::Frame::new()
-                .fill(WELL)
-                .corner_radius(CornerRadius::same(RADIUS_TILE))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(&mut inner_ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.draft_key_input)
-                            .frame(false)
-                            .password(true)
-                            .font(font_mono(14.0))
-                            .hint_text("Paste API key...")
-                            .desired_width(f32::INFINITY),
-                    );
-                });
-            inner_ui.add_space(8.0);
-            inner_ui.label(
-                egui::RichText::new(format!(
-                    "Encrypted with Windows DPAPI. Only ever sent to {}, never to anyone else.",
-                    self.draft_cfg.provider.label()
-                ))
-                .color(OK)
-                .font(font_regular(13.0)),
-            );
-            if let Some((url, name)) = self.draft_cfg.provider.api_key_url() {
-                inner_ui.add_space(6.0);
-                if link_button(&mut inner_ui, &format!("Get your API key on {name}"), url).clicked()
-                {
-                    setup_clicked_url = Some(url);
+        // Provider quick-switch pills when using API key
+        inner_ui.horizontal(|ui| {
+            for p in Provider::ALL {
+                let sel = self.draft_cfg.provider == p;
+                let r = if sel {
+                    primary_button(ui, p.label(), vec2(112.0, 28.0), true)
+                } else {
+                    quiet_button(ui, p.label(), vec2(112.0, 28.0))
+                };
+                if r.clicked() {
+                    self.draft_cfg.provider = p;
+                    self.draft_cfg.model = p.default_model().to_string();
+                    self.verify_status = None;
                 }
             }
-        } else if self.draft_cfg.provider == Provider::Ollama {
-            egui::Frame::new()
-                .fill(WELL)
-                .corner_radius(CornerRadius::same(RADIUS_TILE))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(&mut inner_ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.draft_cfg.ollama_base_url)
-                            .frame(false)
-                            .font(font_mono(14.0))
-                            .desired_width(f32::INFINITY),
-                    );
-                });
-            inner_ui.add_space(10.0);
-            inner_ui.label(
-                egui::RichText::new("Everything stays on your local network.")
-                    .color(OK)
-                    .font(font_regular(13.0)),
-            );
-            inner_ui.add_space(6.0);
-            if link_button(
-                &mut inner_ui,
-                "Download Ollama (ollama.com)",
-                "https://ollama.com/download",
-            )
-            .clicked()
-            {
-                setup_clicked_url = Some("https://ollama.com/download");
-            }
-        } else {
-            inner_ui.horizontal(|ui| {
-                egui::Frame::new()
-                    .fill(WELL)
-                    .corner_radius(CornerRadius::same(RADIUS_TILE))
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.draft_cfg.local_model_path)
-                                .frame(false)
-                                .font(font_mono(13.5))
-                                .hint_text(r"C:\models\qwen2.5-vl.gguf")
-                                .desired_width(356.0),
-                        );
-                    });
-                if quiet_button(ui, "Browse", vec2(84.0, 38.0)).clicked() {
-                    if let Some(p) = overlay::pick_gguf_file() {
-                        self.draft_cfg.local_model_path = p;
-                    }
-                }
+        });
+        inner_ui.add_space(10.0);
+        egui::Frame::new()
+            .fill(WELL)
+            .corner_radius(CornerRadius::same(RADIUS_TILE))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(&mut inner_ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft_key_input)
+                        .frame(false)
+                        .password(true)
+                        .font(font_mono(14.0))
+                        .hint_text("Paste API key...")
+                        .desired_width(f32::INFINITY),
+                );
             });
-            inner_ui.add_space(10.0);
-            inner_ui.label(
-                egui::RichText::new("Runs privately on this PC using bundled llama-server.exe.")
-                    .color(OK)
-                    .font(font_regular(13.0)),
-            );
+        inner_ui.add_space(8.0);
+        inner_ui.label(
+            egui::RichText::new(format!(
+                "Encrypted with Windows DPAPI. Only ever sent to {}, never to anyone else.",
+                self.draft_cfg.provider.label()
+            ))
+            .color(OK)
+            .font(font_regular(13.0)),
+        );
+        let (url, name) = self.draft_cfg.provider.api_key_url();
+        inner_ui.add_space(6.0);
+        if link_button(&mut inner_ui, &format!("Get your API key on {name}"), url).clicked() {
+            setup_clicked_url = Some(url);
         }
 
         if let Some(ref res) = self.verify_status {
@@ -2853,6 +2676,7 @@ impl GlideApp {
             && self.keep_typed_key()
         {
             self.draft_cfg.setup_done = true;
+            self.draft_cfg.old_ai = None;
             self.save_config_now();
             self.view = ActiveView::Bar;
             self.focus_prompt = true;
@@ -2947,7 +2771,6 @@ fn run_headless_check() -> i32 {
     let icon_ok = decode_app_icon().is_some();
     let uia_found = servers::UiaClient::find_binary().is_some();
     let whisper_found = servers::WhisperManager::is_bundled();
-    let llama_found = servers::LlamaManager::is_bundled();
     let mics = audio_io::list_input_devices().len();
 
     let report = serde_json::json!({
@@ -2966,7 +2789,6 @@ fn run_headless_check() -> i32 {
         "icon_ok": icon_ok,
         "uia_helper_found": uia_found,
         "whisper_bundled": whisper_found,
-        "llama_bundled": llama_found,
         "total_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0
     });
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -3008,7 +2830,7 @@ fn main() -> eframe::Result<()> {
         .unwrap_or(20.0);
 
     let starts_setup = start_view_override == Some(ActiveView::SetupWelcome)
-        || (start_view_override.is_none() && !cfg.setup_done && !cfg.has_key_for(cfg.provider));
+        || (start_view_override.is_none() && cfg.needs_setup());
     let (init_w, init_h) = if starts_setup {
         (SETUP_W, SETUP_H)
     } else if start_view_override == Some(ActiveView::SettingsRoot) {

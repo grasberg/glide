@@ -10,135 +10,119 @@ use std::path::PathBuf;
 #[serde(rename_all = "lowercase")]
 #[derive(Default)]
 pub enum Provider {
+    /// One key for models from many companies, so it's where new people start.
     #[default]
+    OpenRouter,
     Gemini,
     OpenAi,
-    DeepSeek,
-    OpenRouter,
-    TrustedRouter,
-    Vercel,
-    Custom,
-    Ollama,
-    Here,
+    Claude,
 }
 
+/// Services earlier versions could use as the main AI: what settings call them, and their names.
+const OLD_PROVIDERS: [(&str, &str); 6] = [
+    ("deepseek", "DeepSeek"),
+    ("trustedrouter", "TrustedRouter"),
+    ("vercel", "Vercel AI Gateway"),
+    ("custom", "your own server"),
+    ("ollama", "Ollama"),
+    ("here", "AI on this PC"),
+];
 
 impl Provider {
-    pub const ALL: [Provider; 9] = [
+    pub const ALL: [Provider; 4] = [
+        Provider::OpenRouter,
         Provider::Gemini,
         Provider::OpenAi,
-        Provider::DeepSeek,
-        Provider::OpenRouter,
-        Provider::TrustedRouter,
-        Provider::Vercel,
-        Provider::Custom,
-        Provider::Ollama,
-        Provider::Here,
+        Provider::Claude,
     ];
 
     pub fn id(self) -> &'static str {
         match self {
+            Self::OpenRouter => "openrouter",
             Self::Gemini => "gemini",
             Self::OpenAi => "openai",
-            Self::DeepSeek => "deepseek",
-            Self::OpenRouter => "openrouter",
-            Self::TrustedRouter => "trustedrouter",
-            Self::Vercel => "vercel",
-            Self::Custom => "custom",
-            Self::Ollama => "ollama",
-            Self::Here => "here",
+            Self::Claude => "claude",
         }
     }
 
-    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
+            Self::OpenRouter => "OpenRouter",
             Self::Gemini => "Google Gemini",
             Self::OpenAi => "OpenAI",
-            Self::DeepSeek => "DeepSeek",
-            Self::OpenRouter => "OpenRouter",
-            Self::TrustedRouter => "TrustedRouter",
-            Self::Vercel => "Vercel AI Gateway",
-            Self::Custom => "Custom OpenAI-compatible",
-            Self::Ollama => "Ollama (local)",
-            Self::Here => "On-device (llama-server)",
+            Self::Claude => "Claude",
         }
     }
 
     pub fn default_model(self) -> &'static str {
-        match self {
-            // Only the server's owner knows what it calls its models.
-            Self::Custom => "",
-            Self::Here => "local",
-            _ => crate::models::choices(self)[0].id,
-        }
+        crate::models::choices(self)[0].id
     }
 
-    pub fn default_base_url(self) -> &'static str {
+    pub fn base_url(self) -> &'static str {
         match self {
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
             Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
             Self::OpenAi => "https://api.openai.com/v1",
-            Self::DeepSeek => "https://api.deepseek.com/v1",
-            Self::OpenRouter => "https://openrouter.ai/api/v1",
-            Self::TrustedRouter => "https://api.trustedrouter.com/v1",
-            Self::Vercel => "https://ai-gateway.vercel.sh/v1",
-            Self::Custom => "",
-            Self::Ollama => "http://127.0.0.1:11434/v1",
-            Self::Here => "http://127.0.0.1",
+            Self::Claude => "https://api.anthropic.com/v1",
         }
     }
 
-    pub fn needs_key(self) -> bool {
-        !matches!(self, Self::Ollama | Self::Here)
-    }
-
-    pub fn env_key_name(self) -> Option<&'static str> {
+    pub fn env_key_name(self) -> &'static str {
         match self {
-            Self::Gemini => Some("GEMINI_API_KEY"),
-            Self::OpenAi => Some("OPENAI_API_KEY"),
-            Self::DeepSeek => Some("DEEPSEEK_API_KEY"),
-            Self::OpenRouter => Some("OPENROUTER_API_KEY"),
-            Self::TrustedRouter => Some("TRUSTEDROUTER_API_KEY"),
-            Self::Vercel => Some("AI_GATEWAY_API_KEY"),
-            Self::Custom => Some("GLIDE_CUSTOM_API_KEY"),
-            Self::Ollama | Self::Here => None,
+            Self::OpenRouter => "OPENROUTER_API_KEY",
+            Self::Gemini => "GEMINI_API_KEY",
+            Self::OpenAi => "OPENAI_API_KEY",
+            Self::Claude => "ANTHROPIC_API_KEY",
         }
     }
 
     /// Official HTTPS dashboard URL and short display name where users can create an API key.
-    pub fn api_key_url(self) -> Option<(&'static str, &'static str)> {
+    pub fn api_key_url(self) -> (&'static str, &'static str) {
         match self {
-            Self::Gemini => Some(("https://aistudio.google.com/api-keys", "Google AI Studio")),
-            Self::OpenAi => Some(("https://platform.openai.com/api-keys", "OpenAI Platform")),
-            Self::DeepSeek => Some(("https://platform.deepseek.com/api_keys", "DeepSeek Platform")),
-            Self::OpenRouter => Some(("https://openrouter.ai/keys", "OpenRouter")),
-            Self::TrustedRouter => Some(("https://trustedrouter.com", "TrustedRouter")),
-            Self::Vercel => Some(("https://vercel.com/dashboard", "Vercel Dashboard")),
-            Self::Custom | Self::Ollama | Self::Here => None,
+            Self::OpenRouter => ("https://openrouter.ai/keys", "OpenRouter"),
+            Self::Gemini => ("https://aistudio.google.com/api-keys", "Google AI Studio"),
+            Self::OpenAi => ("https://platform.openai.com/api-keys", "OpenAI Platform"),
+            Self::Claude => ("https://platform.claude.com/settings/keys", "Claude Console"),
         }
     }
 }
 
 /// Whose key this looks like, when that clearly isn't `provider`. A key may only
-/// be sent to the company it belongs to (PRODUCT.md AI-3). Unknown shapes pass,
-/// and your own server can use any key.
+/// be sent to the company it belongs to (PRODUCT.md AI-3). Unknown shapes pass.
 fn foreign_key_owner(provider: Provider, key: &str) -> Option<&'static str> {
-    if !provider.needs_key() || provider == Provider::Custom {
-        return None;
-    }
-    let (owners, name): (&[Provider], &str) = if key.starts_with("AIza") || key.starts_with("AQ.") {
-        (&[Provider::Gemini], "Google Gemini")
+    let (owner, name) = if key.starts_with("AIza") || key.starts_with("AQ.") {
+        (Some(Provider::Gemini), "Google Gemini")
     } else if key.starts_with("sk-or-") {
-        (&[Provider::OpenRouter], "OpenRouter")
+        (Some(Provider::OpenRouter), "OpenRouter")
+    } else if key.starts_with("sk-ant-") {
+        (Some(Provider::Claude), "Claude")
     } else if key.starts_with("vck_") {
-        (&[Provider::Vercel], "Vercel")
-    } else if key.starts_with("sk-") && provider == Provider::Gemini {
-        // Several services use this prefix, but Google doesn't.
-        (&[], "another service, such as DeepSeek or OpenAI")
+        (None, "Vercel")
+    } else if key.starts_with("sk-") && provider != Provider::OpenAi {
+        // Several services use this prefix, but the others here have their own.
+        (None, "another service, such as OpenAI or DeepSeek")
     } else {
         return None;
     };
-    (!owners.contains(&provider)).then_some(name)
+    (owner != Some(provider)).then_some(name)
+}
+
+/// Take out an AI that Glide no longer offers, and keep every other setting.
+/// Returns its name, so nobody is moved to another company without knowing (AI-5).
+fn drop_old_provider(saved: &mut serde_json::Value) -> Option<String> {
+    let saved = saved.as_object_mut()?;
+    if let Some(keys) = saved.get_mut("encrypted_keys").and_then(|k| k.as_object_mut()) {
+        keys.retain(|id, _| !OLD_PROVIDERS.iter().any(|(old, _)| old == id));
+    }
+    let id = saved.get("provider")?.as_str().unwrap_or_default().to_string();
+    if Provider::ALL.iter().any(|p| p.id() == id) {
+        return None;
+    }
+    for name in ["provider", "model", "setup_done"] {
+        saved.remove(name);
+    }
+    let known = OLD_PROVIDERS.iter().find(|(old, _)| *old == id);
+    Some(known.map_or("the AI you used", |(_, name)| name).to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,9 +267,9 @@ pub struct AppConfig {
     pub setup_done: bool,
     pub provider: Provider,
     pub model: String,
-    pub custom_base_url: String,
-    pub ollama_base_url: String,
-    pub local_model_path: String,
+    /// An AI this person used that Glide no longer offers. Set until they choose another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_ai: Option<String>,
     pub review: ReviewMode,
     /// Opt-in setting (off by default, human-toggleable only in Settings):
     /// disables all approval prompts, focus/pixel/takeover pauses, and app/shell blocks on this PC.
@@ -455,11 +439,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             setup_done: false,
-            provider: Provider::Gemini,
-            model: Provider::Gemini.default_model().to_string(),
-            custom_base_url: String::new(),
-            ollama_base_url: "http://127.0.0.1:11434/v1".to_string(),
-            local_model_path: String::new(),
+            provider: Provider::default(),
+            model: Provider::default().default_model().to_string(),
+            old_ai: None,
             review: ReviewMode::Matters,
             allow_all: false,
             share_controls: false,
@@ -554,7 +536,25 @@ impl AppConfig {
             cfg.apply_env_defaults();
             return cfg;
         };
-        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut saved: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+        let old_ai = drop_old_provider(&mut saved);
+        let mut cfg: Self = serde_json::from_value(saved).unwrap_or_default();
+        if old_ai.is_some() {
+            cfg.old_ai = old_ai;
+            // The same as when someone switches AI in Settings (AI-6).
+            if cfg.review == ReviewMode::Never {
+                cfg.review = ReviewMode::Matters;
+            }
+            cfg.share_controls = false;
+        }
+        // Settings that never named an AI meant the default of the time, Gemini.
+        // A new default must not move anyone to another company (AI-5).
+        if !raw.contains("\"provider\"") {
+            cfg.provider = Provider::Gemini;
+            if !raw.contains("\"model\"") {
+                cfg.model.clear();
+            }
+        }
         if cfg.model.trim().is_empty() {
             cfg.model = cfg.provider.default_model().to_string();
         }
@@ -582,13 +582,6 @@ impl AppConfig {
     }
 
     fn apply_env_defaults(&mut self) {
-        if self.custom_base_url.is_empty() {
-            if let Ok(u) = std::env::var("GLIDE_CUSTOM_BASE_URL") {
-                if !u.trim().is_empty() {
-                    self.custom_base_url = u.trim().to_string();
-                }
-            }
-        }
         #[cfg(windows)]
         {
             self.open_at_login = glide_core::system::get_open_at_login();
@@ -644,9 +637,6 @@ impl AppConfig {
     }
 
     pub fn api_key_status(&self, provider: Provider) -> String {
-        if !provider.needs_key() {
-            return "No key needed (local)".to_string();
-        }
         if self.api_key(provider).is_none() && self.saved_foreign_owner(provider).is_some() {
             return "Wrong key".to_string();
         }
@@ -662,13 +652,11 @@ impl AppConfig {
                 return "Saved".to_string();
             }
         }
-        if let Some(env_name) = provider.env_key_name() {
-            if std::env::var(env_name).is_ok_and(|v| !v.trim().is_empty()) {
-                return format!("From env {env_name}");
-            }
-            return format!("Missing ({env_name})");
+        let env_name = provider.env_key_name();
+        if std::env::var(env_name).is_ok_and(|v| !v.trim().is_empty()) {
+            return format!("From env {env_name}");
         }
-        "Missing".to_string()
+        format!("Missing ({env_name})")
     }
 
     /// Resolve API key for a provider: encrypted DPAPI store first, then environment variable.
@@ -683,15 +671,9 @@ impl AppConfig {
                 }
             }
         }
-        if let Some(env_name) = provider.env_key_name() {
-            if let Ok(v) = std::env::var(env_name) {
-                let t = v.trim();
-                if !t.is_empty() && foreign_key_owner(provider, t).is_none() {
-                    return Some(t.to_string());
-                }
-            }
-        }
-        None
+        let key = std::env::var(provider.env_key_name()).ok()?;
+        let t = key.trim();
+        (!t.is_empty() && foreign_key_owner(provider, t).is_none()).then(|| t.to_string())
     }
 
     pub fn set_api_key(&mut self, provider: Provider, plaintext: &str) -> Result<(), String> {
@@ -720,22 +702,12 @@ impl AppConfig {
     }
 
     pub fn has_key_for(&self, provider: Provider) -> bool {
-        !provider.needs_key() || self.api_key(provider).is_some()
+        self.api_key(provider).is_some()
     }
 
-    pub fn effective_base_url(&self, provider: Provider) -> String {
-        match provider {
-            Provider::Custom => self.custom_base_url.trim().to_string(),
-            Provider::Ollama => {
-                let u = self.ollama_base_url.trim();
-                if u.is_empty() {
-                    Provider::Ollama.default_base_url().to_string()
-                } else {
-                    u.to_string()
-                }
-            }
-            other => other.default_base_url().to_string(),
-        }
+    /// Whether Glide opens with setup, because there is no AI to ask.
+    pub fn needs_setup(&self) -> bool {
+        !self.setup_done && (self.old_ai.is_some() || !self.has_key_for(self.provider))
     }
 }
 
@@ -815,13 +787,60 @@ mod tests {
     }
 
     #[test]
+    fn new_people_start_with_openrouter_and_others_keep_their_ai() {
+        let new = AppConfig::default();
+        assert_eq!((new.provider, new.model.as_str()), (Provider::OpenRouter, "openai/gpt-6.1-terra"));
+        assert_eq!(Provider::ALL[0], Provider::OpenRouter);
+
+        let tmp = std::env::temp_dir().join("glide_test_default_ai.json");
+        for (raw, provider, model) in [
+            (r#"{"provider":"gemini","model":"gemini-helium"}"#, Provider::Gemini, "gemini-helium"),
+            (r#"{"setup_done":true}"#, Provider::Gemini, "gemini-helium"),
+            (r#"{"provider":"openrouter"}"#, Provider::OpenRouter, "openai/gpt-6.1-terra"),
+        ] {
+            fs::write(&tmp, raw).unwrap();
+            let cfg = AppConfig::load_from(&tmp);
+            assert_eq!((cfg.provider, cfg.model.as_str()), (provider, model), "{raw}");
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn an_ai_that_is_gone_must_be_chosen_again_and_the_rest_is_kept() {
+        let tmp = std::env::temp_dir().join("glide_test_old_ai.json");
+        for (id, name) in OLD_PROVIDERS.into_iter().chain([("someday", "the AI you used")]) {
+            let raw = format!(
+                r#"{{"provider":"{id}","model":"m","setup_done":true,"language":"sv","hotkey":"Alt+Space",
+                   "review":"never","share_controls":true,"ollama_base_url":"http://127.0.0.1:1/v1",
+                   "encrypted_keys":{{"{id}":"old","gemini":"kept"}}}}"#
+            );
+            fs::write(&tmp, raw).unwrap();
+            let cfg = AppConfig::load_from(&tmp);
+            assert_eq!(cfg.old_ai.as_deref(), Some(name));
+            assert!(cfg.needs_setup());
+            assert_eq!((cfg.language, cfg.hotkey.as_str()), (Language::Sv, "Alt+Space"));
+            assert_eq!((cfg.review, cfg.share_controls), (ReviewMode::Matters, false));
+            assert_eq!(cfg.encrypted_keys["gemini"], "kept");
+            assert_eq!(cfg.encrypted_keys.contains_key(id), id == "someday");
+
+            // Saving another setting first doesn't choose an AI for them.
+            cfg.save_to(&tmp).unwrap();
+            assert_eq!(AppConfig::load_from(&tmp).old_ai.as_deref(), Some(name));
+        }
+        fs::write(&tmp, r#"{"provider":"openai","setup_done":true}"#).unwrap();
+        let cfg = AppConfig::load_from(&tmp);
+        assert!(cfg.old_ai.is_none() && !cfg.needs_setup());
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
     fn a_model_that_is_gone_is_replaced_when_settings_load() {
         let tmp = std::env::temp_dir().join("glide_test_main_model.json");
         for (provider, saved, expected) in [
             ("gemini", "gemini-2.5-flash", "gemini-3.5-flash-lite"),
             ("gemini", "gemini-4-neon", "gemini-4-neon"),
-            ("deepseek", "deepseek-chat", "deepseek-flash"),
-            ("custom", "gpt-4.1-mini", "gpt-4.1-mini"),
+            ("openrouter", "openai/gpt-4.1-mini", "openai/gpt-6-luna"),
+            ("claude", "", "claude-opus-5-6"),
             ("openai", "", "gpt-6.1-terra"),
         ] {
             fs::write(&tmp, format!(r#"{{"provider":"{provider}","model":"{saved}"}}"#)).unwrap();
@@ -878,9 +897,6 @@ mod tests {
     #[test]
     fn api_key_status_never_exposes_secret() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.api_key_status(Provider::Ollama), "No key needed (local)");
-        assert_eq!(cfg.api_key_status(Provider::Here), "No key needed (local)");
-
         cfg.set_api_key(Provider::Gemini, "AIza-secret-do-not-leak")
             .unwrap();
         let status = cfg.api_key_status(Provider::Gemini);
@@ -896,10 +912,14 @@ mod tests {
         for (provider, key) in [
             (Provider::Gemini, deepseek.as_str()),
             (Provider::Gemini, "sk-or-v1-test"),
-            (Provider::DeepSeek, "AIzaTest"),
+            (Provider::Claude, "AIzaTest"),
             (Provider::OpenAi, "AQ.test"),
             (Provider::OpenAi, "sk-or-v1-test"),
-            (Provider::DeepSeek, "vck_test"),
+            (Provider::OpenAi, "sk-ant-api03-test"),
+            (Provider::OpenRouter, "sk-ant-api03-test"),
+            (Provider::OpenRouter, "vck_test"),
+            (Provider::Claude, "sk-or-v1-test"),
+            (Provider::Claude, "sk-proj-test"),
         ] {
             let err = cfg.set_api_key(provider, key).unwrap_err();
             assert!(err.starts_with("Not saved."), "{err}");
@@ -909,10 +929,9 @@ mod tests {
         for (provider, key) in [
             (Provider::Gemini, "AIzaTest"),
             (Provider::Gemini, "AQ.test"),
-            (Provider::DeepSeek, deepseek.as_str()),
             (Provider::OpenAi, "sk-proj-test"),
             (Provider::OpenRouter, "sk-or-v1-test"),
-            (Provider::Custom, "AIzaTest"),
+            (Provider::Claude, "sk-ant-api03-test"),
         ] {
             cfg.set_api_key(provider, key).unwrap();
             assert_eq!(cfg.api_key(provider).as_deref(), Some(key));
@@ -933,21 +952,9 @@ mod tests {
     #[test]
     fn provider_api_key_urls_are_valid_https() {
         for p in Provider::ALL {
-            match p {
-                Provider::Custom | Provider::Ollama | Provider::Here => {
-                    assert!(p.api_key_url().is_none(), "unexpected key URL for {p:?}");
-                }
-                other => {
-                    let (url, name) = other
-                        .api_key_url()
-                        .unwrap_or_else(|| panic!("missing key URL for {other:?}"));
-                    assert!(
-                        glide_core::system::is_safe_https_url(url),
-                        "invalid URL for {other:?}: {url}"
-                    );
-                    assert!(!name.is_empty());
-                }
-            }
+            let (url, name) = p.api_key_url();
+            assert!(glide_core::system::is_safe_https_url(url), "invalid URL for {p:?}: {url}");
+            assert!(!name.is_empty());
         }
     }
 }

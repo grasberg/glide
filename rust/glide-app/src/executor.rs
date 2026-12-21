@@ -14,10 +14,10 @@ use crate::audio_io::{AudioPlayer, MicCapture, MicEvent};
 use crate::config::{AppConfig, Provider, ReviewMode, SpeechMode, WorkflowStore};
 use crate::overlay::{NumberBadge, OverlayAnnotation, OverlayHandle};
 use crate::providers::{
-    build_system_prompt, call_provider, spawn_gemini_live, verify_connection, ChatMessage,
+    build_system_prompt, call_provider, grid_for, spawn_gemini_live, Grid, verify_connection, ChatMessage,
     LiveClientInput, LiveServerEvent,
 };
-use crate::servers::{LlamaManager, UiaClient, UiaControlItem, WhisperManager};
+use crate::servers::{UiaClient, UiaControlItem, WhisperManager};
 use crate::theme::WaveMode;
 use glide_core::bounds::{guard_key_area, KeyAreaResult};
 use glide_core::commands::StepOut;
@@ -55,7 +55,7 @@ pub enum UiEvent {
     VerifyResult(Result<String, String>),
     ModelList {
         provider: Provider,
-        result: Result<Vec<crate::models::Listed>, String>,
+        result: Result<Vec<String>, String>,
     },
     DiagnosticReport(String),
     WhisperDownloadProgress {
@@ -126,12 +126,13 @@ pub fn spawn_runtime(
         rt.block_on(async move {
             let http = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(60))
+                // A key goes to its own company only, never on to another address.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new());
 
             let cfg = Arc::new(Mutex::new(initial_cfg));
             let whisper = Arc::new(Mutex::new(WhisperManager::new()));
-            let llama = Arc::new(Mutex::new(LlamaManager::new()));
             let uia = Arc::new(Mutex::new(UiaClient::new()));
             let history = Arc::new(Mutex::new(Vec::<ChatMessage>::new()));
             let workflows = Arc::new(Mutex::new(WorkflowStore::load()));
@@ -192,7 +193,6 @@ pub fn spawn_runtime(
                                 if let Some(m) = active_mic.take() { m.stop_and_flush(); }
                                 if let Some(ltx) = active_live_tx.take() { let _ = ltx.send(LiveClientInput::Stop); }
                                 whisper.lock().await.stop().await;
-                                llama.lock().await.stop().await;
                                 uia.lock().await.stop().await;
                                 break;
                             }
@@ -385,6 +385,7 @@ pub fn spawn_runtime(
                                         let sys = build_system_prompt(
                                             &c,
                                             &format!("Screen {} ({}x{})", mon.index + 1, mon.width, mon.height),
+                                            Grid::Thousandths,
                                         );
                                         let (ltx, lrx) = mpsc::unbounded_channel();
                                         spawn_gemini_live(
@@ -483,7 +484,6 @@ pub fn spawn_runtime(
                                     trimmed,
                                     &cfg,
                                     &http,
-                                    &llama,
                                     &uia,
                                     &history,
                                     &workflows,
@@ -546,7 +546,6 @@ pub fn spawn_runtime(
                                                 clean.to_string(),
                                                 &cfg,
                                                 &http,
-                                                &llama,
                                                 &uia,
                                                 &history,
                                                 &workflows,
@@ -637,7 +636,6 @@ pub fn spawn_runtime(
                                                     clean.to_string(),
                                                     &cfg,
                                                     &http,
-                                                    &llama,
                                                     &uia,
                                                     &history,
                                                     &workflows,
@@ -784,7 +782,6 @@ fn spawn_prompt_task(
     prompt: String,
     cfg: &Arc<Mutex<AppConfig>>,
     http: &reqwest::Client,
-    llama: &Arc<Mutex<LlamaManager>>,
     uia: &Arc<Mutex<UiaClient>>,
     history: &Arc<Mutex<Vec<ChatMessage>>>,
     workflows: &Arc<Mutex<WorkflowStore>>,
@@ -803,7 +800,6 @@ fn spawn_prompt_task(
     let notify_bg = steer_notify.clone();
     let cfg_c = cfg.clone();
     let http_c = http.clone();
-    let llama_c = llama.clone();
     let uia_c = uia.clone();
     let hist_c = history.clone();
     let wf_c = workflows.clone();
@@ -816,7 +812,7 @@ fn spawn_prompt_task(
     tokio::spawn(async move {
         let _guard = RunningGuard(running_bg);
         handle_user_prompt(
-            prompt, steer_rx, notify_bg, cfg_c, http_c, llama_c, uia_c, hist_c, wf_c, num_c,
+            prompt, steer_rx, notify_bg, cfg_c, http_c, uia_c, hist_c, wf_c, num_c,
             ov_c, tgt_c, cancel_c, ui_c, rp,
         )
         .await;
@@ -929,7 +925,6 @@ async fn handle_user_prompt(
     steer_notify: Arc<tokio::sync::Notify>,
     cfg_arc: Arc<Mutex<AppConfig>>,
     http: reqwest::Client,
-    llama: Arc<Mutex<LlamaManager>>,
     uia: Arc<Mutex<UiaClient>>,
     history_arc: Arc<Mutex<Vec<ChatMessage>>>,
     workflows_arc: Arc<Mutex<WorkflowStore>>,
@@ -1107,25 +1102,16 @@ async fn handle_user_prompt(
     }
 
     // 5. AI Desktop Agent loop (up to 6 turns)
-    let local_llama_url = if cfg.provider == Provider::Here {
+    if let Some(old) = &cfg.old_ai {
+        emit(UiEvent::Error(format!(
+            "Glide can’t use {old} any more. Choose an AI in Settings → Your AI."
+        )));
         emit(UiEvent::Status {
-            text: "Starting local llama-server…".into(),
-            wave: WaveMode::Thinking,
+            text: "Ready".into(),
+            wave: WaveMode::Idle,
         });
-        match llama.lock().await.ensure_started(&cfg.local_model_path).await {
-            Ok(u) => Some(u),
-            Err(e) => {
-                emit(UiEvent::Error(e));
-                emit(UiEvent::Status {
-                    text: "Ready".into(),
-                    wave: WaveMode::Idle,
-                });
-                return;
-            }
-        }
-    } else {
-        None
-    };
+        return;
+    }
 
     let follow_up_only = glide_core::conversation::is_conversation_followup(&prompt);
 
@@ -1168,7 +1154,8 @@ async fn handle_user_prompt(
         } else {
             Vec::new()
         };
-        let controls_block = format_control_refs_for_prompt(&bound_refs);
+        let grid = grid_for(&cfg, screenshot.as_deref());
+        let controls_block = format_control_refs_for_prompt(&bound_refs, grid);
 
         let user_msg = if turn == 1 && pending_steers.is_empty() {
             let mut text = prompt.clone();
@@ -1232,6 +1219,7 @@ async fn handle_user_prompt(
         let sys_prompt = build_system_prompt(
             &cfg,
             &format!("Screen {} ({}×{})", mon.index + 1, mon.width, mon.height),
+            grid,
         );
 
         let ui_stream = ui_tx.clone();
@@ -1240,7 +1228,6 @@ async fn handle_user_prompt(
             res = call_provider(
                 &http,
                 &cfg,
-                local_llama_url.as_deref(),
                 &sys_prompt,
                 &snapshot_hist,
                 move |delta| {
@@ -1544,7 +1531,7 @@ async fn build_bound_control_refs(
         .collect()
 }
 
-fn format_control_refs_for_prompt(refs: &[BoundControlRef]) -> String {
+fn format_control_refs_for_prompt(refs: &[BoundControlRef], grid: Grid) -> String {
     if refs.is_empty() {
         return String::new();
     }
@@ -1553,9 +1540,10 @@ fn format_control_refs_for_prompt(refs: &[BoundControlRef]) -> String {
     );
     for r in refs {
         let name = glide_core::approval::visible(&r.item.name);
+        let (x, y) = grid.show(r.item.x, r.item.y);
         out.push_str(&format!(
             "- {} [{}] \"{}\" @({:.0},{:.0})\n",
-            r.ref_id, r.item.role, name, r.item.x, r.item.y
+            r.ref_id, r.item.role, name, x, y
         ));
     }
     out
@@ -2321,7 +2309,6 @@ pub async fn run_diagnostics(
         false
     };
     let whisper_ok = WhisperManager::is_bundled();
-    let llama_ok = LlamaManager::is_bundled();
     let mics = crate::audio_io::list_input_devices().len();
 
     format!(
@@ -2334,7 +2321,6 @@ pub async fn run_diagnostics(
          • UI Automation Helper (glide-uia.exe): {}\n\
          • Microphones detected (WASAPI): {}\n\
          • Local Offline Speech (whisper-server.exe): {}\n\
-         • Local LLM Runtime (llama-server.exe): {}\n\
          • Active Provider: {} (key configured: {})",
         env!("CARGO_PKG_VERSION"),
         mons.len(),
@@ -2347,7 +2333,6 @@ pub async fn run_diagnostics(
         if uia_ok { "OK" } else { "Not found" },
         mics,
         if whisper_ok { "Bundled" } else { "Missing" },
-        if llama_ok { "Bundled" } else { "Missing" },
         cfg.provider.label(),
         if cfg.has_key_for(cfg.provider) { "Yes" } else { "No" }
     )
@@ -2506,7 +2491,7 @@ mod tests {
                 y: 115.0,
             },
         }];
-        let txt = format_control_refs_for_prompt(&refs);
+        let txt = format_control_refs_for_prompt(&refs, Grid::Thousandths);
         assert!(txt.contains(&format!("{prefix}-1")));
         assert!(txt.contains("[U+202E]"));
         assert!(txt.contains("@(140,115)"));

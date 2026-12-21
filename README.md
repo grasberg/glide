@@ -2,7 +2,7 @@
 
 **Pure-Rust Windows desktop assistant — zero Electron, zero Node.js, zero WebView2.**
 
-*Ren Rust-desktopassistent för Windows — röst- och kommandostyrning över flera skärmar med lokal Whisper, Windows UI Automation, klickgenomsläppliga skärmöverlägg och fritt val av AI-modell (Gemini Live, OpenAI, DeepSeek, OpenRouter, Ollama & lokal llama-server).*
+*Ren Rust-desktopassistent för Windows — röst- och kommandostyrning över flera skärmar med lokal Whisper, Windows UI Automation, klickgenomsläppliga skärmöverlägg och valfri AI-modell från OpenRouter, Google Gemini, OpenAI eller Claude.*
 
 ---
 
@@ -12,7 +12,7 @@
 - **Full-Duplex Voice & Local Offline Speech:**
   - **Local Whisper (`whisper-server.exe`)** over loopback with random secret URL prefix and pure-Rust WASAPI (`cpal`) capture + energy VAD.
   - **Gemini Live API (WebSocket):** Real-time audio + 1 fps screen video with 5 ms anti-pop barge-in interruption.
-- **Selectable AI Providers:** Google Gemini, OpenAI, DeepSeek, OpenRouter, TrustedRouter, Vercel AI Gateway, Custom OpenAI-compatible gateways, Ollama, or on-device GGUF models (`llama-server.exe` with native Windows file picker).
+- **Selectable AI Providers:** OpenRouter (default), Google Gemini, OpenAI or Claude, each with your own API key. The model lists only show models that can see the screen and control the computer.
 - **Transparent Click-Through Win32 Overlays:**
   - Numbered UI Automation controls (`"Visa nummer"` / `"Show numbers"` → `"Klicka 7"` / `"Click 7"`) powered by `glide-uia.exe` (pure-Rust COM `IUIAutomation`).
   - Visual screen annotations (`label`, `box`, `line`) and active-monitor border.
@@ -52,9 +52,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 ## Architecture (`rust/`)
 
-- `rust/glide-core` — Pure-Rust core library (Win32 capture/input/DPAPI, pixel/audio DSP, EN/SV command parser, batch validator, SSE stream parser, approval sanitizer, URL gateway rules, UIA geometry).
+- `rust/glide-core` — Pure-Rust core library (Win32 capture/input/DPAPI, pixel/audio DSP, EN/SV command parser, batch validator, SSE stream parser, approval sanitizer, UIA geometry).
 - `rust/glide-uia` — Isolated pure-Rust Win32 COM `IUIAutomation` child helper (`glide-uia.exe`).
-- `rust/glide-app` — Native `eframe`/`egui` GUI, Win32 layered click-through overlay, WASAPI audio, local server managers, and AI agent executor (`Glide.exe`).
+- `rust/glide-app` — Native `eframe`/`egui` GUI, Win32 layered click-through overlay, WASAPI audio, the local Whisper server, and AI agent executor (`Glide.exe`).
 
 ---
 

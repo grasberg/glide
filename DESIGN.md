@@ -208,12 +208,11 @@ Checked in December 2026 against the earlier app and the first version of this p
 
 | Decision | Why |
 | --- | --- |
-| ChatGPT is the recommended AI | Most people already have an account, and there’s no key to find |
+| OpenRouter is the recommended AI | One key reaches models from every large company |
 | Speech turns into text on the computer by default | Private, free and works with every AI. Live models can hear you directly if you choose one |
 | Google keys start with Gemini 4 Live | It follows the screen as you talk. Setup says your voice goes to Google |
-| OpenAI, OpenRouter and Vercel keys start with GPT-6.1 Terra | Sees the screen well and answers quickly |
-| On-device AI starts with Qwen3-VL 2B | Small enough for most computers. Larger ones are in Settings |
-| Your own server is a main choice, not an advanced one | People who run one look for it first |
+| OpenAI and OpenRouter keys start with GPT-6.1 Terra | Sees the screen well and answers quickly |
+| Google, OpenAI and Claude are main choices too | People who already have a key look for its name first |
 | Glide asks before moving, sending, buying, deleting, sharing or recording, and not for normal clicks and typing | People stop reading questions they see all day. “Every click and keystroke”, “Never” and opt-in “Allow everything” are in Settings |
 | Paying and deleting need a click or a key | A video playing on the computer could say “Allow” |
 | The button says “Allow” | “Allow once” suggests there’s a hidden “always” |
@@ -238,10 +237,7 @@ Checked in December 2026 against the earlier app and the first version of this p
 | Setup with voice first and practice | Yes | – |
 | Approval by voice | Yes | – |
 | Asking only when it matters | Yes | – |
-| ChatGPT connector installed for you | Yes | Test on a computer that never had it |
-| Private AI on this computer | Yes | Measure on a Windows PC without a graphics card |
 | GPT-6.1 Terra, Gemini and others with a key | Yes | – |
-| Your own server on the home network | Yes | – |
 | Tray and taskbar choice | Yes | Test on Windows |
 | Pointer, box, underline and numbers | Yes | – |
 | [Cursor](design/COMPONENTS.md#cursor) and [highlight ring](design/COMPONENTS.md#highlight-ring) | No | The app uses the pointer mark for both |

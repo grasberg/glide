@@ -1,5 +1,4 @@
 //! Pure-Rust Win32 per-pixel transparent click-through screen overlay (`UpdateLayeredWindow`)
-//! + native Windows GGUF file dialog (`GetOpenFileNameW`).
 //!
 //! Renders:
 //! - Numbered UI Automation control badges (`1..48`) for `"visa nummer"` / `"show numbers"`
@@ -156,45 +155,6 @@ impl OverlayHandle {
             }
         }
     }
-}
-
-/// Native Windows Open File dialog for selecting a local `.gguf` model file.
-#[cfg(windows)]
-pub fn pick_gguf_file() -> Option<String> {
-    use std::mem::{size_of, zeroed};
-    use windows_sys::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
-    };
-
-    let mut file_buf = vec![0u16; 4096];
-    let filter: Vec<u16> = "GGUF Models (*.gguf)\0*.gguf\0All Files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title: Vec<u16> = "Select Local GGUF Model\0".encode_utf16().collect();
-
-    unsafe {
-        let mut ofn: OPENFILENAMEW = zeroed();
-        ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
-        ofn.lpstrFilter = filter.as_ptr();
-        ofn.lpstrFile = file_buf.as_mut_ptr();
-        ofn.nMaxFile = file_buf.len() as u32;
-        ofn.lpstrTitle = title.as_ptr();
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-        if GetOpenFileNameW(&mut ofn) != 0 {
-            let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
-            let path = String::from_utf16_lossy(&file_buf[..len]);
-            if !path.trim().is_empty() {
-                return Some(path);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(not(windows))]
-pub fn pick_gguf_file() -> Option<String> {
-    None
 }
 
 #[cfg(windows)]

@@ -1,7 +1,6 @@
 //! Pure-Rust managers for isolated local helper processes:
 //! - `glide-uia.exe` (pure-Rust Win32 COM UI Automation helper)
 //! - `whisper-server.exe` / `whisper-server-compat.exe` (local offline STT)
-//! - `llama-server.exe` (optional on-device LLM server)
 //!
 //! Security invariants (`SECURITY.md`):
 //! - Loopback-only (`127.0.0.1:<random>`) with random 16-byte secret URL prefix for Whisper.
@@ -416,124 +415,6 @@ pub async fn download_whisper_model(
         .map_err(|e| format!("Could not save verified model file: {e}"))?;
 
     Ok(dest)
-}
-
-// ============================================================================
-// Local llama-server Manager (for Provider::Here)
-// ============================================================================
-
-pub struct LlamaManager {
-    child: Option<Child>,
-    base_url: Option<String>,
-    loaded_model: String,
-    http: reqwest::Client,
-}
-
-impl LlamaManager {
-    pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            child: None,
-            base_url: None,
-            loaded_model: String::new(),
-            http,
-        }
-    }
-
-    pub fn is_bundled() -> bool {
-        find_bundled_file(&[
-            "llama/llama-server.exe",
-            "vendor/llama/win-x64/llama-server.exe",
-        ])
-        .is_some()
-    }
-
-    pub async fn ensure_started(&mut self, model_path: &str) -> Result<String, String> {
-        let model_path = model_path.trim();
-        if model_path.is_empty() || !Path::new(model_path).is_file() {
-            return Err(
-                "Choose a local GGUF model file in Settings before using on-device llama-server."
-                    .to_string(),
-            );
-        }
-        if self.loaded_model == model_path {
-            if let (Some(ref url), Some(ref mut ch)) = (&self.base_url, &mut self.child) {
-                if matches!(ch.try_wait(), Ok(None)) {
-                    return Ok(url.clone());
-                }
-            }
-        }
-        self.stop().await;
-
-        let bin = find_bundled_file(&[
-            "llama/llama-server.exe",
-            "vendor/llama/win-x64/llama-server.exe",
-        ])
-        .ok_or_else(|| "Bundled llama-server.exe not found.".to_string())?;
-
-        let port = free_loopback_port()?;
-        let mut cmd = Command::new(bin);
-        cmd.args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-            "--model",
-            model_path,
-            "--ctx-size",
-            "8192",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-        scrub_child_env(&mut cmd);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start llama-server: {e}"))?;
-
-        let health_url = format!("http://127.0.0.1:{port}/health");
-        let base_url = format!("http://127.0.0.1:{port}/v1");
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        let mut ready = false;
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("llama-server exited early ({status})"));
-            }
-            if let Ok(resp) = self.http.get(&health_url).send().await {
-                if resp.status().is_success() {
-                    ready = true;
-                    break;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
-        if !ready {
-            let _ = child.kill().await;
-            return Err("llama-server did not finish loading in time.".to_string());
-        }
-
-        self.child = Some(child);
-        self.base_url = Some(base_url.clone());
-        self.loaded_model = model_path.to_string();
-        Ok(base_url)
-    }
-
-    pub async fn stop(&mut self) {
-        if let Some(mut ch) = self.child.take() {
-            let _ = ch.kill().await;
-        }
-        self.base_url = None;
-        self.loaded_model.clear();
-    }
 }
 
 // ============================================================================

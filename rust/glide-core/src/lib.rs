@@ -11,7 +11,6 @@ pub mod capture;
 pub mod commands;
 pub mod controls;
 pub mod conversation;
-pub mod gateway;
 pub mod imgcodec;
 pub mod input_guard;
 pub mod numbers_cmd;

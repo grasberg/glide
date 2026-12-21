@@ -39,39 +39,26 @@ pub fn choices(provider: Provider) -> &'static [ModelChoice] {
                 ]
             }
         }
-        Provider::DeepSeek => {
-            const { &[m("deepseek-flash", "DeepSeek’s model that sees pictures. Cheap and quick.")] }
+        Provider::Claude => {
+            const {
+                &[
+                    m("claude-opus-5-6", "Recommended. Good at using a computer."),
+                    m("claude-sonnet-5-6", "Quicker. Costs half as much."),
+                    m("claude-haiku-5-5", "The quickest and cheapest. Fine for questions and simple steps."),
+                    m("claude-fable-5-2", "Anthropic’s most capable. Costs twice as much."),
+                ]
+            }
         }
-        Provider::OpenRouter | Provider::Vercel => {
+        Provider::OpenRouter => {
             const {
                 &[
                     m("openai/gpt-6.1-terra", "Recommended. Quick, and good at using a computer."),
                     m("google/gemini-helium", "Google’s quick model. Similar price."),
                     m("anthropic/claude-haiku-5.5", "Small and quick. The cheapest of these."),
-                    m("anthropic/claude-sonnet-5.5", "Better at long tasks. Costs about twice as much."),
+                    m("anthropic/claude-sonnet-5.6", "Better at long tasks. Costs about twice as much."),
                 ]
             }
         }
-        Provider::TrustedRouter => {
-            const {
-                &[
-                    m("anthropic/claude-haiku-5.5", "Recommended. Small, quick and cheap."),
-                    m("openai/gpt-6.1-terra", "Good at using a computer. Costs more."),
-                    m("google/gemini-helium", "Google’s quick model. Costs more."),
-                    m("anthropic/claude-sonnet-5.5", "Better at long tasks. The most expensive of these."),
-                ]
-            }
-        }
-        Provider::Ollama => {
-            const {
-                &[
-                    m("qwen3-vl:8b", "Recommended. Get it first with: ollama pull qwen3-vl:8b"),
-                    m("qwen3-vl:4b", "For computers with less memory. Get it first with: ollama pull qwen3-vl:4b"),
-                ]
-            }
-        }
-        // Your own server and model file decide for themselves.
-        Provider::Custom | Provider::Here => &[],
     }
 }
 
@@ -91,65 +78,35 @@ pub fn replacement(provider: Provider, model: &str) -> Option<&'static str> {
     Some(match (provider, model.trim()) {
         // Google answers with Flash-Lite since 1 December 2026.
         (Provider::Gemini, "gemini-2.5-flash") => "gemini-3.5-flash-lite",
-        (Provider::OpenRouter | Provider::Vercel | Provider::TrustedRouter, "google/gemini-2.5-flash") => {
-            "google/gemini-3.5-flash-lite"
-        }
-        // Off since 24 July 2026.
-        (Provider::DeepSeek, "deepseek-chat" | "deepseek-reasoner") => "deepseek-flash",
+        (Provider::OpenRouter, "google/gemini-2.5-flash") => "google/gemini-3.5-flash-lite",
         // OpenAI turns it off on 14 January 2027 and names Luna, which costs less.
         (Provider::OpenAi, "gpt-4.1-mini") => "gpt-6-luna",
-        (Provider::OpenRouter | Provider::Vercel | Provider::TrustedRouter, "openai/gpt-4.1-mini") => {
-            "openai/gpt-6-luna"
-        }
+        (Provider::OpenRouter, "openai/gpt-4.1-mini") => "openai/gpt-6-luna",
         _ => return None,
     })
 }
 
-/// Whether a model can be the main AI, as far as its company says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Fit {
-    Fits,
-    /// The list has only names. **Test** finds out.
-    Unknown,
-    NoTools,
-    NoPictures,
-}
-
-impl Fit {
-    pub fn warning(self) -> &'static str {
-        match self {
-            Self::Fits | Self::Unknown => "",
-            Self::NoTools => "Can’t control the computer",
-            Self::NoPictures => "Can’t see the screen",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Listed {
-    pub id: String,
-    pub fit: Fit,
-}
-
-/// Every model the company offers that answers in text, best fit first.
+/// Every model from the company that can be Glide's main AI, by name.
 ///
-/// OpenRouter, Vercel and TrustedRouter publish their lists, so no key is sent.
-/// The others only show a list to someone with a key, and get their own.
-pub async fn fetch_all(http: &reqwest::Client, cfg: &AppConfig) -> Result<Vec<Listed>, String> {
+/// OpenRouter publishes its list, so no key is sent. The others only show a
+/// list to someone with a key, and get their own.
+pub async fn fetch_all(http: &reqwest::Client, cfg: &AppConfig) -> Result<Vec<String>, String> {
+    fetch_all_at(http, cfg, cfg.provider.base_url()).await
+}
+
+async fn fetch_all_at(http: &reqwest::Client, cfg: &AppConfig, base: &str) -> Result<Vec<String>, String> {
     let provider = cfg.provider;
-    let base = cfg.effective_base_url(provider);
-    let root = glide_core::gateway::normalize_base_url(&base).map_err(|e| e.to_string())?;
-    let public = matches!(provider, Provider::OpenRouter | Provider::Vercel | Provider::TrustedRouter);
-    let mut req = http.get(format!("{root}/models"));
-    if provider.needs_key() && !public {
+    let mut req = http.get(format!("{base}/models"));
+    match provider {
+        Provider::OpenRouter | Provider::OpenAi => {}
+        Provider::Gemini => req = req.query(&[("pageSize", "1000")]),
+        Provider::Claude => req = req.query(&[("limit", "1000")]),
+    }
+    if provider != Provider::OpenRouter {
         let key = cfg
             .api_key(provider)
             .ok_or_else(|| cfg.missing_key_message(provider, "Settings → Your AI"))?;
-        req = if provider == Provider::Gemini {
-            req.query(&[("pageSize", "1000")]).header("x-goog-api-key", key)
-        } else {
-            req.bearer_auth(key)
-        };
+        req = crate::providers::with_key(req, provider, &key);
     }
     let label = provider.label();
     let resp = req.send().await.map_err(|e| format!("Could not reach {label}: {}", e.without_url()))?;
@@ -168,17 +125,19 @@ pub async fn fetch_all(http: &reqwest::Client, cfg: &AppConfig) -> Result<Vec<Li
     }
     let list = parse_list(provider, &serde_json::from_slice(&data).unwrap_or_default());
     if list.is_empty() {
-        return Err(format!("{label} didn’t list any models. You can still type one."));
+        return Err(format!("{label} didn’t list any model that works in Glide. You can still type one."));
     }
     Ok(list)
 }
 
-fn parse_list(provider: Provider, v: &Value) -> Vec<Listed> {
+/// Glide's main AI must read a picture of the screen and call the desktop tool
+/// within seconds. Leave out every model that can't.
+fn parse_list(provider: Provider, v: &Value) -> Vec<String> {
     let has = |list: &Value, what: &str| {
         list.as_array().is_some_and(|l| l.iter().any(|x| x == what))
     };
     let key = if provider == Provider::Gemini { "models" } else { "data" };
-    let mut list: Vec<Listed> = v[key]
+    let mut list: Vec<String> = v[key]
         .as_array()
         .into_iter()
         .flatten()
@@ -189,53 +148,52 @@ fn parse_list(provider: Provider, v: &Value) -> Vec<Listed> {
             if id.is_empty() || id.len() > 200 || glide_core::approval::visible(id) != id {
                 return None;
             }
-            let fit = match provider {
-                Provider::OpenRouter | Provider::TrustedRouter => {
+            // Batch models are cheaper but answer within a day.
+            let batch = id.ends_with(":batch") || id.ends_with("-batch");
+            let fits = match provider {
+                Provider::OpenRouter => {
                     let kinds = &m["architecture"];
-                    if !has(&kinds["output_modalities"], "text") {
-                        return None;
-                    }
-                    fit(has(&kinds["input_modalities"], "image"), has(&m["supported_parameters"], "tools"))
+                    let out = &kinds["output_modalities"];
+                    // Its own routers list everything their models can make.
+                    // Other models that make pictures are for that.
+                    let writes = has(out, "text") && (!has(out, "image") || id.starts_with("openrouter/"));
+                    writes && !batch && has(&kinds["input_modalities"], "image") && has(&m["supported_parameters"], "tools")
                 }
-                Provider::Vercel => {
-                    if m["type"] != "language" {
-                        return None;
-                    }
-                    fit(has(&m["tags"], "vision"), has(&m["tags"], "tool-use"))
-                }
-                Provider::Gemini => {
-                    if !has(&m["supportedGenerationMethods"], "generateContent") || !answers_in_text(id) {
-                        return None;
-                    }
-                    Fit::Unknown
-                }
-                Provider::OpenAi if !answers_in_text(id) => return None,
-                _ => Fit::Unknown,
+                Provider::Gemini => has(&m["supportedGenerationMethods"], "generateContent") && google_fits(id),
+                Provider::OpenAi => openai_fits(id),
+                // Every Claude model can call tools.
+                Provider::Claude => m["capabilities"]["image_input"]["supported"] == true,
             };
-            Some(Listed { id: id.to_string(), fit })
+            fits.then(|| id.to_string())
         })
         .collect();
-    list.sort_by(|a, b| (a.fit, &a.id).cmp(&(b.fit, &b.id)));
-    list.dedup_by(|a, b| a.id == b.id);
+    list.sort();
+    list.dedup();
     list
 }
 
-fn fit(pictures: bool, tools: bool) -> Fit {
-    match (pictures, tools) {
-        (true, true) => Fit::Fits,
-        (true, false) => Fit::NoTools,
-        (false, _) => Fit::NoPictures,
-    }
+/// Parts of names that mean a model is for something else. Google and OpenAI
+/// list everything together and give only names.
+const OTHER_WORK: [&str; 22] = [
+    "image", "nano-banana", "tts", "audio", "speech", "transcribe", "whisper", "realtime", "live",
+    "embedding", "moderation", "robotics", "omni", "deep-research", "computer-use", "search", "oss",
+    "instruct", "cyber", "chat-latest", "rosalind", "sora",
+];
+
+fn google_fits(id: &str) -> bool {
+    id.starts_with("gemini-") && !OTHER_WORK.iter().any(|w| id.contains(w))
 }
 
-/// Google and OpenAI list everything they have under one roof. Names are all
-/// there is to go by.
-fn answers_in_text(id: &str) -> bool {
-    const OTHER: [&str; 18] = [
-        "image", "imagen", "nano-banana", "veo", "lyria", "sora", "dall-e", "tts", "audio", "speech",
-        "transcribe", "whisper", "realtime", "live", "embedding", "moderation", "aqa", "babbage",
-    ];
-    !OTHER.iter().any(|word| id.contains(word)) && !id.starts_with("davinci")
+fn openai_fits(id: &str) -> bool {
+    // GPT-3.5, the first GPT-4 and the small o models can't see pictures.
+    let blind = id.starts_with("gpt-3") || id == "gpt-4" || (id.starts_with("gpt-4-") && !id.contains("turbo"));
+    let family = (id.starts_with("gpt-") && !blind)
+        || id == "o1"
+        || id.starts_with("o1-20")
+        || (id.starts_with("o3") && !id.starts_with("o3-mini"))
+        || id.starts_with("o4");
+    // GPT-4o is spelled with an o for omni, not with the word.
+    family && !OTHER_WORK.iter().any(|w| id.contains(w))
 }
 
 #[cfg(test)]
@@ -243,74 +201,80 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn ids(list: &[Listed]) -> Vec<(&str, Fit)> {
-        list.iter().map(|m| (m.id.as_str(), m.fit)).collect()
-    }
-
     #[test]
-    fn catalogs_say_what_fits_and_that_comes_first() {
-        let model = |id: &str, input: &[&str], out: &str, params: &[&str]| {
-            json!({"id": id, "architecture": {"input_modalities": input, "output_modalities": [out]},
+    fn catalogs_only_give_models_that_work_in_glide() {
+        let model = |id: &str, input: &[&str], out: &[&str], params: &[&str]| {
+            json!({"id": id, "architecture": {"input_modalities": input, "output_modalities": out},
                    "supported_parameters": params})
         };
+        let see = ["text", "image"];
         let v = json!({"data": [
-            model("a/blind", &["text"], "text", &["tools"]),
-            model("b/no-tools", &["text", "image"], "text", &[]),
-            model("z/good", &["text", "image"], "text", &["tools"]),
-            model("c/good", &["text", "image"], "text", &["tools"]),
-            model("c/good", &["text", "image"], "text", &["tools"]),
-            model("d/painter", &["text", "image"], "image", &["tools"]),
-            model("e/fake\u{202e}name", &["text", "image"], "text", &["tools"]),
+            model("z/good", &see, &["text"], &["tools"]),
+            model("c/good:free", &see, &["text"], &["tools"]),
+            model("z/good", &see, &["text"], &["tools"]),
+            model("openrouter/auto", &see, &["text", "image"], &["tools"]),
+            model("a/blind", &["text"], &["text"], &["tools"]),
+            model("b/no-tools", &see, &["text"], &[]),
+            model("c/good:batch", &see, &["text"], &["tools"]),
+            model("d/painter", &see, &["text", "image"], &["tools"]),
+            model("e/fake\u{202e}name", &see, &["text"], &["tools"]),
         ]});
-        for p in [Provider::OpenRouter, Provider::TrustedRouter] {
-            assert_eq!(ids(&parse_list(p, &v)), [
-                ("c/good", Fit::Fits),
-                ("z/good", Fit::Fits),
-                ("b/no-tools", Fit::NoTools),
-                ("a/blind", Fit::NoPictures),
-            ]);
-        }
+        assert_eq!(parse_list(Provider::OpenRouter, &v), ["c/good:free", "openrouter/auto", "z/good"]);
+        let sees = |yes: bool| json!({"image_input": {"supported": yes}});
         let v = json!({"data": [
-            {"id": "x/one", "type": "language", "tags": ["vision", "tool-use"]},
-            {"id": "x/two", "type": "language", "tags": ["tool-use"]},
-            {"id": "x/three", "type": "embedding", "tags": ["vision", "tool-use"]},
+            {"id": "claude-opus-5-6", "capabilities": sees(true)},
+            {"id": "claude-blind", "capabilities": sees(false)},
+            {"id": "claude-unknown", "capabilities": null},
         ]});
-        assert_eq!(
-            ids(&parse_list(Provider::Vercel, &v)),
-            [("x/one", Fit::Fits), ("x/two", Fit::NoPictures)]
-        );
+        assert_eq!(parse_list(Provider::Claude, &v), ["claude-opus-5-6"]);
     }
 
     #[test]
-    fn plain_lists_leave_out_what_cannot_answer() {
+    fn plain_lists_leave_out_what_cannot_work() {
+        let google = |id: &str, method: &str| json!({"name": format!("models/{id}"), "supportedGenerationMethods": [method]});
         let v = json!({"models": [
-            {"name": "models/gemini-helium", "supportedGenerationMethods": ["generateContent"]},
-            {"name": "models/gemini-3.8-flash-tts", "supportedGenerationMethods": ["generateContent"]},
-            {"name": "models/gemini-live-1", "supportedGenerationMethods": ["bidiGenerateContent"]},
+            google("gemini-helium", "generateContent"),
+            google("gemini-3.8-flash-tts", "generateContent"),
+            google("gemini-nano-banana-3", "generateContent"),
+            google("gemma-4-31b-it", "generateContent"),
+            google("gemini-live-1", "bidiGenerateContent"),
         ]});
-        assert_eq!(ids(&parse_list(Provider::Gemini, &v)), [("gemini-helium", Fit::Unknown)]);
-        let v = json!({"data": [{"id": "gpt-6-luna"}, {"id": "gpt-image-2.6-flare"}, {"id": "text-embedding-3-small"}]});
-        assert_eq!(ids(&parse_list(Provider::OpenAi, &v)), [("gpt-6-luna", Fit::Unknown)]);
-        // On your own server, a name says nothing about what the model does.
-        assert_eq!(parse_list(Provider::Custom, &v).len(), 3);
-        assert!(parse_list(Provider::Ollama, &json!("nonsense")).is_empty());
+        assert_eq!(parse_list(Provider::Gemini, &v), ["gemini-helium"]);
+
+        for id in ["gpt-6-luna", "gpt-6.2-sol-pro", "gpt-4o", "gpt-4o-mini", "gpt-4.1-mini", "gpt-4-turbo", "o3", "o4-mini"] {
+            assert!(openai_fits(id), "{id}");
+        }
+        for id in ["gpt-3.5-turbo", "gpt-4", "gpt-4-0613", "o1-mini", "o3-mini", "gpt-image-2.6-flare", "gpt-4o-audio-preview",
+                   "gpt-realtime-2.1", "text-embedding-3-small", "gpt-oss-20b", "omni-moderation-latest", "gpt-5-chat-latest"] {
+            assert!(!openai_fits(id), "{id}");
+        }
+        assert!(parse_list(Provider::OpenAi, &json!("nonsense")).is_empty());
     }
 
     #[test]
-    fn everything_glide_recommends_would_be_listed() {
-        for p in [Provider::Gemini, Provider::OpenAi] {
+    fn everything_glide_recommends_is_on_the_full_list_too() {
+        for p in Provider::ALL {
             for c in choices(p) {
-                assert!(answers_in_text(c.id), "{}", c.id);
+                let v = json!({
+                    "models": [{"name": c.id, "supportedGenerationMethods": ["generateContent"]}],
+                    "data": [{"id": c.id, "supported_parameters": ["tools"],
+                              "architecture": {"input_modalities": ["image"], "output_modalities": ["text"]},
+                              "capabilities": {"image_input": {"supported": true}}}]
+                });
+                assert_eq!(parse_list(p, &v), [c.id]);
             }
         }
     }
 
     #[tokio::test]
     async fn a_list_that_needs_a_key_is_not_asked_for_without_one() {
-        let cfg = AppConfig { provider: Provider::DeepSeek, ..Default::default() };
-        if cfg.api_key(Provider::DeepSeek).is_none() {
-            let err = fetch_all(&reqwest::Client::new(), &cfg).await.unwrap_err();
-            assert!(err.contains("API key"), "{err}");
+        for provider in [Provider::Gemini, Provider::OpenAi, Provider::Claude] {
+            let cfg = AppConfig { provider, ..Default::default() };
+            if cfg.api_key(provider).is_none() {
+                // Nothing listens there, so asking would give another message.
+                let err = fetch_all_at(&reqwest::Client::new(), &cfg, "http://127.0.0.1:9").await.unwrap_err();
+                assert!(err.contains("API key"), "{err}");
+            }
         }
     }
 
@@ -318,10 +282,6 @@ mod tests {
     fn every_provider_starts_with_a_model_on_its_list() {
         for p in Provider::ALL {
             let list = choices(p);
-            if matches!(p, Provider::Custom | Provider::Here) {
-                assert!(list.is_empty());
-                continue;
-            }
             assert_eq!(p.default_model(), list[0].id, "{p:?}");
             for c in list {
                 assert!(!c.note.is_empty());
@@ -338,10 +298,6 @@ mod tests {
             replacement(Provider::Gemini, "gemini-2.5-flash"),
             Some("gemini-3.5-flash-lite")
         );
-        assert_eq!(replacement(Provider::DeepSeek, "deepseek-chat"), Some("deepseek-flash"));
         assert_eq!(replacement(Provider::OpenAi, "gpt-4.1"), None);
-        // A name on someone's own server can mean anything.
-        assert_eq!(replacement(Provider::Custom, "gpt-4.1-mini"), None);
-        assert_eq!(replacement(Provider::Ollama, "qwen2.5vl:7b"), None);
     }
 }

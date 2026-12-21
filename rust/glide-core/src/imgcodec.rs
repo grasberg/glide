@@ -43,6 +43,24 @@ fn decode_b64(b64: &str) -> Option<Vec<u8>> {
     STANDARD.decode(&cleaned).ok()
 }
 
+/// Width and height of a JPEG or PNG data URL, from its first bytes.
+pub fn data_url_size(url: &str) -> Option<(usize, usize)> {
+    let (fmt, b64) = parse_data_url(url)?;
+    let raw = decode_b64(b64)?;
+    match fmt {
+        ImageFormat::Jpeg => {
+            let mut dec = JpegDecoder::new(Cursor::new(&raw));
+            dec.decode_headers().ok()?;
+            let info = dec.info()?;
+            Some((info.width as usize, info.height as usize))
+        }
+        ImageFormat::Png => {
+            let reader = png::Decoder::new(Cursor::new(&raw)).read_info().ok()?;
+            Some((reader.info().width as usize, reader.info().height as usize))
+        }
+    }
+}
+
 pub fn decode_data_url_rgb(url: &str) -> Option<DecodedRgb> {
     let (fmt, b64) = parse_data_url(url)?;
     let raw = decode_b64(b64)?;

@@ -30,19 +30,12 @@ Copy-Item (Join-Path $RustDir "target\release\Glide.exe") (Join-Path $OutDir "Gl
 Copy-Item (Join-Path $RustDir "target\release\glide-uia.exe") (Join-Path $OutDir "glide-uia.exe") -Force
 Copy-Item (Join-Path $Root "LICENSE") (Join-Path $OutDir "LICENSE") -Force
 
-# Bundle isolated C/C++ local AI servers (whisper-server & llama-server) if present in vendor/
+# Bundle the isolated local speech server (whisper-server) if present in vendor/
 $WhisperSrc = Join-Path $Root "vendor\whisper\win-x64"
 if (Test-Path $WhisperSrc) {
     $WhisperDst = Join-Path $OutDir "whisper"
     New-Item -ItemType Directory -Force -Path $WhisperDst | Out-Null
     Copy-Item (Join-Path $WhisperSrc "*") $WhisperDst -Recurse -Force
-}
-
-$LlamaSrc = Join-Path $Root "vendor\llama\win-x64"
-if (Test-Path $LlamaSrc) {
-    $LlamaDst = Join-Path $OutDir "llama"
-    New-Item -ItemType Directory -Force -Path $LlamaDst | Out-Null
-    Copy-Item (Join-Path $LlamaSrc "*") $LlamaDst -Recurse -Force
 }
 
 $SignScript = Join-Path $PSScriptRoot "sign-azure.ps1"

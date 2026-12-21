@@ -23,16 +23,11 @@ body:
       options:
         - Before setup or during installation
         - Built-in command
-        - ChatGPT subscription · Codex
         - Gemini Live · Google AI Studio
-        - Gemini Live · OpenRouter
-        - OpenAI API · Realtime
-        - Custom OpenAI-compatible API
-        - DeepSeek API
         - OpenRouter API
-        - TrustedRouter API
-        - Vercel AI Gateway
-        - Ollama
+        - Google Gemini API
+        - OpenAI API
+        - Claude API
         - Other or unknown
   - type: dropdown
     id: priority
