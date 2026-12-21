@@ -4,6 +4,8 @@
 //! the screen and chooses actions. Checked against each company's own list on
 //! 21 December 2026. People can also type any other model.
 
+use glide_core::lang::t;
+use glide_core::tf;
 use crate::config::{AppConfig, Provider};
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -11,10 +13,11 @@ use serde_json::Value;
 pub struct ModelChoice {
     pub id: &'static str,
     pub note: &'static str,
+    pub note_sv: &'static str,
 }
 
-const fn m(id: &'static str, note: &'static str) -> ModelChoice {
-    ModelChoice { id, note }
+const fn m(id: &'static str, note: &'static str, note_sv: &'static str) -> ModelChoice {
+    ModelChoice { id, note, note_sv }
 }
 
 pub fn choices(provider: Provider) -> &'static [ModelChoice] {
@@ -22,40 +25,40 @@ pub fn choices(provider: Provider) -> &'static [ModelChoice] {
         Provider::Gemini => {
             const {
                 &[
-                    m("gemini-helium", "Recommended. Quick and capable. Works on Google’s free plan."),
-                    m("gemini-4-neon", "Better at long tasks. Costs about twice as much. Needs a paid Google plan."),
-                    m("gemini-4-carbon", "Google’s most capable. The slowest and most expensive of these."),
-                    m("gemini-3.5-flash-lite", "The cheapest. Fine for questions and simple steps."),
+                    m("gemini-helium", "Recommended. Quick and capable. Works on Google’s free plan.", "Rekommenderas. Snabb och duktig. Fungerar med Googles gratisplan."),
+                    m("gemini-4-neon", "Better at long tasks. Costs about twice as much. Needs a paid Google plan.", "Bättre på långa uppgifter. Kostar ungefär dubbelt så mycket. Kräver betalplan hos Google."),
+                    m("gemini-4-carbon", "Google’s most capable. The slowest and most expensive of these.", "Googles mest avancerade. Långsammast och dyrast av de här."),
+                    m("gemini-3.5-flash-lite", "The cheapest. Fine for questions and simple steps.", "Billigast. Räcker för frågor och enkla steg."),
                 ]
             }
         }
         Provider::OpenAi => {
             const {
                 &[
-                    m("gpt-6.1-terra", "Recommended. Quick, and good at using a computer."),
-                    m("gpt-6.2-sol", "Better at long tasks. Costs about twice as much."),
-                    m("gpt-6-luna", "The cheapest. Fine for questions and simple steps."),
-                    m("gpt-6.3-astra", "OpenAI’s most capable. Costs about eight times as much."),
+                    m("gpt-6.1-terra", "Recommended. Quick, and good at using a computer.", "Rekommenderas. Snabb och bra på att använda en dator."),
+                    m("gpt-6.2-sol", "Better at long tasks. Costs about twice as much.", "Bättre på långa uppgifter. Kostar ungefär dubbelt så mycket."),
+                    m("gpt-6-luna", "The cheapest. Fine for questions and simple steps.", "Billigast. Räcker för frågor och enkla steg."),
+                    m("gpt-6.3-astra", "OpenAI’s most capable. Costs about eight times as much.", "OpenAI:s mest avancerade. Kostar ungefär åtta gånger så mycket."),
                 ]
             }
         }
         Provider::Claude => {
             const {
                 &[
-                    m("claude-opus-5-6", "Recommended. Good at using a computer."),
-                    m("claude-sonnet-5-6", "Quicker. Costs half as much."),
-                    m("claude-haiku-5-5", "The quickest and cheapest. Fine for questions and simple steps."),
-                    m("claude-fable-5-2", "Anthropic’s most capable. Costs twice as much."),
+                    m("claude-opus-5-6", "Recommended. Good at using a computer.", "Rekommenderas. Bra på att använda en dator."),
+                    m("claude-sonnet-5-6", "Quicker. Costs half as much.", "Snabbare. Kostar hälften så mycket."),
+                    m("claude-haiku-5-5", "The quickest and cheapest. Fine for questions and simple steps.", "Snabbast och billigast. Räcker för frågor och enkla steg."),
+                    m("claude-fable-5-2", "Anthropic’s most capable. Costs twice as much.", "Anthropics mest avancerade. Kostar dubbelt så mycket."),
                 ]
             }
         }
         Provider::OpenRouter => {
             const {
                 &[
-                    m("openai/gpt-6.1-terra", "Recommended. Quick, and good at using a computer."),
-                    m("google/gemini-helium", "Google’s quick model. Similar price."),
-                    m("anthropic/claude-haiku-5.5", "Small and quick. The cheapest of these."),
-                    m("anthropic/claude-sonnet-5.6", "Better at long tasks. Costs about twice as much."),
+                    m("openai/gpt-6.1-terra", "Recommended. Quick, and good at using a computer.", "Rekommenderas. Snabb och bra på att använda en dator."),
+                    m("google/gemini-helium", "Google’s quick model. Similar price.", "Googles snabba modell. Ungefär samma pris."),
+                    m("anthropic/claude-haiku-5.5", "Small and quick. The cheapest of these.", "Liten och snabb. Billigast av de här."),
+                    m("anthropic/claude-sonnet-5.6", "Better at long tasks. Costs about twice as much.", "Bättre på långa uppgifter. Kostar ungefär dubbelt så mycket."),
                 ]
             }
         }
@@ -67,7 +70,7 @@ pub fn note(provider: Provider, model: &str) -> &'static str {
     choices(provider)
         .iter()
         .find(|c| c.id == model.trim())
-        .map_or("", |c| c.note)
+        .map_or("", |c| t(c.note, c.note_sv))
 }
 
 /// What to use instead of a model that is gone or going away.
@@ -105,27 +108,27 @@ async fn fetch_all_at(http: &reqwest::Client, cfg: &AppConfig, base: &str) -> Re
     if provider != Provider::OpenRouter {
         let key = cfg
             .api_key(provider)
-            .ok_or_else(|| cfg.missing_key_message(provider, "Settings → Your AI"))?;
+            .ok_or_else(|| cfg.missing_key_message(provider, t("Settings → Your AI", "Inställningar → Din AI")))?;
         req = crate::providers::with_key(req, provider, &key);
     }
     let label = provider.label();
-    let resp = req.send().await.map_err(|e| format!("Could not reach {label}: {}", e.without_url()))?;
+    let resp = req.send().await.map_err(|e| tf!("Could not reach {label}: {}", "Kunde inte nå {label}: {}", e.without_url()))?;
     match resp.status().as_u16() {
         200..=299 => {}
-        401 | 403 => return Err(format!("{label} rejected the API key.")),
-        code => return Err(format!("{label} didn’t send a list (HTTP {code}). You can still type a model.")),
+        401 | 403 => return Err(tf!("{label} rejected the API key.", "{label} godtog inte API-nyckeln.")),
+        code => return Err(tf!("{label} didn’t send a list (HTTP {code}). You can still type a model.", "{label} skickade ingen lista (HTTP {code}). Du kan ändå skriva en modell.")),
     }
     let mut data = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        data.extend_from_slice(&chunk.map_err(|e| format!("Could not read the list: {}", e.without_url()))?);
+        data.extend_from_slice(&chunk.map_err(|e| tf!("Could not read the list: {}", "Listan gick inte att läsa: {}", e.without_url()))?);
         if data.len() > 16 << 20 {
-            return Err(format!("The list from {label} is too large."));
+            return Err(tf!("The list from {label} is too large.", "Listan från {label} är för stor."));
         }
     }
     let list = parse_list(provider, &serde_json::from_slice(&data).unwrap_or_default());
     if list.is_empty() {
-        return Err(format!("{label} didn’t list any model that works in Glide. You can still type one."));
+        return Err(tf!("{label} didn’t list any model that works in Glide. You can still type one.", "{label} hade ingen modell som fungerar i Glide. Du kan ändå skriva en."));
     }
     Ok(list)
 }

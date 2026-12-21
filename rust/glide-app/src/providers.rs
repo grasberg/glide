@@ -4,6 +4,8 @@
 //! - Google Gemini REST Vision + Function-Calling client.
 //! - Google Gemini Live bidirectional WebSocket voice + 1 fps video + tool-call session.
 
+use glide_core::lang::t;
+use glide_core::tf;
 use crate::config::{AppConfig, Language, Provider, GEMINI_LIVE_MODELS};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -309,7 +311,7 @@ async fn call_provider_at(
     let provider = cfg.provider;
     let key = cfg
         .api_key(provider)
-        .ok_or_else(|| cfg.missing_key_message(provider, "Settings → Your AI"))?;
+        .ok_or_else(|| cfg.missing_key_message(provider, t("Settings → Your AI", "Inställningar → Din AI")))?;
     let model = chosen_model(cfg);
     let grid = grid_for(cfg, history.last().and_then(|m| m.image_data_url.as_deref()));
     let (path, body) = match provider {
@@ -335,14 +337,14 @@ async fn call_provider_at(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Network error reaching {label}: {}", e.without_url()))?;
+        .map_err(|e| tf!("Network error reaching {label}: {}", "Kunde inte nå {label}: {}", e.without_url()))?;
     let status = resp.status();
     if !status.is_success() {
         let detail = extract_error_message(&resp.text().await.unwrap_or_default());
         if provider == Provider::Gemini && glide_core::trouble::google_location_error(&detail) {
-            return Err("Google Gemini API is not available in this region. Try OpenRouter or OpenAI in Settings.".to_string());
+            return Err(t("Google Gemini API is not available in this region. Try OpenRouter or OpenAI in Settings.", "Google Gemini finns inte i ditt land. Prova OpenRouter eller OpenAI i Inställningar.").to_string());
         }
-        return Err(format!("{label} error ({status}): {detail}"));
+        return Err(tf!("{label} error ({status}): {detail}", "Fel från {label} ({status}): {detail}"));
     }
     match provider {
         Provider::OpenRouter => {
@@ -370,11 +372,11 @@ async fn read_openai_responses(
     resp: reqwest::Response,
     on_delta: &mut impl FnMut(&str),
 ) -> Result<AgentTurnOutput, String> {
-    const EARLY: &str = "OpenAI’s reply ended early. Try again.";
+    let early = t("OpenAI’s reply ended early. Try again.", "Svaret från OpenAI tog slut för tidigt. Försök igen.");
     let mut sse = SseState::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Stream read failed: {e}"))?;
+        let chunk = chunk.map_err(|e| tf!("Stream read failed: {e}", "Svaret bröts: {e}"))?;
         let (events, _) = sse.feed(&chunk).map_err(|e| e.to_string())?;
         for ev in events {
             let Ok(v) = serde_json::from_str::<Value>(ev.trim()) else {
@@ -384,20 +386,20 @@ async fn read_openai_responses(
                 "response.output_text.delta" => on_delta(v["delta"].as_str().unwrap_or_default()),
                 // Actions count only from a reply that finished.
                 "response.completed" => return openai_responses_output(&v["response"]),
-                "response.incomplete" => return Err(EARLY.to_string()),
+                "response.incomplete" => return Err(early.to_string()),
                 "response.failed" => {
-                    let detail = v["response"]["error"]["message"].as_str().unwrap_or(EARLY);
-                    return Err(format!("OpenAI error: {detail}"));
+                    let detail = v["response"]["error"]["message"].as_str().unwrap_or(early);
+                    return Err(tf!("OpenAI error: {detail}", "Fel från OpenAI: {detail}"));
                 }
                 "error" => {
                     let detail = v["message"].as_str().or(v["error"]["message"].as_str());
-                    return Err(format!("OpenAI error: {}", detail.unwrap_or(EARLY)));
+                    return Err(tf!("OpenAI error: {}", "Fel från OpenAI: {}", detail.unwrap_or(early)));
                 }
                 _ => {}
             }
         }
     }
-    Err(EARLY.to_string())
+    Err(early.to_string())
 }
 
 fn openai_responses_body(model: &str, system_prompt: &str, history: &[ChatMessage]) -> Value {
@@ -500,13 +502,13 @@ async fn read_claude(
     grid: Grid,
     on_delta: &mut impl FnMut(&str),
 ) -> Result<AgentTurnOutput, String> {
-    const EARLY: &str = "Claude’s reply ended early. Try again.";
+    let early = t("Claude’s reply ended early. Try again.", "Svaret från Claude tog slut för tidigt. Försök igen.");
     let (mut text, mut input) = (String::new(), String::new());
     let (mut stop, mut in_tool) = (Value::Null, false);
     let mut sse = SseState::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Stream read failed: {e}"))?;
+        let chunk = chunk.map_err(|e| tf!("Stream read failed: {e}", "Svaret bröts: {e}"))?;
         let (events, _) = sse.feed(&chunk).map_err(|e| e.to_string())?;
         for ev in events {
             let Ok(v) = serde_json::from_str::<Value>(ev.trim()) else {
@@ -539,17 +541,17 @@ async fn read_claude(
                             Ok(AgentTurnOutput { text, steps })
                         }
                         "refusal" => {
-                            let why = stop["stop_details"]["explanation"].as_str().unwrap_or("Try asking in another way.");
-                            Err(format!("Claude declined this request. {why}"))
+                            let why = stop["stop_details"]["explanation"].as_str().unwrap_or(t("Try asking in another way.", "Prova att fråga på ett annat sätt."));
+                            Err(tf!("Claude declined this request. {why}", "Claude ville inte göra det här. {why}"))
                         }
-                        _ => Err(EARLY.to_string()),
+                        _ => Err(early.to_string()),
                     };
                 }
                 _ => {}
             }
         }
     }
-    Err(EARLY.to_string())
+    Err(early.to_string())
 }
 
 /// One call to a tool, put together from the parts of a streamed reply.
@@ -587,7 +589,7 @@ fn add_call_part(calls: &mut Vec<ChatCall>, part: &Value) {
 /// Actions, and words, count only from a reply that finished.
 fn chat_output(text: String, calls: Vec<ChatCall>, finish: &str) -> Result<AgentTurnOutput, String> {
     if !matches!(finish, "stop" | "tool_calls") {
-        return Err("OpenRouter’s reply ended early. Try again.".to_string());
+        return Err(t("OpenRouter’s reply ended early. Try again.", "Svaret från OpenRouter tog slut för tidigt. Försök igen.").to_string());
     }
     let mut steps = Vec::new();
     // Glide offers one tool, so a call without a name is for that one.
@@ -601,7 +603,7 @@ fn chat_output(text: String, calls: Vec<ChatCall>, finish: &str) -> Result<Agent
 fn chat_error(v: &Value) -> Result<(), String> {
     match &v["error"] {
         Value::Null => Ok(()),
-        e => Err(format!("OpenRouter error: {}", e["message"].as_str().unwrap_or("the model stopped answering"))),
+        e => Err(tf!("OpenRouter error: {}", "Fel från OpenRouter: {}", e["message"].as_str().unwrap_or(t("the model stopped answering", "modellen slutade svara")))),
     }
 }
 
@@ -621,7 +623,7 @@ async fn read_chat(
         let v: Value = resp
             .json()
             .await
-            .map_err(|e| format!("Invalid JSON response: {e}"))?;
+            .map_err(|e| tf!("Invalid JSON response: {e}", "Svaret gick inte att läsa: {e}"))?;
         chat_error(&v)?;
         let choice = &v["choices"][0];
         let text = choice["message"]["content"].as_str().unwrap_or("").to_string();
@@ -644,7 +646,7 @@ async fn read_chat(
 
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Stream read failed: {e}"))?;
+        let chunk = chunk_res.map_err(|e| tf!("Stream read failed: {e}", "Svaret bröts: {e}"))?;
         let (events, done) = sse.feed(&chunk).map_err(|e| e.to_string())?;
         for ev in events {
             let trimmed = ev.trim();
@@ -719,7 +721,7 @@ async fn read_gemini(
     let v: Value = resp
         .json()
         .await
-        .map_err(|e| format!("Invalid Gemini response: {e}"))?;
+        .map_err(|e| tf!("Invalid Gemini response: {e}", "Svaret från Gemini gick inte att läsa: {e}"))?;
 
     let mut text = String::new();
     let mut steps = Vec::new();
@@ -779,12 +781,12 @@ fn parse_steps_from_args(args: &Value, provider: Provider) -> Result<Vec<Step>, 
 }
 
 fn unclear(provider: Provider) -> String {
-    format!("{} sent actions Glide couldn’t read, so nothing was done. Try again.", provider.label())
+    tf!("{} sent actions Glide couldn’t read, so nothing was done. Try again.", "{} skickade steg som Glide inte kunde läsa, så inget gjordes. Försök igen.", provider.label())
 }
 
 /// For Gemini Live, where the model gets the reason as its answer.
 pub(crate) fn read_live_steps(args: &Value) -> Result<Vec<Step>, String> {
-    read_steps(args).ok_or_else(|| "Some of the actions couldn’t be read, so none of them ran.".to_string())
+    read_steps(args).ok_or_else(|| t("Some of the actions couldn’t be read, so none of them ran.", "En del av stegen gick inte att läsa, så inget av dem gjordes.").to_string())
 }
 
 fn extract_error_message(body: &str) -> String {
@@ -818,11 +820,11 @@ async fn check_model(http: &reqwest::Client, cfg: &AppConfig, base: &str) -> Res
     let out = call_provider_at(http, cfg, base, system, &question, |_| {}).await?;
     let model = chosen_model(cfg);
     if out.text.to_lowercase().contains("red") {
-        Ok(format!("{model} works and can see pictures."))
+        Ok(tf!("{model} works and can see pictures.", "{model} fungerar och kan se bilder."))
     } else if out.text.trim().is_empty() && out.steps.is_empty() {
-        Err(format!("{model} didn’t give a usable answer. Try another model."))
+        Err(tf!("{model} didn’t give a usable answer. Try another model.", "{model} gav inget användbart svar. Prova en annan modell."))
     } else {
-        Ok(format!("{model} answers, but may not see pictures. Glide needs that to use your screen."))
+        Ok(tf!("{model} answers, but may not see pictures. Glide needs that to use your screen.", "{model} svarar, men ser kanske inte bilder. Det behöver Glide för att använda din skärm."))
     }
 }
 
@@ -835,17 +837,17 @@ async fn verify_connection_at(http: &reqwest::Client, cfg: &AppConfig, base: &st
     let (provider, label) = (cfg.provider, cfg.provider.label());
     let key = cfg
         .api_key(provider)
-        .ok_or_else(|| cfg.missing_key_message(provider, "Settings → Your AI"))?;
+        .ok_or_else(|| cfg.missing_key_message(provider, t("Settings → Your AI", "Inställningar → Din AI")))?;
     let resp = with_key(http.get(format!("{base}/models")), provider, &key)
         .send()
         .await
-        .map_err(|e| format!("Could not reach {label}: {}", e.without_url()))?;
+        .map_err(|e| tf!("Could not reach {label}: {}", "Kunde inte nå {label}: {}", e.without_url()))?;
     match resp.status().as_u16() {
-        401 | 403 => Err(format!("{label} rejected the API key.")),
+        401 | 403 => Err(tf!("{label} rejected the API key.", "{label} godtog inte API-nyckeln.")),
         // Google says 400 about a bad key, and explains.
         400 => {
             let detail = extract_error_message(&resp.text().await.unwrap_or_default());
-            Err(format!("{label} rejected the key: {detail}"))
+            Err(tf!("{label} rejected the key: {detail}", "{label} godtog inte nyckeln: {detail}"))
         }
         _ => check_model(http, cfg, base).await,
     }
@@ -907,22 +909,22 @@ pub async fn transcribe_with_gemini(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Gemini STT network error: {e}"))?;
+        .map_err(|e| tf!("Gemini STT network error: {e}", "Kunde inte nå Gemini STT: {e}"))?;
 
     let status = resp.status();
     if !status.is_success() {
         let err_text = resp.text().await.unwrap_or_default();
         let detail = extract_error_message(&err_text);
         if glide_core::trouble::google_location_error(&detail) {
-            return Err("Google Gemini STT is not available in this region.".to_string());
+            return Err(t("Google Gemini STT is not available in this region.", "Google Gemini STT finns inte i ditt land.").to_string());
         }
-        return Err(format!("Gemini STT error ({status}): {detail}"));
+        return Err(tf!("Gemini STT error ({status}): {detail}", "Fel från Gemini STT ({status}): {detail}"));
     }
 
     let v: Value = resp
         .json()
         .await
-        .map_err(|e| format!("Invalid Gemini STT response: {e}"))?;
+        .map_err(|e| tf!("Invalid Gemini STT response: {e}", "Svaret från Gemini STT gick inte att läsa: {e}"))?;
     let text = v["candidates"][0]["content"]["parts"]
         .as_array()
         .map(|parts| {
@@ -1003,8 +1005,8 @@ fn spawn_live_session(
         let (ws_stream, _) = match conn {
             Ok(pair) => pair,
             Err(e) => {
-                let _ = tx_out.send(LiveServerEvent::Closed(scrub_key(&format!(
-                    "Gemini Live connection failed: {e}"
+                let _ = tx_out.send(LiveServerEvent::Closed(scrub_key(&tf!(
+                    "Gemini Live connection failed: {e}", "Kunde inte ansluta till Gemini Live: {e}"
                 ))));
                 return;
             }
@@ -1050,7 +1052,7 @@ fn spawn_live_session(
             .is_err()
         {
             let _ = tx_out.send(LiveServerEvent::Closed(
-                "Failed to initialize Gemini Live session.".to_string(),
+                t("Failed to initialize Gemini Live session.", "Kunde inte starta samtalet med Gemini Live.").to_string(),
             ));
             return;
         }
@@ -1109,7 +1111,7 @@ fn spawn_live_session(
                             break;
                         }
                         Some(Err(e)) => {
-                            let _ = tx_out.send(LiveServerEvent::Closed(scrub_key(&format!("Gemini Live error: {e}"))));
+                            let _ = tx_out.send(LiveServerEvent::Closed(scrub_key(&tf!("Gemini Live error: {e}", "Fel från Gemini Live: {e}"))));
                             break;
                         }
                         Some(Ok(WsMessage::Close(frame))) => {
@@ -1250,15 +1252,15 @@ pub(crate) fn scrub_key(text: &str) -> String {
 pub(crate) fn live_close_message(code: Option<u16>, reason: &str) -> String {
     let mut reason: String = scrub_key(reason.trim()).chars().take(300).collect();
     if reason.contains("is not found") || reason.contains("not supported for bidi") {
-        reason.push_str(" Choose another model in Settings → Voice.");
+        reason.push_str(t(" Choose another model in Settings → Voice.", " Välj en annan modell i Inställningar → Röst."));
     } else if reason.contains("API key") {
-        reason.push_str(" Add a new key in Settings → Voice.");
+        reason.push_str(t(" Add a new key in Settings → Voice.", " Lägg till en ny nyckel i Inställningar → Röst."));
     }
     match (code, reason.is_empty()) {
-        (Some(code), false) => format!("Gemini Live stopped: {reason} (code {code})"),
-        (Some(code), true) => format!("Gemini Live stopped the session (code {code})."),
-        (None, false) => format!("Gemini Live stopped: {reason}"),
-        (None, true) => "Gemini Live stopped the session.".to_string(),
+        (Some(code), false) => tf!("Gemini Live stopped: {reason} (code {code})", "Gemini Live avslutades: {reason} (kod {code})"),
+        (Some(code), true) => tf!("Gemini Live stopped the session (code {code}).", "Gemini Live avslutade samtalet (kod {code})."),
+        (None, false) => tf!("Gemini Live stopped: {reason}", "Gemini Live avslutades: {reason}"),
+        (None, true) => t("Gemini Live stopped the session.", "Gemini Live avslutade samtalet.").to_string(),
     }
 }
 

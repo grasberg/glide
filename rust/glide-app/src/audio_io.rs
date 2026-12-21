@@ -1,6 +1,8 @@
 //! Pure-Rust WASAPI microphone capture, voice activity detection (`SpeechVad`),
 //! linear resampler, and streaming PCM16 audio output with 5 ms anti-pop fade.
 
+use glide_core::lang::t;
+use glide_core::tf;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use std::collections::VecDeque;
@@ -354,10 +356,10 @@ impl MicCapture {
                 })
             })
             .or_else(|| host.default_input_device())
-            .ok_or_else(|| "No microphone found. Check Windows audio settings.".to_string())?;
+            .ok_or_else(|| t("No microphone found. Check Windows audio settings.", "Ingen mikrofon hittades. Kontrollera ljudinställningarna i Windows.").to_string())?;
         let supported = device
             .default_input_config()
-            .map_err(|e| format!("Microphone config error: {e}"))?;
+            .map_err(|e| tf!("Microphone config error: {e}", "Mikrofonens inställningar gick inte att läsa: {e}"))?;
 
         let sample_format = supported.sample_format();
         let in_channels = supported.channels() as usize;
@@ -430,7 +432,7 @@ impl MicCapture {
                         err_fn,
                         None,
                     )
-                    .map_err(|e| format!("Could not open microphone: {e}"))?
+                    .map_err(|e| tf!("Could not open microphone: {e}", "Kunde inte öppna mikrofonen: {e}"))?
             }
             SampleFormat::I16 => {
                 let cb = process_mono;
@@ -444,7 +446,7 @@ impl MicCapture {
                         err_fn,
                         None,
                     )
-                    .map_err(|e| format!("Could not open microphone: {e}"))?
+                    .map_err(|e| tf!("Could not open microphone: {e}", "Kunde inte öppna mikrofonen: {e}"))?
             }
             SampleFormat::U16 => {
                 let cb = process_mono;
@@ -458,14 +460,14 @@ impl MicCapture {
                         err_fn,
                         None,
                     )
-                    .map_err(|e| format!("Could not open microphone: {e}"))?
+                    .map_err(|e| tf!("Could not open microphone: {e}", "Kunde inte öppna mikrofonen: {e}"))?
             }
-            _ => return Err("Unsupported microphone sample format.".to_string()),
+            _ => return Err(t("Unsupported microphone sample format.", "Mikrofonens ljudformat stöds inte.").to_string()),
         };
 
         stream
             .play()
-            .map_err(|e| format!("Could not start microphone: {e}"))?;
+            .map_err(|e| tf!("Could not start microphone: {e}", "Kunde inte starta mikrofonen: {e}"))?;
 
         Ok(Self {
             _stream: stream,
@@ -475,6 +477,15 @@ impl MicCapture {
         })
     }
 
+    /// Stop and forget what was being said. For Stop, which must not start anything.
+    pub fn stop_and_discard(self) {
+        self.active.store(false, Ordering::Relaxed);
+        if let Ok(mut v) = self.vad.lock() {
+            let _ = v.flush();
+        }
+    }
+
+    /// Stop, and pass on the sentence that was being said.
     pub fn stop_and_flush(self) {
         self.active.store(false, Ordering::Relaxed);
         if let Ok(mut v) = self.vad.lock() {
@@ -526,10 +537,10 @@ impl AudioPlayer {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
-            .ok_or_else(|| "No audio output device available.".to_string())?;
+            .ok_or_else(|| t("No audio output device available.", "Ingen högtalare hittades.").to_string())?;
         let supported = device
             .default_output_config()
-            .map_err(|e| format!("Audio output config error: {e}"))?;
+            .map_err(|e| tf!("Audio output config error: {e}", "Högtalarens inställningar gick inte att läsa: {e}"))?;
         let out_rate = supported.sample_rate().0;
         let out_ch = supported.channels() as usize;
         let sample_format = supported.sample_format();
@@ -586,7 +597,7 @@ impl AudioPlayer {
                     err_fn,
                     None,
                 )
-                .map_err(|e| format!("Audio output error: {e}"))?,
+                .map_err(|e| tf!("Audio output error: {e}", "Fel i ljudet ut: {e}"))?,
             SampleFormat::I16 => device
                 .build_output_stream(
                     &config,
@@ -613,11 +624,11 @@ impl AudioPlayer {
                     err_fn,
                     None,
                 )
-                .map_err(|e| format!("Audio output error: {e}"))?,
-            _ => return Err("Unsupported audio output format.".to_string()),
+                .map_err(|e| tf!("Audio output error: {e}", "Fel i ljudet ut: {e}"))?,
+            _ => return Err(t("Unsupported audio output format.", "Högtalarens ljudformat stöds inte.").to_string()),
         };
 
-        stream.play().map_err(|e| format!("Could not start speaker: {e}"))?;
+        stream.play().map_err(|e| tf!("Could not start speaker: {e}", "Kunde inte starta högtalaren: {e}"))?;
 
         Ok(Self {
             _stream: stream,

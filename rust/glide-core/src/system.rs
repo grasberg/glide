@@ -8,6 +8,8 @@
 // - Windows Run-at-login registry toggle
 #![cfg(windows)]
 
+use crate::lang::t;
+use crate::tf;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use jpeg_encoder::{ColorType, Encoder};
@@ -273,7 +275,7 @@ pub fn dpapi_encrypt(plaintext: &str) -> Result<String, &'static str> {
         )
     };
     if ok == 0 || out_blob.pbData.is_null() {
-        return Err("Windows DPAPI encryption failed.");
+        return Err(t("Windows DPAPI encryption failed.", "Windows kunde inte kryptera."));
     }
     let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
     let encoded = STANDARD.encode(slice);
@@ -289,7 +291,7 @@ pub fn dpapi_decrypt(ciphertext_b64: &str) -> Result<String, &'static str> {
     }
     let raw = STANDARD
         .decode(ciphertext_b64)
-        .map_err(|_| "Invalid encrypted secret.")?;
+        .map_err(|_| t("Invalid encrypted secret.", "Den krypterade nyckeln är skadad."))?;
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: raw.len() as u32,
         pbData: raw.as_ptr() as *mut u8,
@@ -310,10 +312,10 @@ pub fn dpapi_decrypt(ciphertext_b64: &str) -> Result<String, &'static str> {
         )
     };
     if ok == 0 || out_blob.pbData.is_null() {
-        return Err("Windows DPAPI decryption failed.");
+        return Err(t("Windows DPAPI decryption failed.", "Windows kunde inte läsa den krypterade nyckeln."));
     }
     let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    let text = String::from_utf8(slice.to_vec()).map_err(|_| "Invalid UTF-8 secret.")?;
+    let text = String::from_utf8(slice.to_vec()).map_err(|_| t("Invalid UTF-8 secret.", "Den krypterade nyckeln är skadad."))?;
     unsafe {
         LocalFree(out_blob.pbData as _);
     }
@@ -324,24 +326,24 @@ pub fn dpapi_decrypt(ciphertext_b64: &str) -> Result<String, &'static str> {
 
 pub fn capture_rect_bgra(sx: i32, sy: i32, sw: i32, sh: i32) -> Result<Vec<u8>, &'static str> {
     if sw <= 0 || sh <= 0 {
-        return Err("Invalid screen dimensions.");
+        return Err(t("Invalid screen dimensions.", "Skärmens storlek gick inte att läsa."));
     }
     set_dpi_aware();
     unsafe {
         let screen_dc = GetDC(ptr::null_mut());
         if screen_dc.is_null() {
-            return Err("Could not acquire screen DC.");
+            return Err(t("Could not acquire screen DC.", "Skärmen gick inte att läsa."));
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
         if mem_dc.is_null() {
             ReleaseDC(ptr::null_mut(), screen_dc);
-            return Err("Could not create compatible DC.");
+            return Err(t("Could not create compatible DC.", "Skärmen gick inte att läsa."));
         }
         let bmp = CreateCompatibleBitmap(screen_dc, sw, sh);
         if bmp.is_null() {
             DeleteDC(mem_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
-            return Err("Could not create bitmap.");
+            return Err(t("Could not create bitmap.", "Skärmbilden fick inte plats i minnet."));
         }
         let old = SelectObject(mem_dc, bmp);
         let blt_ok = BitBlt(mem_dc, 0, 0, sw, sh, screen_dc, sx, sy, SRCCOPY) != 0;
@@ -373,7 +375,7 @@ pub fn capture_rect_bgra(sx: i32, sy: i32, sw: i32, sh: i32) -> Result<Vec<u8>, 
         if ok {
             Ok(buf)
         } else {
-            Err("Screen capture failed.")
+            Err(t("Screen capture failed.", "Skärmbilden misslyckades."))
         }
     }
 }
@@ -390,7 +392,7 @@ pub fn capture_monitor_jpeg(mon: MonitorRect, quality: u8) -> Result<String, &'s
         mon.height as usize,
         quality,
     )
-    .ok_or("JPEG encoding failed.")
+    .ok_or(t("JPEG encoding failed.", "Skärmbilden kunde inte sparas."))
 }
 
 pub fn capture_monitor_jpeg_raw_b64(mon: MonitorRect, quality: u8) -> Result<String, &'static str> {
@@ -431,18 +433,18 @@ pub fn copy_region_to_clipboard(
 
     unsafe {
         if OpenClipboard(ptr::null_mut()) == 0 {
-            return Err("Could not open clipboard.");
+            return Err(t("Could not open clipboard.", "Urklipp gick inte att öppna."));
         }
         EmptyClipboard();
         let hmem = GlobalAlloc(GMEM_MOVEABLE, total);
         if hmem.is_null() {
             CloseClipboard();
-            return Err("Clipboard memory allocation failed.");
+            return Err(t("Clipboard memory allocation failed.", "Bilden fick inte plats i urklipp."));
         }
         let ptr_mem = GlobalLock(hmem) as *mut u8;
         if ptr_mem.is_null() {
             CloseClipboard();
-            return Err("Clipboard lock failed.");
+            return Err(t("Clipboard lock failed.", "Urklipp gick inte att skriva till."));
         }
         let hdr = BITMAPINFOHEADER {
             biSize: header_size as u32,
@@ -471,7 +473,7 @@ pub fn copy_region_to_clipboard(
         if ok {
             Ok(())
         } else {
-            Err("Could not copy image to clipboard.")
+            Err(t("Could not copy image to clipboard.", "Bilden kunde inte kopieras till urklipp."))
         }
     }
 }
@@ -1010,14 +1012,14 @@ pub fn front_app() -> Option<FrontApp> {
 pub fn cursor_pixels() -> Result<(i32, i32), &'static str> {
     let mut p = POINT { x: 0, y: 0 };
     if unsafe { GetCursorPos(&mut p) } == 0 {
-        return Err("Paused · The target changed. Ask again.");
+        return Err(t("Paused · The target changed. Ask again.", "Pausad. Målet ändrades. Be om det igen."));
     }
     Ok((p.x, p.y))
 }
 
 pub fn move_cursor(x: i32, y: i32) -> Result<(), &'static str> {
     if unsafe { SetCursorPos(x, y) } == 0 {
-        return Err("Windows could not move the pointer.");
+        return Err(t("Windows could not move the pointer.", "Windows kunde inte flytta pekaren."));
     }
     Ok(())
 }
@@ -1089,7 +1091,7 @@ pub fn send_click(x: i32, y: i32, right: bool, count: usize) -> Result<(), &'sta
         )
     };
     if sent != inputs.len() as u32 {
-        return Err("Windows blocked input to this window.");
+        return Err(t("Windows blocked input to this window.", "Windows släpper inte in klick och tangenter i det här fönstret."));
     }
     Ok(())
 }
@@ -1138,7 +1140,7 @@ pub fn send_drag(
             },
         };
         if unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) } != 1 {
-            return Err("Windows blocked input to this window.");
+            return Err(t("Windows blocked input to this window.", "Windows släpper inte in klick och tangenter i det här fönstret."));
         }
         Ok(())
     };
@@ -1183,7 +1185,7 @@ pub fn send_drag(
     // Always release LEFTUP so the user's mouse never gets stuck dragging!
     let _ = send_mouse(0, 0, 4); // LEFTUP
     if cancelled {
-        return Err("Stopped by user.");
+        return Err(t("Stopped by user.", "Stoppat."));
     }
     Ok(())
 }
@@ -1220,13 +1222,13 @@ fn send_vk(code: u16, down: bool, unicode: bool) -> Result<(), &'static str> {
         },
     };
     if unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) } != 1 {
-        return Err("Windows blocked input to this window.");
+        return Err(t("Windows blocked input to this window.", "Windows släpper inte in klick och tangenter i det här fönstret."));
     }
     Ok(())
 }
 
 pub fn send_chord(chord: &str) -> Result<(), &'static str> {
-    let codes = crate::input_guard::windows_chord_codes(chord).ok_or("Unsupported shortcut")?;
+    let codes = crate::input_guard::windows_chord_codes(chord).ok_or(t("Unsupported shortcut", "Kortkommandot stöds inte"))?;
     let escape = codes.contains(&(ESCAPE as i32));
     if escape {
         note_own_escape();
@@ -1283,6 +1285,18 @@ fn package_registered(family: &str) -> bool {
     res == 122 && count > 0
 }
 
+/// Windows' own switch for which apps may use the microphone.
+pub fn open_microphone_settings() -> Result<(), &'static str> {
+    shell_open("ms-settings:privacy-microphone")
+}
+
+/// True when Windows itself is shown in Swedish.
+pub fn windows_in_swedish() -> bool {
+    const LANG_SWEDISH: u16 = 0x1d;
+    let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+    id & 0x3ff == LANG_SWEDISH
+}
+
 fn shell_open(target: &str) -> Result<(), &'static str> {
     let mut op: Vec<u16> = "open".encode_utf16().collect();
     op.push(0);
@@ -1299,7 +1313,7 @@ fn shell_open(target: &str) -> Result<(), &'static str> {
         )
     };
     if (res as isize) <= 32 {
-        return Err("Could not open application.");
+        return Err(t("Could not open application.", "Programmet kunde inte öppnas."));
     }
     Ok(())
 }
@@ -1324,7 +1338,7 @@ pub fn open_known_app_with_options(name: &str, allow_all: bool) -> Result<Option
         "videos" => Some("Videos"),
         _ => None,
     } {
-        let home = std::env::var("USERPROFILE").map_err(|_| "Could not find user folder.")?;
+        let home = std::env::var("USERPROFILE").map_err(|_| t("Could not find user folder.", "Din användarmapp hittades inte."))?;
         let dir = PathBuf::from(home).join(sub);
         let target = dir.to_string_lossy().to_string();
         shell_open(&target).map_err(|e| e.to_string())?;
@@ -1370,19 +1384,19 @@ pub fn open_known_app_with_options(name: &str, allow_all: bool) -> Result<Option
         "calculator" => {
             Command::new("calc.exe")
                 .spawn()
-                .map_err(|_| "Could not open Calculator.")?;
+                .map_err(|_| t("Could not open Calculator.", "Kalkylatorn kunde inte öppnas."))?;
             return Ok(None);
         }
         "notes" | "notepad" | "textedit" => {
             Command::new("notepad.exe")
                 .spawn()
-                .map_err(|_| "Could not open Notepad.")?;
+                .map_err(|_| t("Could not open Notepad.", "Anteckningar kunde inte öppnas."))?;
             return Ok(Some("notepad.exe".into()));
         }
         "files" => {
             Command::new("explorer.exe")
                 .spawn()
-                .map_err(|_| "Could not open File Explorer.")?;
+                .map_err(|_| t("Could not open File Explorer.", "Utforskaren kunde inte öppnas."))?;
             return Ok(Some("explorer.exe".into()));
         }
         _ => {}
@@ -1402,7 +1416,7 @@ pub fn open_known_app_with_options(name: &str, allow_all: bool) -> Result<Option
             Command::new(explorer)
                 .arg(format!("shell:AppsFolder\\{app_id}"))
                 .spawn()
-                .map_err(|_| format!("Could not open {label}."))?;
+                .map_err(|_| tf!("Could not open {label}.", "{label} kunde inte öppnas."))?;
             return Ok(expected_exe_hint(&canonical).map(str::to_string));
         }
         // Fallback: look up Classic / MSI / WinGet / updated Store package in AppIndex
@@ -1480,7 +1494,7 @@ pub fn open_known_app_with_options(name: &str, allow_all: bool) -> Result<Option
         || crate::commands::is_safe_app_name(&canonical)
         || (allow_all && crate::commands::is_valid_unrestricted_app_name(name));
     if !name_ok {
-        return Err("Unsupported app".into());
+        return Err(t("Unsupported app", "Programmet stöds inte").into());
     }
 
     // 1. Built-in Windows GUI tools (plus terminals/shells when `allow_all` is enabled)
@@ -1521,13 +1535,13 @@ pub fn open_known_app_with_options(name: &str, allow_all: bool) -> Result<Option
 
     let suggestions = crate::app_index::suggest_apps(name, allow_all, 3);
     if suggestions.is_empty() {
-        Err(format!(
-            "Could not find an installed app matching “{}”.",
+        Err(tf!(
+            "Could not find an installed app matching “{}”.", "Hittade inget installerat program som heter ”{}”.",
             name.trim()
         ))
     } else {
-        Err(format!(
-            "Could not find an installed app matching “{}”. Closest matches: {}.",
+        Err(tf!(
+            "Could not find an installed app matching “{}”. Closest matches: {}.", "Hittade inget installerat program som heter ”{}”. Närmast: {}.",
             name.trim(),
             suggestions.join(", ")
         ))
@@ -1547,7 +1561,7 @@ fn launch_app_entry(
                 Command::new(explorer)
                     .arg(format!("shell:AppsFolder\\{apps_id}"))
                     .spawn()
-                    .map_err(|_| format!("Could not open {}.", entry.name))?;
+                    .map_err(|_| tf!("Could not open {}.", "{} kunde inte öppnas.", entry.name))?;
                 return Ok(expected_exe_hint(&entry.name)
                     .map(str::to_string)
                     .or_else(|| Some(entry.name.clone())));
@@ -1569,7 +1583,7 @@ fn spawn_clean_exe(
     if !allow_all {
         if let Some(ref b) = basename {
             if !crate::commands::is_safe_app_name(b) {
-                return Err("Blocked shell or script interpreter.".into());
+                return Err(t("Blocked shell or script interpreter.", "Kommandotolkar är spärrade.").into());
             }
         }
     }
@@ -1580,7 +1594,7 @@ fn spawn_clean_exe(
         }
     }
     cmd.spawn()
-        .map_err(|_| format!("Could not open {label}."))?;
+        .map_err(|_| tf!("Could not open {label}.", "{label} kunde inte öppnas."))?;
     Ok(basename)
 }
 
@@ -1622,11 +1636,11 @@ pub fn set_open_at_login(enabled: bool) -> Result<(), &'static str> {
     unsafe {
         let mut hkey = ptr::null_mut();
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey) != 0 {
-            return Err("Could not open Windows startup registry key.");
+            return Err(t("Could not open Windows startup registry key.", "Windows inställning för autostart gick inte att öppna."));
         }
         let status = if enabled {
             let exe = std::env::current_exe()
-                .map_err(|_| "Cannot find Glide executable.")?;
+                .map_err(|_| t("Cannot find Glide executable.", "Glide hittar inte sin egen programfil."))?;
             let cmd = format!("\"{}\" --tray", exe.to_string_lossy());
             let wcmd = to_wide(&cmd);
             RegSetValueExW(
@@ -1645,7 +1659,7 @@ pub fn set_open_at_login(enabled: bool) -> Result<(), &'static str> {
         if status == 0 {
             Ok(())
         } else {
-            Err("Could not update Windows startup setting.")
+            Err(t("Could not update Windows startup setting.", "Windows inställning för autostart gick inte att ändra."))
         }
     }
 }
@@ -1670,7 +1684,7 @@ pub fn is_safe_https_url(raw: &str) -> bool {
 /// Open a validated `https://` URL in the user's default browser.
 pub fn open_https_url(raw: &str) -> Result<(), &'static str> {
     if !is_safe_https_url(raw) {
-        return Err("Refused to open invalid or non-HTTPS link.");
+        return Err(t("Refused to open invalid or non-HTTPS link.", "Länken är ogiltig eller osäker och öppnades inte."));
     }
     shell_open(raw)
 }

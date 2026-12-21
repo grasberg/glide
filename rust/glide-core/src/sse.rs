@@ -2,6 +2,8 @@
 //! Enforces the 1 MiB response budget, strict fatal UTF-8 across chunk boundaries,
 //! split CRLF handling, `event: error`, and `[DONE]` termination.
 
+use crate::lang::t;
+
 const MAX_BYTES: usize = 1024 * 1024;
 
 pub struct SseState {
@@ -34,7 +36,7 @@ impl SseState {
     pub fn feed(&mut self, chunk: &[u8]) -> Result<(Vec<String>, bool), &'static str> {
         self.size = self.size.saturating_add(chunk.len());
         if self.size > MAX_BYTES {
-            return Err("The model response was too large.");
+            return Err(t("The model response was too large.", "Svaret från AI:n var för stort."));
         }
         if chunk.is_empty() {
             return Ok((Vec::new(), false));
@@ -55,12 +57,12 @@ impl SseState {
             Ok(s) => s,
             Err(e) => {
                 if e.error_len().is_some() {
-                    return Err("The model sent an invalid response.");
+                    return Err(t("The model sent an invalid response.", "AI:n skickade ett ogiltigt svar."));
                 }
                 let valid_up_to = e.valid_up_to();
                 let rem = &bytes[valid_up_to..];
                 if rem.len() > 3 {
-                    return Err("The model sent an invalid response.");
+                    return Err(t("The model sent an invalid response.", "AI:n skickade ett ogiltigt svar."));
                 }
                 self.utf8_tail[..rem.len()].copy_from_slice(rem);
                 self.utf8_tail_len = rem.len();
@@ -110,7 +112,7 @@ impl SseState {
                 } else if line == "data" {
                     self.data.push('\n');
                 } else if is_event_error(line) {
-                    return Err("The model stream failed.");
+                    return Err(t("The model stream failed.", "Svaret från AI:n bröts."));
                 } else if line.is_empty() && !self.data.is_empty() {
                     if self.data.trim() == "[DONE]" {
                         self.data.clear();

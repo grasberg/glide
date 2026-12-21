@@ -2,6 +2,7 @@
 //! scope validator (`scoped_batch_ok`). Always validates the entire batch
 //! (1..=8 steps) before any desktop input is allowed to run.
 
+use crate::lang::t;
 use crate::commands::{
     is_chord_only, is_known_app, is_safe_app_name, is_valid_unrestricted_app_name, map_app_name_pub,
     normalize_shortcut,
@@ -146,37 +147,37 @@ pub fn validate_steps_with_refs(
     allow_click_control: bool,
 ) -> Result<(), ValidationError> {
     if steps.is_empty() || steps.len() > MAX_STEPS {
-        return Err(ValidationError::InvalidStepCount("Expected 1–8 actions"));
+        return Err(ValidationError::InvalidStepCount(t("Expected 1–8 actions", "1 till 8 steg behövs")));
     }
 
     for s in steps.iter_mut() {
         if s.action == "click_control" {
             if !allow_click_control {
-                return Err(ValidationError::UnsupportedAction("Unsupported action"));
+                return Err(ValidationError::UnsupportedAction(t("Unsupported action", "Steget stöds inte")));
             }
             let valid_ref = s
                 .control_ref
                 .as_deref()
                 .is_some_and(is_valid_control_ref);
             if !valid_ref {
-                return Err(ValidationError::InvalidField("Invalid control ref"));
+                return Err(ValidationError::InvalidField(t("Invalid control ref", "Okänd knapp")));
             }
             continue;
         }
         if s.control_ref.is_some() {
-            return Err(ValidationError::UnsupportedAction("Unsupported action"));
+            return Err(ValidationError::UnsupportedAction(t("Unsupported action", "Steget stöds inte")));
         }
         if !is_valid_action(&s.action) {
-            return Err(ValidationError::UnsupportedAction("Unsupported action"));
+            return Err(ValidationError::UnsupportedAction(t("Unsupported action", "Steget stöds inte")));
         }
 
         if matches!(s.action.as_str(), "open" | "type" | "press" | "label") {
             let Some(ref text) = s.text else {
-                return Err(ValidationError::InvalidField("Invalid text"));
+                return Err(ValidationError::InvalidField(t("Invalid text", "Texten är ogiltig")));
             };
             let utf16_len = text.encode_utf16().count();
             if utf16_len == 0 || utf16_len > 5000 {
-                return Err(ValidationError::InvalidField("Invalid text"));
+                return Err(ValidationError::InvalidField(t("Invalid text", "Texten är ogiltig")));
             }
             if s.action == "open" {
                 let name = map_app_name_pub(text);
@@ -184,7 +185,7 @@ pub fn validate_steps_with_refs(
                     || is_safe_app_name(&name)
                     || (allow_all && is_valid_unrestricted_app_name(&name));
                 if !ok {
-                    return Err(ValidationError::UnsupportedApp("Unsupported app"));
+                    return Err(ValidationError::UnsupportedApp(t("Unsupported app", "Programmet stöds inte")));
                 }
                 s.text = Some(name);
             } else if s.action == "press" {
@@ -192,7 +193,7 @@ pub fn validate_steps_with_refs(
                 let ok = is_chord_only(&norm);
                 s.text = Some(norm);
                 if !ok {
-                    return Err(ValidationError::UnsupportedShortcut("Unsupported shortcut"));
+                    return Err(ValidationError::UnsupportedShortcut(t("Unsupported shortcut", "Kortkommandot stöds inte")));
                 }
             }
         }
@@ -200,7 +201,7 @@ pub fn validate_steps_with_refs(
         if s.action == "switch_screen" {
             if let Some(scr) = s.screen {
                 if !(1..=8).contains(&scr) {
-                    return Err(ValidationError::InvalidField("Invalid screen"));
+                    return Err(ValidationError::InvalidField(t("Invalid screen", "Skärmen finns inte")));
                 }
             } else if let Some(ref txt) = s.text {
                 let clean = txt.trim().to_lowercase();
@@ -213,7 +214,7 @@ pub fn validate_steps_with_refs(
                 } else if matches!(clean.as_str(), "next" | "other" | "") {
                     s.text = Some("next".to_string());
                 } else {
-                    return Err(ValidationError::InvalidField("Invalid screen"));
+                    return Err(ValidationError::InvalidField(t("Invalid screen", "Skärmen finns inte")));
                 }
             }
         }
@@ -221,14 +222,14 @@ pub fn validate_steps_with_refs(
         if s.action == "scroll" {
             let ok = s.dy.is_some_and(|n| is_safe_int(n) && n.abs() <= 3000.0);
             if !ok {
-                return Err(ValidationError::InvalidField("Invalid scroll amount"));
+                return Err(ValidationError::InvalidField(t("Invalid scroll amount", "Ogiltig bläddring")));
             }
         }
 
         if s.action == "record" {
             let ok = s.seconds.is_some_and(|n| (1..=15).contains(&n));
             if !ok {
-                return Err(ValidationError::InvalidField("Record 1–15 seconds"));
+                return Err(ValidationError::InvalidField(t("Record 1–15 seconds", "Spela in 1–15 sekunder")));
             }
         }
 
@@ -251,7 +252,7 @@ pub fn validate_steps_with_refs(
                 n.is_finite() && (0.0..=1000.0).contains(&n)
             });
             if !x_ok || !y_ok {
-                return Err(ValidationError::InvalidPosition("Invalid position"));
+                return Err(ValidationError::InvalidPosition(t("Invalid position", "Ogiltig plats")));
             }
         }
 
@@ -259,7 +260,7 @@ pub fn validate_steps_with_refs(
             let tx_ok = s.to_x.is_some_and(|n| n.is_finite() && (0.0..=1000.0).contains(&n));
             let ty_ok = s.to_y.is_some_and(|n| n.is_finite() && (0.0..=1000.0).contains(&n));
             if !tx_ok || !ty_ok {
-                return Err(ValidationError::InvalidPosition("Invalid drag destination"));
+                return Err(ValidationError::InvalidPosition(t("Invalid drag destination", "Ogiltigt mål att dra till")));
             }
         }
 
@@ -278,9 +279,9 @@ pub fn validate_steps_with_refs(
             });
             if !w_ok || !h_ok || x_num + w_num > 1000.0 || y_num + h_num > 1000.0 {
                 if s.action == "copy_region" && (w_missing || h_missing) {
-                    return Err(ValidationError::InvalidPosition("Invalid region"));
+                    return Err(ValidationError::InvalidPosition(t("Invalid region", "Ogiltigt område")));
                 }
-                return Err(ValidationError::InvalidField("Invalid region"));
+                return Err(ValidationError::InvalidField(t("Invalid region", "Ogiltigt område")));
             }
         }
     }
@@ -293,7 +294,7 @@ pub fn validate_steps_with_refs(
             let ok = s.effect.as_deref().is_some_and(is_valid_effect);
             if !ok {
                 return Err(ValidationError::InvalidField(
-                    "The model sent an invalid response.",
+                    t("The model sent an invalid response.", "AI:n skickade ett ogiltigt svar."),
                 ));
             }
         }

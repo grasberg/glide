@@ -13,6 +13,7 @@ pub mod controls;
 pub mod conversation;
 pub mod imgcodec;
 pub mod input_guard;
+pub mod lang;
 pub mod numbers_cmd;
 pub mod pixels;
 pub mod sse;

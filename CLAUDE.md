@@ -10,7 +10,7 @@ Windows x64 only. Don't add macOS, Linux, Electron or Node.js.
 
 | Path | What it does |
 | --- | --- |
-| `rust/glide-app/src/main.rs` | The window (eframe/egui): bar, reply, approval question, settings, setup, tray, shortcut |
+| `rust/glide-app/src/main.rs` | The window (eframe/egui): bar, reply, approval question, settings, setup with microphone test, tray, shortcut |
 | `rust/glide-app/src/executor.rs` | The runtime: tasks, Stop, the AI loop, checks and carrying out steps, numbers, workflows |
 | `rust/glide-app/src/providers.rs` | Requests to each AI, the `desktop` tool, the prompt, Gemini speech-to-text and Gemini Live |
 | `rust/glide-app/src/live_duplex.rs` | The live model that listens and talks at once (`gemini-live-duplex-*`) |
@@ -24,6 +24,7 @@ Windows x64 only. Don't add macOS, Linux, Electron or Node.js.
 | `rust/glide-core/src/validate.rs` | Checks a whole group of steps |
 | `rust/glide-core/src/controls.rs` | Decides which steps are risky (`classify_cost`, `named_cost`), places numbers |
 | `rust/glide-core/src/approval.rs` | Makes hidden characters visible |
+| `rust/glide-core/src/lang.rs` | Shows every text in English or Swedish: `t("Stop", "Stopp")` and `tf!` |
 | `rust/glide-core/src/system.rs` | Win32: screens, capture, input, windows, opening apps, DPAPI, open at login |
 | `rust/glide-uia/src/main.rs` | Reads and presses buttons through Windows UI Automation, in its own process |
 | `scripts/` | Release build, signing and installer |
@@ -32,7 +33,7 @@ Windows x64 only. Don't add macOS, Linux, Electron or Node.js.
 
 ## How a request runs
 
-1. The bar or speech gives text to the runtime. Speech comes from local Whisper (default), Gemini speech-to-text or Gemini Live.
+1. The bar or speech gives text to the runtime. A tap on the shortcut shows or hides Glide, and holding it talks until it is let go. With Gemini Live, holding starts the conversation and it goes on. Speech comes from local Whisper (default), Gemini speech-to-text or Gemini Live.
 2. `handle_user_prompt` tries, in order: the self-check, numbers, workflows, built-in commands. None of these ask an AI.
 3. Otherwise the text, the last messages and a picture of the chosen screen go to the main AI: OpenRouter (default), Google Gemini, OpenAI or Claude.
 4. The AI answers with words, or calls its one tool, `desktop`, with 1 to 8 steps: `open`, `switch_screen`, `move`, `click`, `click_control`, `double_click`, `right_click`, `drag`, `scroll`, `press`, `type`, `copy_region` or `wait`. Each step says its effect: `none`, `pay`, `delete`, `run`, `send`, `move` or `agree`.
@@ -52,6 +53,10 @@ The code and tests use these names. Keep them true.
 - Stop, and <kbd>Esc</kbd> in any app, end the task, the microphone and the live conversation. They always work, also with **Allow everything**. Glide's own <kbd>Esc</kbd> doesn't count.
 - Check the stop flag after every wait and just before input. Clear it only when the stopped task has ended, so what someone asks next never goes to the old task.
 - Never repeat a click or typing by itself.
+- Stop throws away a half-said sentence, so it can't become a new request.
+- The bar shows each step while Glide works, with the button's own name and never the AI's words or typed text.
+- Glide waits while someone writes in the bar or holds the shortcut (`let_person_finish`), then goes back to the window it worked in. New words end the group of steps, and the AI plans again. Words said to a task are never lost.
+- When a request ends too early, offer **Continue** if something was done and **Try again** if not. Continue asks the AI to look first and not repeat. Only a person's press starts either.
 
 ### Asking first
 
@@ -101,6 +106,7 @@ Never pass text from an AI or the screen to a shell.
 | Goes to | What |
 | --- | --- |
 | The main AI's company, and through OpenRouter also the model's | Text, recent messages, screen pictures. Button names too, if **Share button names** or **Allow everything** is on |
+| Nobody | The microphone test in setup and voice settings. It always uses local Whisper |
 | Google, with Gemini speech-to-text | The voice clip |
 | Google, with Gemini Live | Voice and screen pictures until it is stopped |
 | Hugging Face | Downloads of extra Whisper models, checked by size and SHA-256 |
@@ -113,8 +119,10 @@ In `%APPDATA%\Glide`: `preferences.json` (settings, encrypted keys), `preference
 
 ### What people see
 
-- Text in the app is in English, short and concrete. Say what happened and what to do next.
-- Use the names in `theme.rs`, which follow `design/tokens.json`. Sea-ink surfaces, no gradients.
+- Every text a person can see is in English and Swedish, side by side in the code with `t` or `tf!`. **Language** chooses, and **Auto** follows Windows. Text for an AI stays in English.
+- Keep texts short and concrete. Say what happened and what to do next. Segoe UI has no ✓ or emoji.
+- Look at a changed page in both languages: `Glide.exe --preview=voice --language=sv --allow-capture`. `preview_view` in `main.rs` has the names.
+- Use the names in `theme.rs`, which follow `design/tokens.json`. Sea-ink surfaces, no gradients, also when Windows is light.
 - Signal yellow is the one main button and Glide's marks. Red is Stop. Never let color alone carry a meaning.
 - Nothing smaller than 13 px. Corners are 4 px on controls, 6 on cards and 8 on sheets.
 - Stop is a red square, always at the right end of the bar.

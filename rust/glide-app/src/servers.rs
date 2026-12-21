@@ -7,6 +7,8 @@
 //! - Strip all `*_API_KEY` / `OPENAI_*` / `GEMINI_*` / `ANTHROPIC_*` env vars from child processes.
 //! - `CREATE_NO_WINDOW` so child servers never flash console windows.
 
+use glide_core::lang::t;
+use glide_core::tf;
 use rand::RngCore;
 use serde::Deserialize;
 use std::net::TcpListener;
@@ -31,10 +33,10 @@ fn random_hex_16() -> String {
 
 fn free_loopback_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("Could not bind loopback port: {e}"))?;
+        .map_err(|e| tf!("Could not bind loopback port: {e}", "Kunde inte öppna en lokal port: {e}"))?;
     let port = listener
         .local_addr()
-        .map_err(|e| format!("Could not read loopback port: {e}"))?
+        .map_err(|e| tf!("Could not read loopback port: {e}", "Kunde inte läsa den lokala porten: {e}"))?
         .port();
     drop(listener);
     Ok(port)
@@ -160,7 +162,7 @@ impl WhisperManager {
         self.stop().await;
 
         let (main_bin, compat_bin, model, resolved_id) = Self::find_binaries(desired_id)
-            .ok_or_else(|| "Bundled local Whisper server or model not found.".to_string())?;
+            .ok_or_else(|| t("Bundled local Whisper server or model not found.", "Whisper eller dess modell följer inte med den här installationen.").to_string())?;
 
         // Try AVX2 primary binary first, fall back to compat binary if startup fails.
         let res = match self.spawn_whisper(&main_bin, &model).await {
@@ -168,7 +170,7 @@ impl WhisperManager {
             Err(first_err) => {
                 if let Some(compat) = compat_bin {
                     self.spawn_whisper(&compat, &model).await.map_err(|e2| {
-                        format!("Whisper failed ({first_err}); compat also failed ({e2})")
+                        tf!("Whisper failed ({first_err}); compat also failed ({e2})", "Whisper startade inte ({first_err}), inte heller reservversionen ({e2})")
                     })
                 } else {
                     Err(first_err)
@@ -210,7 +212,7 @@ impl WhisperManager {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Could not start whisper-server: {e}"))?;
+            .map_err(|e| tf!("Could not start whisper-server: {e}", "Kunde inte starta Whisper: {e}"))?;
 
         let health_url = format!("http://127.0.0.1:{port}{prefix}/health");
         let base_url = format!("http://127.0.0.1:{port}{prefix}");
@@ -220,7 +222,7 @@ impl WhisperManager {
         let mut ready = false;
         while tokio::time::Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("whisper-server exited early ({status})"));
+                return Err(tf!("whisper-server exited early ({status})", "Whisper avslutades direkt ({status})"));
             }
             if let Ok(resp) = self.http.get(&health_url).send().await {
                 if resp.status().is_success() {
@@ -233,7 +235,7 @@ impl WhisperManager {
 
         if !ready {
             let _ = child.kill().await;
-            return Err("whisper-server did not become ready in time.".to_string());
+            return Err(t("whisper-server did not become ready in time.", "Whisper blev inte klar i tid.").to_string());
         }
 
         self.child = Some(child);
@@ -274,16 +276,16 @@ impl WhisperManager {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| format!("Whisper request failed: {e}"))?;
+            .map_err(|e| tf!("Whisper request failed: {e}", "Whisper svarade inte: {e}"))?;
 
         if !resp.status().is_success() {
-            return Err(format!("Whisper returned HTTP {}", resp.status()));
+            return Err(tf!("Whisper returned HTTP {}", "Whisper svarade med HTTP {}", resp.status()));
         }
 
         let body: serde_json::Value = resp
             .json()
             .await
-            .map_err(|e| format!("Invalid Whisper JSON: {e}"))?;
+            .map_err(|e| tf!("Invalid Whisper JSON: {e}", "Whisper gav ett svar som inte gick att läsa: {e}"))?;
 
         let text = body
             .get("text")
@@ -314,12 +316,12 @@ pub async fn download_whisper_model(
     use std::sync::atomic::Ordering;
 
     let spec = crate::config::find_whisper_spec(model_id)
-        .ok_or_else(|| "Unknown Whisper model.".to_string())?;
+        .ok_or_else(|| t("Unknown Whisper model.", "Okänd Whisper-modell.").to_string())?;
     if spec.bundled {
-        return Err("Base model is already built in.".to_string());
+        return Err(t("Base model is already built in.", "Modellen Base följer redan med.").to_string());
     }
     if !spec.download_url.starts_with("https://huggingface.co/") {
-        return Err("Refused non-Hugging Face download URL.".to_string());
+        return Err(t("Refused non-Hugging Face download URL.", "Adressen hör inte till Hugging Face, så inget laddades ner.").to_string());
     }
 
     let dest = crate::config::AppConfig::downloaded_whisper_path(spec);
@@ -331,19 +333,19 @@ pub async fn download_whisper_model(
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(20))
         .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+        .map_err(|e| tf!("HTTP client error: {e}", "Nätverksfel: {e}"))?;
 
     let resp = client
         .get(spec.download_url)
         .send()
         .await
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .map_err(|e| tf!("Download failed: {e}", "Nedladdningen misslyckades: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("Download returned HTTP {}", resp.status()));
+        return Err(tf!("Download returned HTTP {}", "Nedladdningen svarade med HTTP {}", resp.status()));
     }
 
     let file = std::fs::File::create(&part)
-        .map_err(|e| format!("Could not create temp model file: {e}"))?;
+        .map_err(|e| tf!("Could not create temp model file: {e}", "Kunde inte skapa filen: {e}"))?;
     let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
 
     let mut downloaded: u64 = 0;
@@ -355,26 +357,26 @@ pub async fn download_whisper_model(
         if cancel.load(Ordering::SeqCst) {
             drop(writer);
             let _ = std::fs::remove_file(&part);
-            return Err("Download cancelled.".to_string());
+            return Err(t("Download cancelled.", "Nedladdningen avbröts.").to_string());
         }
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(e) => {
                 drop(writer);
                 let _ = std::fs::remove_file(&part);
-                return Err(format!("Download interrupted: {e}"));
+                return Err(tf!("Download interrupted: {e}", "Nedladdningen bröts: {e}"));
             }
         };
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > spec.expected_bytes {
             drop(writer);
             let _ = std::fs::remove_file(&part);
-            return Err("Downloaded file exceeded expected size; discarded.".to_string());
+            return Err(t("Downloaded file exceeded expected size; discarded.", "Filen var större än den ska vara och togs bort.").to_string());
         }
         if let Err(e) = writer.write_all(&chunk) {
             drop(writer);
             let _ = std::fs::remove_file(&part);
-            return Err(format!("Disk write failed: {e}"));
+            return Err(tf!("Disk write failed: {e}", "Kunde inte skriva till disken: {e}"));
         }
         if downloaded.saturating_sub(last_reported) >= 512 * 1024 || downloaded == spec.expected_bytes {
             last_reported = downloaded;
@@ -385,13 +387,13 @@ pub async fn download_whisper_model(
     if let Err(e) = writer.flush() {
         drop(writer);
         let _ = std::fs::remove_file(&part);
-        return Err(format!("Disk flush failed: {e}"));
+        return Err(tf!("Disk flush failed: {e}", "Kunde inte skriva klart till disken: {e}"));
     }
     drop(writer);
 
     if downloaded != spec.expected_bytes {
         let _ = std::fs::remove_file(&part);
-        return Err("Incomplete download; discarded partial file.".to_string());
+        return Err(t("Incomplete download; discarded partial file.", "Nedladdningen blev inte klar, så filen togs bort.").to_string());
     }
 
     // Verify exact SHA-256 digest on a blocking thread before promoting `.part` -> `.bin`
@@ -400,19 +402,19 @@ pub async fn download_whisper_model(
         glide_core::input_guard::hash_file(&part_str, "sha256", "hex")
     })
     .await
-    .map_err(|e| format!("Hash task failed: {e}"))?
-    .map_err(|e| format!("SHA-256 verification failed: {e}"))?;
+    .map_err(|e| tf!("Hash task failed: {e}", "Filen kunde inte kontrolleras: {e}"))?
+    .map_err(|e| tf!("SHA-256 verification failed: {e}", "Filen kunde inte kontrolleras: {e}"))?;
 
     if !hash_hex.eq_ignore_ascii_case(spec.sha256) {
         let _ = std::fs::remove_file(&part);
-        return Err("SHA-256 mismatch — downloaded file was deleted for safety.".to_string());
+        return Err(t("SHA-256 mismatch — downloaded file was deleted for safety.", "Filen stämmer inte med originalet och togs bort för säkerhets skull.").to_string());
     }
 
     if dest.exists() {
         let _ = std::fs::remove_file(&dest);
     }
     std::fs::rename(&part, &dest)
-        .map_err(|e| format!("Could not save verified model file: {e}"))?;
+        .map_err(|e| tf!("Could not save verified model file: {e}", "Kunde inte spara modellen: {e}"))?;
 
     Ok(dest)
 }
@@ -501,9 +503,9 @@ struct RawUiaFollowReply {
 /// Read the helper's answer to question `id`, and nothing else.
 fn read_reply(line: &str, id: u64) -> Result<RawUiaFollowReply, String> {
     let reply: RawUiaFollowReply =
-        serde_json::from_str(line.trim()).map_err(|e| format!("UIA JSON parse error: {e}"))?;
+        serde_json::from_str(line.trim()).map_err(|e| tf!("UIA JSON parse error: {e}", "Knappläsaren gav ett svar som inte gick att läsa: {e}"))?;
     if reply.id != Some(id) {
-        return Err("UIA helper answered another question.".to_string());
+        return Err(t("UIA helper answered another question.", "Knappläsaren svarade på en annan fråga.").to_string());
     }
     Ok(reply)
 }
@@ -544,7 +546,7 @@ impl UiaClient {
         self.stop().await;
 
         let bin = Self::find_binary()
-            .ok_or_else(|| "glide-uia.exe helper not found.".to_string())?;
+            .ok_or_else(|| t("glide-uia.exe helper not found.", "glide-uia.exe saknas i installationen.").to_string())?;
 
         let mut cmd = Command::new(bin);
         cmd.stdin(Stdio::piped())
@@ -557,7 +559,7 @@ impl UiaClient {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Could not start glide-uia.exe: {e}"))?;
+            .map_err(|e| tf!("Could not start glide-uia.exe: {e}", "Kunde inte starta glide-uia.exe: {e}"))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().map(BufReader::new);
         self.child = Some(child);
@@ -582,22 +584,22 @@ impl UiaClient {
 
     async fn ask(&mut self, payload: &serde_json::Value, id: u64) -> Result<RawUiaFollowReply, String> {
         let (Some(stdin), Some(reader)) = (&mut self.stdin, &mut self.stdout) else {
-            return Err("UIA helper isn’t running.".to_string());
+            return Err(t("UIA helper isn’t running.", "Knappläsaren är inte igång.").to_string());
         };
         let line = format!("{payload}\n");
         stdin
             .write_all(line.as_bytes())
             .await
-            .map_err(|e| format!("UIA write failed: {e}"))?;
-        stdin.flush().await.map_err(|e| format!("UIA flush failed: {e}"))?;
+            .map_err(|e| tf!("UIA write failed: {e}", "Knappläsaren tog inte emot frågan: {e}"))?;
+        stdin.flush().await.map_err(|e| tf!("UIA flush failed: {e}", "Knappläsaren tog inte emot frågan: {e}"))?;
         let mut out = String::new();
         // The helper itself may use 3 seconds to list the controls of a large page.
         let n = tokio::time::timeout(std::time::Duration::from_secs(4), reader.read_line(&mut out))
             .await
-            .map_err(|_| "UIA helper timed out.".to_string())?
-            .map_err(|e| format!("UIA read failed: {e}"))?;
+            .map_err(|_| t("UIA helper timed out.", "Knappläsaren svarade inte i tid.").to_string())?
+            .map_err(|e| tf!("UIA read failed: {e}", "Knappläsaren svarade inte: {e}"))?;
         if n == 0 {
-            return Err("UIA helper closed stream.".to_string());
+            return Err(t("UIA helper closed stream.", "Knappläsaren avslutades.").to_string());
         }
         read_reply(&out, id)
     }

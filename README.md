@@ -12,6 +12,8 @@
 - **Full-Duplex Voice & Local Offline Speech:**
   - **Local Whisper (`whisper-server.exe`)** over loopback with random secret URL prefix and pure-Rust WASAPI (`cpal`) capture + energy VAD.
   - **Gemini Live API (WebSocket):** Real-time audio + 1 fps screen video with 5 ms anti-pop barge-in interruption.
+- **Hold to talk:** hold the global hotkey, say what you want and let go. A tap shows or hides Glide.
+- **English and Swedish:** the whole app follows Windows or the language you choose.
 - **Selectable AI Providers:** OpenRouter (default), Google Gemini, OpenAI or Claude, each with your own API key. The model lists only show models that can see the screen and control the computer.
 - **Transparent Click-Through Win32 Overlays:**
   - Numbered UI Automation controls (`"Visa nummer"` / `"Show numbers"` → `"Klicka 7"` / `"Click 7"`) powered by `glide-uia.exe` (pure-Rust COM `IUIAutomation`).

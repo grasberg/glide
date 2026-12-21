@@ -67,6 +67,9 @@ pub fn font_mono(size: f32) -> FontId {
 
 pub fn apply_theme(ctx: &egui::Context) {
     install_windows_fonts(ctx);
+    // Glide is always sea ink. Without this, egui uses its light colors when
+    // Windows is light, and what people type becomes unreadable.
+    ctx.set_theme(egui::Theme::Dark);
 
     let mut style = Style::default();
     let mut visuals = Visuals::dark();
@@ -75,7 +78,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.panel_fill = SURFACE_TOP;
     visuals.faint_bg_color = SURFACE_CARD;
     visuals.extreme_bg_color = WELL;
-    visuals.override_text_color = Some(TEXT);
+    // Not an override: that would make hints look like typed text.
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT);
 
     visuals.window_corner_radius = CornerRadius::same(RADIUS_SHEET);
     visuals.menu_corner_radius = CornerRadius::same(RADIUS_TILE);
@@ -549,8 +553,29 @@ pub fn stop_square_button(ui: &mut Ui, tooltip: &str) -> Response {
     resp.on_hover_text(tooltip)
 }
 
+/// A button is never narrower than its text, whatever the language.
+fn fit(ui: &Ui, label: &str, size: Vec2) -> Vec2 {
+    let text = ui.painter().layout_no_wrap(label.to_string(), font_semibold(14.5), TEXT);
+    vec2(size.x.max(text.size().x + 20.0), size.y)
+}
+
+/// One line of text that ends in … when it doesn't fit.
+pub fn text_line(painter: &Painter, pos: Pos2, align: Align2, text: &str, font: FontId, color: Color32, width: f32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping {
+        max_width: width.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        ..Default::default()
+    };
+    let galley = painter.layout_job(job);
+    let rect = align.anchor_size(pos, galley.size());
+    painter.galley(rect.min, galley, color);
+}
+
 /// Signal-yellow primary action button (`#f5c518` with `#0b2029` text, Rule 1).
 pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Response {
+    let size = fit(ui, label, size);
     let (rect, resp) = ui.allocate_exact_size(
         size,
         if enabled { Sense::click() } else { Sense::hover() },
@@ -577,6 +602,7 @@ pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Re
 
 /// Quiet secondary button (`#ffffff17`, hover `#ffffff2b`, fog-white text).
 pub fn quiet_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
+    let size = fit(ui, label, size);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = if resp.hovered() { FILL_HOVER } else { FILL };
     ui.painter()
@@ -654,12 +680,14 @@ pub fn settings_nav_row(
             font_semibold(14.5),
             TEXT,
         );
-        ui.painter().text(
+        text_line(
+            ui.painter(),
             Pos2::new(left_x, rect.top() + 30.0),
             Align2::LEFT_TOP,
             sub,
             font_regular(13.0),
             TEXT_2,
+            rect.right() - 36.0 - left_x,
         );
     } else {
         ui.painter().text(
@@ -717,12 +745,14 @@ pub fn settings_toggle_row(
             font_semibold(14.5),
             TEXT,
         );
-        ui.painter().text(
+        text_line(
+            ui.painter(),
             Pos2::new(left_x, rect.top() + 30.0),
             Align2::LEFT_TOP,
             sub,
             font_regular(13.0),
             TEXT_2,
+            rect.right() - 68.0 - left_x,
         );
     } else {
         ui.painter().text(
@@ -777,12 +807,15 @@ pub fn radio_choice_row(
         font_semibold(14.5),
         TEXT,
     );
-    ui.painter().text(
+    let badge_w = if badge.is_some() { 96.0 } else { 8.0 };
+    text_line(
+        ui.painter(),
         Pos2::new(tx, rect.top() + 28.0),
         Align2::LEFT_TOP,
         subtitle,
         font_regular(13.0),
         TEXT_2,
+        rect.right() - badge_w - tx,
     );
     if let Some(b) = badge {
         let pill = Rect::from_center_size(
@@ -813,7 +846,11 @@ pub fn segmented_row(ui: &mut Ui, title: &str, options: &[&str], active: usize) 
         TEXT,
     );
 
-    let seg_w = 192.0_f32;
+    let widest = options
+        .iter()
+        .map(|o| ui.painter().layout_no_wrap(o.to_string(), font_semibold(13.0), TEXT).size().x)
+        .fold(0.0_f32, f32::max);
+    let seg_w = ((widest + 10.0) * options.len() as f32 + 6.0).max(192.0);
     let seg_rect = Rect::from_min_size(
         Pos2::new(rect.right() - 16.0 - seg_w, rect.center().y - 15.0),
         vec2(seg_w, 30.0),

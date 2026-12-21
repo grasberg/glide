@@ -1,5 +1,6 @@
 // Part 13: Workflow learning command parser & workflow management prefix matching
 // (app/workflow-learning.js & app/workflows.js).
+use crate::lang::t;
 use crate::commands::without_command_prefix;
 use regex::Regex;
 use std::sync::OnceLock;
@@ -42,7 +43,12 @@ pub enum WorkflowCmd {
     Unclear(&'static str),
 }
 
-const HOW_TO: &str = "Try `save workflow find-text [\"find on page\",\"type {{query}}\"]`, `run workflow find-text with tickets`, `list workflows` or `delete workflow find-text`.";
+fn how_to() -> &'static str {
+    t(
+        "Try `save workflow find-text [\"find on page\",\"type {{query}}\"]`, `run workflow find-text with tickets`, `list workflows` or `delete workflow find-text`.",
+        "Prova `save workflow hitta-text [\"find on page\",\"skriv {{sökord}}\"]`, `run workflow hitta-text with biljetter`, `list workflows` eller `delete workflow hitta-text`.",
+    )
+}
 
 /// `Find Text.` and `find-text` are the same workflow.
 fn workflow_name(raw: &str) -> Option<String> {
@@ -60,17 +66,20 @@ fn workflow_name(raw: &str) -> Option<String> {
 }
 
 pub fn workflow_command(text: &str) -> WorkflowCmd {
-    const NAME: &str = "Use letters, numbers and hyphens for a workflow name, up to 48.";
+    let bad_name = t(
+        "Use letters, numbers and hyphens for a workflow name, up to 48.",
+        "Använd bokstäver, siffror och bindestreck i namnet, högst 48 tecken.",
+    );
     let line = without_command_prefix(text.trim());
     let line = line.trim();
     if let Some(cap) = wf_regexes().save.captures(line) {
         let Some(name) = workflow_name(&cap[1]) else {
-            return WorkflowCmd::Unclear(NAME);
+            return WorkflowCmd::Unclear(bad_name);
         };
         return match serde_json::from_str::<Vec<String>>(&cap[2]) {
             Ok(commands) if (1..=8).contains(&commands.len()) => WorkflowCmd::Save(name, commands),
-            Ok(_) => WorkflowCmd::Unclear("A workflow has 1 to 8 commands."),
-            Err(_) => WorkflowCmd::Unclear(HOW_TO),
+            Ok(_) => WorkflowCmd::Unclear(t("A workflow has 1 to 8 commands.", "Ett arbetsflöde har 1 till 8 kommandon.")),
+            Err(_) => WorkflowCmd::Unclear(how_to()),
         };
     }
     let mut words = line.splitn(3, char::is_whitespace);
@@ -81,7 +90,7 @@ pub fn workflow_command(text: &str) -> WorkflowCmd {
         "list" => WorkflowCmd::List,
         "delete" if !rest.is_empty() => match workflow_name(rest) {
             Some(name) => WorkflowCmd::Delete(name),
-            None => WorkflowCmd::Unclear(NAME),
+            None => WorkflowCmd::Unclear(bad_name),
         },
         "run" if !rest.is_empty() => {
             // Letters like İ change length in lower case, so look in the text itself.
@@ -95,10 +104,10 @@ pub fn workflow_command(text: &str) -> WorkflowCmd {
             };
             match workflow_name(name) {
                 Some(name) => WorkflowCmd::Run(name, value.filter(|v| !v.is_empty())),
-                None => WorkflowCmd::Unclear(NAME),
+                None => WorkflowCmd::Unclear(bad_name),
             }
         }
-        _ => WorkflowCmd::Unclear(HOW_TO),
+        _ => WorkflowCmd::Unclear(how_to()),
     }
 }
 

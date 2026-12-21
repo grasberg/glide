@@ -7,6 +7,8 @@
 //! - It takes no typed text. The app sends that to the main AI instead.
 //! - Google bills while the session is open, so Stop ends it on the server too.
 
+use glide_core::lang::t;
+use glide_core::tf;
 use crate::providers::{
     close_frame_message, gemini_desktop_tool_schema, live_close_message, read_live_steps, scrub_key,
     LiveClientInput, LiveServerEvent,
@@ -169,7 +171,7 @@ impl Session {
             Err(e) => return End::Closed(failed(&e)),
         };
         let Ok(mut key) = HeaderValue::from_str(&self.api_key) else {
-            return End::Closed("The saved Gemini key has characters a key can’t have.".into());
+            return End::Closed(t("The saved Gemini key has characters a key can’t have.", "Den sparade Gemini-nyckeln har tecken som en nyckel inte kan ha.").into());
         };
         key.set_sensitive(true);
         request.headers_mut().insert("x-goog-api-key", key);
@@ -241,7 +243,7 @@ impl Session {
                 _ = tick.tick() => {
                     if !ready {
                         if Instant::now() > answer_by {
-                            return End::Closed("Gemini Live didn’t answer. Try again.".into());
+                            return End::Closed(t("Gemini Live didn’t answer. Try again.", "Gemini Live svarade inte. Försök igen.").into());
                         }
                         continue;
                     }
@@ -283,7 +285,7 @@ impl Session {
                     let text = match message {
                         None => return End::Closed(live_close_message(None, "")),
                         Some(Err(e)) => {
-                            return End::Closed(scrub_key(&format!("Gemini Live error: {e}")));
+                            return End::Closed(scrub_key(&tf!("Gemini Live error: {e}", "Fel från Gemini Live: {e}")));
                         }
                         Some(Ok(WsMessage::Close(frame))) => {
                             return End::Closed(close_frame_message(frame));
@@ -347,7 +349,7 @@ impl Session {
                 return Next::Closed(live_close_message(None, ""));
             }
             "interaction.status_update" if v["status"] == "failed" => {
-                return Next::Closed(live_close_message(None, "the session failed."));
+                return Next::Closed(live_close_message(None, t("the session failed.", "sessionen misslyckades.")));
             }
             "error" => {
                 let msg = v["error"]["message"].as_str().unwrap_or_default();
@@ -396,10 +398,10 @@ impl Session {
 }
 
 fn failed(e: &WsError) -> String {
-    let mut msg = scrub_key(&format!("Gemini Live connection failed: {e}"));
+    let mut msg = scrub_key(&tf!("Gemini Live connection failed: {e}", "Kunde inte ansluta till Gemini Live: {e}"));
     if let WsError::Http(res) = e {
         if matches!(res.status().as_u16(), 400 | 401 | 403) {
-            msg.push_str(". Check your key in Settings → Voice.");
+            msg.push_str(t(". Check your key in Settings → Voice.", ". Kontrollera din nyckel i Inställningar → Röst."));
         }
     }
     msg

@@ -1,6 +1,8 @@
 //! Atomic configuration storage (`%APPDATA%\Glide\preferences.json`),
 //! Windows DPAPI encrypted API key management, and saved workflows.
 
+use glide_core::lang::t;
+use glide_core::tf;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -100,7 +102,7 @@ fn foreign_key_owner(provider: Provider, key: &str) -> Option<&'static str> {
         (None, "Vercel")
     } else if key.starts_with("sk-") && provider != Provider::OpenAi {
         // Several services use this prefix, but the others here have their own.
-        (None, "another service, such as OpenAI or DeepSeek")
+        (None, t("another service, such as OpenAI or DeepSeek", "en annan tjänst, till exempel OpenAI eller DeepSeek"))
     } else {
         return None;
     };
@@ -145,11 +147,11 @@ fn readable_settings(saved: serde_json::Value) -> AppConfig {
 fn keep_unread_copy(path: &std::path::Path) -> String {
     let copy = path.with_extension("unread.json");
     match fs::copy(path, &copy) {
-        Ok(_) => format!(
-            "Some of your settings couldn’t be read, so check Settings. The old file is saved as {}.",
+        Ok(_) => tf!(
+            "Some of your settings couldn’t be read, so check Settings. The old file is saved as {}.", "En del av dina inställningar gick inte att läsa, så kontrollera Inställningar. Den gamla filen är sparad som {}.",
             copy.file_name().unwrap_or_default().to_string_lossy()
         ),
-        Err(_) => "Your settings couldn’t be read, so check Settings.".to_string(),
+        Err(_) => t("Your settings couldn’t be read, so check Settings.", "Dina inställningar gick inte att läsa, så kontrollera Inställningar.").to_string(),
     }
 }
 
@@ -249,10 +251,10 @@ pub const GEMINI_LIVE_MODELS: [&str; 3] = [
 /// What Settings says about a live model. Empty for one someone typed in.
 pub fn gemini_live_model_note(model: &str) -> &'static str {
     match model {
-        "gemini-live-1" => "Recommended. Speaks Swedish, English and over 70 other languages.",
-        "gemini-4-live" => "The version before, for comparison. Also speaks over 70 languages.",
+        "gemini-live-1" => t("Recommended. Speaks Swedish, English and over 70 other languages.", "Rekommenderas. Pratar svenska, engelska och över 70 andra språk."),
+        "gemini-4-live" => t("The version before, for comparison. Also speaks over 70 languages.", "Föregångaren, om du vill jämföra. Pratar också över 70 språk."),
         "gemini-live-duplex-1" => {
-            "For talking, not for control: in our test it said it was working but never sent an action. Listens while it talks. Best in English. Google bills every minute the microphone is on, even in silence. It can’t take typed text, so that goes to your main AI. One picture of the screen a second at most."
+            t("For talking, not for control: in our test it said it was working but never sent an action. Listens while it talks. Best in English. Google bills every minute the microphone is on, even in silence. It can’t take typed text, so that goes to your main AI. One picture of the screen a second at most.", "För samtal, inte för att styra: i vårt test sa den att den arbetade men gjorde aldrig något. Lyssnar medan den pratar. Bäst på engelska. Google tar betalt för varje minut mikrofonen är på, även när det är tyst. Den kan inte ta emot skriven text, så den går till din huvud-AI. Högst en skärmbild i sekunden.")
         }
         _ => "",
     }
@@ -386,7 +388,8 @@ pub struct WhisperModelSpec {
     pub filename: &'static str,
     pub label: &'static str,
     pub size_label: &'static str,
-    pub detail: &'static str,
+    /// In English and Swedish.
+    pub detail: (&'static str, &'static str),
     pub expected_bytes: u64,
     pub sha256: &'static str,
     pub bundled: bool,
@@ -399,7 +402,7 @@ pub const WHISPER_MODELS: [WhisperModelSpec; 6] = [
         filename: "ggml-base-q5_1.bin",
         label: "Base (q5_1)",
         size_label: "57 MB",
-        detail: "Built-in · Fastest on CPU",
+        detail: ("Built-in · Fastest on CPU", "Följer med · Snabbast"),
         expected_bytes: 59_707_625,
         sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
         bundled: true,
@@ -410,7 +413,7 @@ pub const WHISPER_MODELS: [WhisperModelSpec; 6] = [
         filename: "ggml-small-q5_1.bin",
         label: "Small (q5_1)",
         size_label: "181 MB",
-        detail: "Suggested · Much better Swedish, still fast",
+        detail: ("Suggested · Much better Swedish, still fast", "Förslag · Mycket bättre svenska, ändå snabb"),
         expected_bytes: 190_085_487,
         sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
         bundled: false,
@@ -421,7 +424,7 @@ pub const WHISPER_MODELS: [WhisperModelSpec; 6] = [
         filename: "ggml-small-q8_0.bin",
         label: "Small (q8_0)",
         size_label: "252 MB",
-        detail: "Higher precision Small",
+        detail: ("Higher precision Small", "Small med högre precision"),
         expected_bytes: 264_464_607,
         sha256: "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f",
         bundled: false,
@@ -432,7 +435,7 @@ pub const WHISPER_MODELS: [WhisperModelSpec; 6] = [
         filename: "ggml-medium-q5_0.bin",
         label: "Medium (q5_0)",
         size_label: "514 MB",
-        detail: "Very accurate · Slower on CPU",
+        detail: ("Very accurate · Slower on CPU", "Mycket träffsäker · Långsammare"),
         expected_bytes: 539_212_467,
         sha256: "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f",
         bundled: false,
@@ -443,7 +446,7 @@ pub const WHISPER_MODELS: [WhisperModelSpec; 6] = [
         filename: "ggml-large-v3-turbo-q5_0.bin",
         label: "Large-v3-Turbo (q5_0)",
         size_label: "547 MB",
-        detail: "Best accuracy for size & speed",
+        detail: ("Best accuracy for size & speed", "Bäst för sin storlek och fart"),
         expected_bytes: 574_041_195,
         sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
         bundled: false,
@@ -454,7 +457,7 @@ pub const WHISPER_MODELS: [WhisperModelSpec; 6] = [
         filename: "ggml-large-v3-turbo-q8_0.bin",
         label: "Large-v3-Turbo (q8_0)",
         size_label: "834 MB",
-        detail: "Near-full precision · Largest download",
+        detail: ("Near-full precision · Largest download", "Nästan full precision · Störst"),
         expected_bytes: 874_188_075,
         sha256: "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
         bundled: false,
@@ -500,6 +503,15 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// The language of everything Glide shows. Auto follows Windows.
+    pub fn shows_swedish(&self) -> bool {
+        match self.language {
+            Language::Sv => true,
+            Language::En => false,
+            Language::Auto => glide_core::system::windows_in_swedish(),
+        }
+    }
+
     pub fn data_dir() -> PathBuf {
         if let Ok(appdata) = std::env::var("APPDATA") {
             let p = PathBuf::from(appdata).join("Glide");
@@ -543,13 +555,13 @@ impl AppConfig {
     }
 
     pub fn delete_whisper_model(id: &str) -> Result<(), String> {
-        let spec = find_whisper_spec(id).ok_or_else(|| "Unknown Whisper model.".to_string())?;
+        let spec = find_whisper_spec(id).ok_or_else(|| t("Unknown Whisper model.", "Okänd Whisper-modell.").to_string())?;
         if spec.bundled {
-            return Err("Built-in Base model cannot be deleted.".to_string());
+            return Err(t("Built-in Base model cannot be deleted.", "Den inbyggda modellen Base kan inte tas bort.").to_string());
         }
         let p = Self::downloaded_whisper_path(spec);
         if p.exists() {
-            fs::remove_file(&p).map_err(|e| format!("Could not delete model: {e}"))?;
+            fs::remove_file(&p).map_err(|e| tf!("Could not delete model: {e}", "Modellen kunde inte tas bort: {e}"))?;
         }
         let part = p.with_extension("bin.part");
         if part.exists() {
@@ -641,16 +653,16 @@ impl AppConfig {
 
     pub fn save_to(&self, path: &PathBuf) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Could not create config dir: {e}"))?;
+            fs::create_dir_all(parent).map_err(|e| tf!("Could not create config dir: {e}", "Mappen för inställningar kunde inte skapas: {e}"))?;
         }
         let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Could not serialize config: {e}"))?;
+            .map_err(|e| tf!("Could not serialize config: {e}", "Inställningarna kunde inte skrivas om: {e}"))?;
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json.as_bytes()).map_err(|e| format!("Could not write config: {e}"))?;
+        fs::write(&tmp, json.as_bytes()).map_err(|e| tf!("Could not write config: {e}", "Inställningarna kunde inte skrivas: {e}"))?;
         // Windows rename fails if target exists in some older layers; remove first if rename fails.
         if fs::rename(&tmp, path).is_err() {
             let _ = fs::remove_file(path);
-            fs::rename(&tmp, path).map_err(|e| format!("Could not commit config: {e}"))?;
+            fs::rename(&tmp, path).map_err(|e| tf!("Could not commit config: {e}", "Inställningarna kunde inte sparas: {e}"))?;
         }
         Ok(())
     }
@@ -673,25 +685,25 @@ impl AppConfig {
     /// What to tell someone when `api_key` has nothing to use.
     pub fn missing_key_message(&self, provider: Provider, place: &str) -> String {
         match self.saved_foreign_owner(provider) {
-            Some(owner) => format!(
-                "The key saved for {} is from {owner}. Paste a {} key in {place}.",
+            Some(owner) => tf!(
+                "The key saved for {} is from {owner}. Paste a {} key in {place}.", "Nyckeln som är sparad för {} är från {owner}. Klistra in en nyckel för {} i {place}.",
                 provider.label(),
                 provider.label()
             ),
-            None => format!("Add your {} API key in {place} first.", provider.label()),
+            None => tf!("Add your {} API key in {place} first.", "Lägg till din API-nyckel för {} i {place} först.", provider.label()),
         }
     }
 
     pub fn api_key_status(&self, provider: Provider) -> String {
         if self.api_key(provider).is_none() && self.saved_foreign_owner(provider).is_some() {
-            return "Wrong key".to_string();
+            return t("Wrong key", "Fel nyckel").to_string();
         }
         if let Some(cipher) = self.encrypted_keys.get(provider.id()) {
             #[cfg(windows)]
             if glide_core::system::dpapi_decrypt(cipher)
                 .is_ok_and(|p| !p.trim().is_empty())
             {
-                return "Saved (encrypted)".to_string();
+                return t("Saved (encrypted)", "Sparad (krypterad)").to_string();
             }
             #[cfg(not(windows))]
             if !cipher.trim().is_empty() {
@@ -700,9 +712,9 @@ impl AppConfig {
         }
         let env_name = provider.env_key_name();
         if std::env::var(env_name).is_ok_and(|v| !v.trim().is_empty()) {
-            return format!("From env {env_name}");
+            return tf!("From env {env_name}", "Från miljövariabeln {env_name}");
         }
-        format!("Missing ({env_name})")
+        tf!("Missing ({env_name})", "Saknas ({env_name})")
     }
 
     /// Resolve API key for a provider: encrypted DPAPI store first, then environment variable.
@@ -729,15 +741,15 @@ impl AppConfig {
             return Ok(());
         }
         if let Some(owner) = foreign_key_owner(provider, trimmed) {
-            return Err(format!(
-                "Not saved. This key is from {owner}, not {}.",
+            return Err(tf!(
+                "Not saved. This key is from {owner}, not {}.", "Inte sparad. Nyckeln är från {owner}, inte {}.",
                 provider.label()
             ));
         }
         #[cfg(windows)]
         {
             let cipher = glide_core::system::dpapi_encrypt(trimmed)
-                .map_err(|e| format!("DPAPI encrypt failed: {e}"))?;
+                .map_err(|e| tf!("DPAPI encrypt failed: {e}", "Nyckeln kunde inte krypteras: {e}"))?;
             self.encrypted_keys.insert(provider.id().to_string(), cipher);
             Ok(())
         }
