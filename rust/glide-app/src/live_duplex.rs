@@ -8,13 +8,12 @@
 //! - Google bills while the session is open, so Stop ends it on the server too.
 
 use crate::providers::{
-    close_frame_message, gemini_desktop_tool_schema, live_close_message, scrub_key,
+    close_frame_message, gemini_desktop_tool_schema, live_close_message, read_live_steps, scrub_key,
     LiveClientInput, LiveServerEvent,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use glide_core::validate::Step;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -377,15 +376,7 @@ impl Session {
                     .remove(v["transcript_id"].as_str().unwrap_or_default());
             }
             "function_call" if v["name"] == "desktop" => {
-                let steps = v["arguments"]["steps"]
-                    .as_array()
-                    .map(|steps| {
-                        steps
-                            .iter()
-                            .filter_map(|s| serde_json::from_value::<Step>(s.clone()).ok())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let steps = read_live_steps(&v["arguments"]);
                 let id = v["call_id"].as_str().unwrap_or("call").to_string();
                 out(LiveServerEvent::ToolCall { id, steps });
             }
@@ -628,12 +619,37 @@ mod tests {
         let LiveServerEvent::ToolCall { id, steps } = next(&mut rx).await else {
             panic!("expected ToolCall");
         };
+        let steps = steps.unwrap();
         assert_eq!((id.as_str(), steps.len(), steps[0].action.as_str()), ("c1", 1, "press"));
         tx.send(LiveClientInput::ToolResponse { id, result: "Done".into() }).unwrap();
         let result = receive_type(&mut ws, "function_result").await;
         assert_eq!(result["call_id"], "c1");
         assert_eq!(result["name"], "desktop");
         assert_eq!(result["result"]["result"], "Done");
+    }
+
+    #[tokio::test]
+    async fn a_call_with_an_unreadable_step_never_acts() {
+        let (google, url) = Google::start().await;
+        let (_tx, mut rx) = client(url);
+        let (mut ws, _) = google.accept().await;
+        say(&mut ws, json!({"event_type": "interaction.created", "interaction_id": "i1"})).await;
+        assert!(matches!(next(&mut rx).await, LiveServerEvent::Ready));
+        let good = json!({"action": "press", "text": "enter", "effect": "none"});
+        for args in [
+            json!({"steps": [good, {"text": "no action"}]}),
+            json!({"steps": [good, {"action": "click", "x": "500", "y": 5}]}),
+            json!({"steps": []}),
+            json!([]),
+        ] {
+            say(&mut ws, json!({"event_type": "function_call", "call_id": "c1", "name": "desktop",
+                "arguments": args})).await;
+            let LiveServerEvent::ToolCall { id, steps } = next(&mut rx).await else {
+                panic!("expected ToolCall");
+            };
+            assert_eq!(id, "c1");
+            assert!(steps.as_ref().is_err_and(|why| why.contains("none of them ran")), "{args}: {steps:?}");
+        }
     }
 
     #[tokio::test]

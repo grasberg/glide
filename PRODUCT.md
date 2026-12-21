@@ -144,7 +144,7 @@ Places on the screen are thousandths of its width and height. Claude points bett
 | Rule | What must stay true |
 | --- | --- |
 | **RUN-1** | Built-in commands, numbers and workflows are recognized before any AI is asked. They never need one. |
-| **RUN-2** | An AI can ask for 1 to 8 steps at a time. All of them are checked before the first one runs. If one is wrong, none of them run. Each step must say what it does, even if it has no lasting effect. An unknown or missing effect stops the whole group. |
+| **RUN-2** | An AI can ask for 1 to 8 steps at a time. All of them are checked before the first one runs. If one is wrong or can’t be read, or the reply ends early, none of them run. Each step must say what it does, even if it has no lasting effect. An unknown or missing effect stops the whole group. |
 | **RUN-3** | Only one task controls the desktop at a time. |
 | **RUN-4** | What’s on the screen, and what an AI says, is never treated as an instruction from you. |
 | **RUN-5** | Glide pauses after 20 rounds with the AI, so it can’t go on forever. |

@@ -10,6 +10,7 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use glide_core::sse::SseState;
 use glide_core::validate::Step;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -376,7 +377,7 @@ async fn read_openai_responses(
             match v["type"].as_str().unwrap_or_default() {
                 "response.output_text.delta" => on_delta(v["delta"].as_str().unwrap_or_default()),
                 // Actions count only from a reply that finished.
-                "response.completed" => return Ok(openai_responses_output(&v["response"])),
+                "response.completed" => return openai_responses_output(&v["response"]),
                 "response.incomplete" => return Err(EARLY.to_string()),
                 "response.failed" => {
                     let detail = v["response"]["error"]["message"].as_str().unwrap_or(EARLY);
@@ -425,7 +426,7 @@ fn openai_responses_body(model: &str, system_prompt: &str, history: &[ChatMessag
     body
 }
 
-fn openai_responses_output(response: &Value) -> AgentTurnOutput {
+fn openai_responses_output(response: &Value) -> Result<AgentTurnOutput, String> {
     let (mut text, mut steps) = (String::new(), Vec::new());
     for item in response["output"].as_array().into_iter().flatten() {
         match item["type"].as_str().unwrap_or_default() {
@@ -435,12 +436,12 @@ fn openai_responses_output(response: &Value) -> AgentTurnOutput {
                 }
             }
             "function_call" if item["name"] == "desktop" => {
-                steps.extend(parse_steps_from_args(item["arguments"].as_str().unwrap_or_default()));
+                steps.extend(parse_steps_from_args(&item["arguments"], Provider::OpenAi)?);
             }
             _ => {}
         }
     }
-    AgentTurnOutput { text, steps }
+    Ok(AgentTurnOutput { text, steps })
 }
 
 /// Claude's own API. The picture comes before the question, and places on it are in pixels.
@@ -494,7 +495,6 @@ async fn read_claude(
     on_delta: &mut impl FnMut(&str),
 ) -> Result<AgentTurnOutput, String> {
     const EARLY: &str = "Claude’s reply ended early. Try again.";
-    const UNCLEAR: &str = "Claude sent actions Glide couldn’t read, so nothing was done. Try again.";
     let (mut text, mut input) = (String::new(), String::new());
     let (mut stop, mut in_tool) = (Value::Null, false);
     let mut sse = SseState::new();
@@ -528,12 +528,7 @@ async fn read_claude(
                     return match stop["stop_reason"].as_str().unwrap_or_default() {
                         "end_turn" | "stop_sequence" => Ok(AgentTurnOutput { text, steps: Vec::new() }),
                         "tool_use" => {
-                            let mut v: Value = serde_json::from_str(&input).map_err(|_| UNCLEAR)?;
-                            let mut steps: Vec<Step> =
-                                serde_json::from_value(v["steps"].take()).map_err(|_| UNCLEAR)?;
-                            if steps.is_empty() {
-                                return Err(UNCLEAR.to_string());
-                            }
+                            let mut steps = parse_steps_from_args(&input.into(), Provider::Claude)?;
                             steps.iter_mut().for_each(|s| grid.read(s));
                             Ok(AgentTurnOutput { text, steps })
                         }
@@ -549,6 +544,59 @@ async fn read_claude(
         }
     }
     Err(EARLY.to_string())
+}
+
+/// One call to a tool, put together from the parts of a streamed reply.
+#[derive(Default)]
+struct ChatCall {
+    index: u64,
+    id: String,
+    name: String,
+    args: String,
+}
+
+/// Add a part to its call. The number says which call it belongs to, but some
+/// models number every call 0, so a new id starts a new call too.
+fn add_call_part(calls: &mut Vec<ChatCall>, part: &Value) {
+    let index = part["index"].as_u64().unwrap_or(0);
+    let id = part["id"].as_str().unwrap_or_default();
+    let found = calls
+        .iter()
+        .rposition(|c| c.index == index && (id.is_empty() || c.id.is_empty() || c.id == id));
+    let at = found.unwrap_or_else(|| {
+        calls.push(ChatCall { index, ..Default::default() });
+        calls.len() - 1
+    });
+    let call = &mut calls[at];
+    if call.id.is_empty() {
+        call.id = id.to_string();
+    }
+    // The name comes whole, and some models repeat it in every part.
+    if let Some(name) = part["function"]["name"].as_str().filter(|n| !n.is_empty()) {
+        call.name = name.to_string();
+    }
+    call.args.push_str(part["function"]["arguments"].as_str().unwrap_or_default());
+}
+
+/// Actions, and words, count only from a reply that finished.
+fn chat_output(text: String, calls: Vec<ChatCall>, finish: &str) -> Result<AgentTurnOutput, String> {
+    if !matches!(finish, "stop" | "tool_calls") {
+        return Err("OpenRouter’s reply ended early. Try again.".to_string());
+    }
+    let mut steps = Vec::new();
+    // Glide offers one tool, so a call without a name is for that one.
+    for c in calls.into_iter().filter(|c| c.name.is_empty() || c.name == "desktop") {
+        steps.extend(parse_steps_from_args(&c.args.into(), Provider::OpenRouter)?);
+    }
+    Ok(AgentTurnOutput { text, steps })
+}
+
+/// OpenRouter can report trouble inside a reply that started well.
+fn chat_error(v: &Value) -> Result<(), String> {
+    match &v["error"] {
+        Value::Null => Ok(()),
+        e => Err(format!("OpenRouter error: {}", e["message"].as_str().unwrap_or("the model stopped answering"))),
+    }
 }
 
 async fn read_chat(
@@ -568,29 +616,25 @@ async fn read_chat(
             .json()
             .await
             .map_err(|e| format!("Invalid JSON response: {e}"))?;
-        let msg = &v["choices"][0]["message"];
-        let text = msg["content"].as_str().unwrap_or("").to_string();
+        chat_error(&v)?;
+        let choice = &v["choices"][0];
+        let text = choice["message"]["content"].as_str().unwrap_or("").to_string();
         if !text.is_empty() {
             on_delta(&text);
         }
-        let mut steps = Vec::new();
-        if let Some(calls) = msg["tool_calls"].as_array() {
-            for c in calls {
-                if c["function"]["name"].as_str() == Some("desktop") {
-                    if let Some(args_str) = c["function"]["arguments"].as_str() {
-                        steps.extend(parse_steps_from_args(args_str));
-                    }
-                }
-            }
+        let mut calls = Vec::new();
+        for c in choice["message"]["tool_calls"].as_array().into_iter().flatten() {
+            let part = |name: &str| c["function"][name].as_str().unwrap_or_default().to_string();
+            calls.push(ChatCall { name: part("name"), args: part("arguments"), ..Default::default() });
         }
-        return Ok(AgentTurnOutput { text, steps });
+        return chat_output(text, calls, choice["finish_reason"].as_str().unwrap_or_default());
     }
 
     // Streaming SSE decoded via our pure-Rust byte-level `SseState`!
     let mut sse = SseState::new();
     let mut text = String::new();
-    let mut tool_args = String::new();
-    let mut is_desktop_tool = false;
+    let mut calls = Vec::new();
+    let mut finish = String::new();
 
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
@@ -604,38 +648,26 @@ async fn read_chat(
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
-            let delta = &v["choices"][0]["delta"];
-            if let Some(piece) = delta["content"].as_str() {
+            chat_error(&v)?;
+            let choice = &v["choices"][0];
+            if let Some(piece) = choice["delta"]["content"].as_str() {
                 if !piece.is_empty() {
                     text.push_str(piece);
                     on_delta(piece);
                 }
             }
-            if let Some(tcs) = delta["tool_calls"].as_array() {
-                for tc in tcs {
-                    if let Some(name) = tc["function"]["name"].as_str() {
-                        if name == "desktop" {
-                            is_desktop_tool = true;
-                        }
-                    }
-                    if let Some(arg_chunk) = tc["function"]["arguments"].as_str() {
-                        tool_args.push_str(arg_chunk);
-                    }
-                }
+            for part in choice["delta"]["tool_calls"].as_array().into_iter().flatten() {
+                add_call_part(&mut calls, part);
+            }
+            if let Some(why) = choice["finish_reason"].as_str() {
+                finish = why.to_string();
             }
         }
         if done {
             break;
         }
     }
-
-    let steps = if is_desktop_tool || !tool_args.is_empty() {
-        parse_steps_from_args(&tool_args)
-    } else {
-        Vec::new()
-    };
-
-    Ok(AgentTurnOutput { text, steps })
+    chat_output(text, calls, &finish)
 }
 
 fn gemini_body(model: &str, system_prompt: &str, history: &[ChatMessage]) -> Value {
@@ -693,13 +725,7 @@ async fn read_gemini(
             }
             if let Some(fc) = p.get("functionCall") {
                 if fc["name"].as_str() == Some("desktop") {
-                    if let Some(arr) = fc["args"]["steps"].as_array() {
-                        for item in arr {
-                            if let Ok(step) = serde_json::from_value::<Step>(item.clone()) {
-                                steps.push(step);
-                            }
-                        }
-                    }
+                    steps.extend(read_steps(&fc["args"]).ok_or_else(|| unclear(Provider::Gemini))?);
                 }
             }
         }
@@ -731,16 +757,28 @@ fn chat_body(model: &str, system_prompt: &str, history: &[ChatMessage], grid: Gr
     })
 }
 
-fn parse_steps_from_args(args_str: &str) -> Vec<Step> {
-    let Ok(v) = serde_json::from_str::<Value>(args_str) else {
-        return Vec::new();
-    };
-    let Some(arr) = v.get("steps").and_then(|s| s.as_array()) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| serde_json::from_value::<Step>(item.clone()).ok())
-        .collect()
+/// Every step in a call to `desktop`, or nothing when any of them can’t be read.
+/// Leaving one out would run only part of the group. See RUN-2 in PRODUCT.md.
+fn read_steps(args: &Value) -> Option<Vec<Step>> {
+    let steps = Vec::<Step>::deserialize(args.get("steps")?).ok()?;
+    (!steps.is_empty()).then_some(steps)
+}
+
+/// The same for the AIs that send the arguments as JSON inside a text.
+fn parse_steps_from_args(args: &Value, provider: Provider) -> Result<Vec<Step>, String> {
+    args.as_str()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .and_then(|args| read_steps(&args))
+        .ok_or_else(|| unclear(provider))
+}
+
+fn unclear(provider: Provider) -> String {
+    format!("{} sent actions Glide couldn’t read, so nothing was done. Try again.", provider.label())
+}
+
+/// For Gemini Live, where the model gets the reason as its answer.
+pub(crate) fn read_live_steps(args: &Value) -> Result<Vec<Step>, String> {
+    read_steps(args).ok_or_else(|| "Some of the actions couldn’t be read, so none of them ran.".to_string())
 }
 
 fn extract_error_message(body: &str) -> String {
@@ -904,7 +942,8 @@ pub enum LiveServerEvent {
     InputTranscript(String),
     TextDelta(String),
     Interrupted,
-    ToolCall { id: String, steps: Vec<Step> },
+    /// The steps, or why they couldn’t be read. Google waits for an answer either way.
+    ToolCall { id: String, steps: Result<Vec<Step>, String> },
     Closed(String),
 }
 
@@ -1129,14 +1168,7 @@ fn handle_live_json(txt: &str, tx_out: &mpsc::UnboundedSender<LiveServerEvent>) 
         for c in calls {
             if c["name"].as_str() == Some("desktop") {
                 let id = c["id"].as_str().unwrap_or("call").to_string();
-                let steps = c["args"]["steps"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|i| serde_json::from_value::<Step>(i.clone()).ok())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let steps = read_live_steps(&c["args"]);
                 let _ = tx_out.send(LiveServerEvent::ToolCall { id, steps });
             }
         }
@@ -1367,6 +1399,31 @@ mod live_tests {
     }
 
     #[test]
+    fn a_live_call_with_an_unreadable_step_never_acts() {
+        let good = json!({"action": "press", "text": "enter", "effect": "none"});
+        for (args, readable) in [
+            (json!({"steps": [good]}), true),
+            (json!({"steps": [good, {"text": "no action"}]}), false),
+            (json!({"steps": [good, {"action": "click", "x": "500", "y": 5}]}), false),
+            (json!({"steps": []}), false),
+            (json!({}), false),
+            (json!([]), false),
+        ] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let call = json!({"toolCall": {"functionCalls": [{"id": "c1", "name": "desktop", "args": args}]}});
+            handle_live_json(&call.to_string(), &tx);
+            let Ok(LiveServerEvent::ToolCall { id, steps }) = rx.try_recv() else {
+                panic!("expected ToolCall");
+            };
+            assert_eq!(id, "c1");
+            match steps {
+                Ok(steps) => assert!(readable && steps.len() == 1, "{args}: {steps:?}"),
+                Err(why) => assert!(!readable && why.contains("none of them ran"), "{args}: {why}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_long_close_reason_is_cut() {
         let msg = live_close_message(Some(1007), &"x".repeat(1000));
         assert!(msg.chars().count() < 340);
@@ -1482,6 +1539,178 @@ mod main_ai_tests {
         }
     }
 
+    /// Arguments where something can’t be read. A good step comes first, so a
+    /// group that ran partly would show.
+    const UNCLEAR_ARGS: [&str; 7] = [
+        r#"{"steps":[{"action":"press","text":"enter","effect":"none"},{"text":"no action"}]}"#,
+        r#"{"steps":[{"action":"press","text":"enter","effect":"none"},{"action":"click","x":"500","y":5}]}"#,
+        r#"{"steps":[{"action":"press","text":"enter","effect":"none"}"#,
+        r#"{"steps":[]}"#,
+        "{}",
+        "[]",
+        "",
+    ];
+
+    async fn reply_from(cfg: &AppConfig, kind: &str, body: String) -> Result<AgentTurnOutput, String> {
+        let (base, _server) = service(vec![(200, kind, body)]).await;
+        call_provider_at(&reqwest::Client::new(), cfg, &base, "", &[ask("x")], |_| {}).await
+    }
+
+    fn with_provider(provider: Provider) -> AppConfig {
+        let mut cfg = AppConfig { provider, ..Default::default() };
+        cfg.set_api_key(provider, "k").unwrap();
+        cfg
+    }
+
+    fn chat_events(deltas: &[Value]) -> String {
+        deltas.iter().map(|d| format!("data: {}\n\n", json!({"choices": [{"delta": d, "finish_reason": null}]}))).collect()
+    }
+
+    fn chat_stream(deltas: &[Value]) -> String {
+        let end = json!({"choices": [{"delta": {"content": ""}, "finish_reason": "stop"}]});
+        format!("{}data: {end}\n\ndata: [DONE]\n\n", chat_events(deltas))
+    }
+
+    fn assert_nothing_done(res: Result<AgentTurnOutput, String>, who: &str, args: &str) {
+        match res {
+            Ok(out) => panic!("{who} {args}: {:?}", out.steps),
+            Err(e) => assert!(e.contains(who) && e.contains("nothing was done"), "{args}: {e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclear_openai_reply_never_acts() {
+        for args in UNCLEAR_ARGS {
+            let done = json!({"type": "response.completed", "response": {"output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "Sure."}]},
+                {"type": "function_call", "name": "desktop", "arguments": args}
+            ]}});
+            assert_nothing_done(reply_from(&openai(), "text/event-stream", sse(&[done])).await, "OpenAI", args);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_unclear_call_stops_the_others() {
+        let call = |args: &str| json!({"type": "function_call", "name": "desktop", "arguments": args});
+        let good = r#"{"steps":[{"action":"press","text":"enter","effect":"none"}]}"#;
+        let done = json!({"type": "response.completed", "response": {"output": [call(good), call("{}")]}});
+        assert_nothing_done(reply_from(&openai(), "text/event-stream", sse(&[done])).await, "OpenAI", "{}");
+    }
+
+    #[tokio::test]
+    async fn an_unclear_openrouter_reply_never_acts() {
+        let cfg = with_provider(Provider::OpenRouter);
+        for args in UNCLEAR_ARGS {
+            let (first, rest) = args.split_at(args.len() / 2);
+            let stream = chat_stream(&[
+                json!({"content": "Sure."}),
+                json!({"tool_calls": [{"index": 0, "function": {"name": "desktop", "arguments": first}}]}),
+                json!({"tool_calls": [{"index": 0, "function": {"arguments": rest}}]}),
+            ]);
+            assert_nothing_done(reply_from(&cfg, "text/event-stream", stream).await, "OpenRouter", args);
+
+            let plain = json!({"choices": [{"message": {"content": "Sure.", "tool_calls": [
+                {"function": {"name": "desktop", "arguments": args}}
+            ]}, "finish_reason": "tool_calls"}]});
+            assert_nothing_done(reply_from(&cfg, "application/json", plain.to_string()).await, "OpenRouter", args);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_openrouter_reply_never_acts() {
+        let cfg = with_provider(Provider::OpenRouter);
+        let args = r#"{"steps":[{"action":"press","text":"enter","effect":"none"}]}"#;
+        let calls = json!([{"index": 0, "function": {"name": "desktop", "arguments": args}}]);
+        let start = chat_events(&[json!({"content": "Sure."}), json!({"tool_calls": calls})]);
+        let end = |v: Value| format!("data: {v}\n\n");
+        let stopped = |why: &str| end(json!({"choices": [{"delta": {}, "finish_reason": why}]}));
+        let busy = json!({"error": {"code": 502, "message": "Provider disconnected"},
+                          "choices": [{"delta": {"content": ""}, "finish_reason": "error"}]});
+        for (rest, expected) in [
+            (String::new(), "ended early"),
+            ("data: [DONE]\n\n".to_string(), "ended early"),
+            (stopped("length"), "ended early"),
+            (stopped("content_filter"), "ended early"),
+            (stopped("something_new"), "ended early"),
+            (end(busy), "Provider disconnected"),
+        ] {
+            let err = reply_from(&cfg, "text/event-stream", format!("{start}{rest}")).await.unwrap_err();
+            assert!(err.contains("OpenRouter") && err.contains(expected), "{rest}: {err}");
+        }
+        // The same for words alone, and for a reply in one piece.
+        let words = chat_events(&[json!({"content": "I will now"})]);
+        assert!(reply_from(&cfg, "text/event-stream", words).await.is_err());
+        for (body, expected) in [
+            (json!({"choices": [{"message": {"tool_calls": calls}, "finish_reason": "length"}]}), "ended early"),
+            (json!({"choices": [{"message": {"tool_calls": calls}}]}), "ended early"),
+            (json!({"error": {"code": 502, "message": "Provider disconnected"}}), "Provider disconnected"),
+        ] {
+            let err = reply_from(&cfg, "application/json", body.to_string()).await.unwrap_err();
+            assert!(err.contains(expected), "{body}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn several_openrouter_calls_in_one_reply_are_read_apart() {
+        let cfg = with_provider(Provider::OpenRouter);
+        let part = |index: u32, id: &str, name: Value, args: &str| {
+            json!({"tool_calls": [{"index": index, "id": id, "function": {"name": name, "arguments": args}}]})
+        };
+        let (one, two) = (r#"{"steps":[{"action":"press","#, r#""text":"a","effect":"none"}]}"#);
+        let (three, four) = (r#"{"steps":[{"action":"press","#, r#""text":"b","effect":"none"}]}"#);
+        // Some models mix the parts. Others give both calls the same number but their own id.
+        for deltas in [
+            [part(0, "x", json!("desktop"), one), part(1, "y", json!("desktop"), three), part(0, "", Value::Null, two), part(1, "", Value::Null, four)],
+            [part(0, "x", json!("desktop"), one), part(0, "x", json!("desktop"), two), part(0, "y", json!("desktop"), three), part(0, "", Value::Null, four)],
+        ] {
+            let out = reply_from(&cfg, "text/event-stream", chat_stream(&deltas)).await.unwrap();
+            let keys: Vec<_> = out.steps.iter().map(|s| s.text.as_deref().unwrap()).collect();
+            assert_eq!(keys, ["a", "b"]);
+        }
+        // One of them can't be read, so neither runs.
+        let deltas = [part(0, "x", json!("desktop"), &format!("{one}{two}")), part(1, "y", json!("desktop"), three)];
+        assert_nothing_done(reply_from(&cfg, "text/event-stream", chat_stream(&deltas)).await, "OpenRouter", three);
+    }
+
+    #[tokio::test]
+    async fn an_unclear_gemini_reply_never_acts() {
+        let cfg = with_provider(Provider::Gemini);
+        // Gemini sends the arguments as JSON, not as text.
+        for args in UNCLEAR_ARGS.iter().filter_map(|a| serde_json::from_str::<Value>(a).ok()) {
+            let reply = json!({"candidates": [{"content": {"parts": [
+                {"text": "Sure."}, {"functionCall": {"name": "desktop", "args": args}}
+            ]}}]});
+            let res = reply_from(&cfg, "application/json", reply.to_string()).await;
+            assert_nothing_done(res, "Gemini", &args.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_actions_and_plain_text_still_work() {
+        let args = r#"{"steps":[{"action":"press","text":"enter","effect":"none"},{"action":"wait","effect":"none"}]}"#;
+        let (router, gemini) = (with_provider(Provider::OpenRouter), with_provider(Provider::Gemini));
+        let calls = json!([{"index": 0, "function": {"name": "desktop", "arguments": args}}]);
+        let responses = |output: Value| sse(&[json!({"type": "response.completed", "response": {"output": output}})]);
+        let said = json!({"type": "message", "content": [{"type": "output_text", "text": "Sure."}]});
+        let chat = |message: Value| json!({"choices": [{"message": message, "finish_reason": "stop"}]}).to_string();
+        let parts = |parts: Value| json!({"candidates": [{"content": {"parts": parts}}]}).to_string();
+        let acts = json!({"functionCall": {"name": "desktop", "args": serde_json::from_str::<Value>(args).unwrap()}});
+        let (events, plain) = ("text/event-stream", "application/json");
+        for (cfg, kind, body, steps) in [
+            (&openai(), events, responses(json!([said])), 0),
+            (&openai(), events, responses(json!([said, {"type": "function_call", "name": "desktop", "arguments": args}])), 2),
+            (&router, events, chat_stream(&[json!({"content": "Sure."})]), 0),
+            (&router, events, chat_stream(&[json!({"content": "Sure."}), json!({"tool_calls": calls})]), 2),
+            (&router, plain, chat(json!({"content": "Sure."})), 0),
+            (&router, plain, chat(json!({"content": "Sure.", "tool_calls": calls})), 2),
+            (&gemini, plain, parts(json!([{"text": "Sure."}])), 0),
+            (&gemini, plain, parts(json!([{"text": "Sure."}, acts])), 2),
+        ] {
+            let out = reply_from(cfg, kind, body).await.unwrap();
+            assert_eq!((out.text.as_str(), out.steps.len()), ("Sure.", steps));
+        }
+    }
+
     #[test]
     fn nobody_is_sent_a_temperature() {
         for body in [
@@ -1568,6 +1797,7 @@ mod main_ai_tests {
             (good, refused, "declined this request. Not allowed."),
             (half, json!({"stop_reason": "tool_use"}), "nothing was done"),
             ("{\"steps\":[", json!({"stop_reason": "tool_use"}), "nothing was done"),
+            ("[]", json!({"stop_reason": "tool_use"}), "nothing was done"),
         ] {
             let (base, _server) = service(vec![(200, "text/event-stream", claude_reply(&[input], end))]).await;
             let err = call_provider_at(&reqwest::Client::new(), &claude(), &base, "", &[ask("x")], |_| {})
@@ -1609,7 +1839,7 @@ mod main_ai_tests {
     #[tokio::test]
     async fn test_tries_the_chosen_model_with_a_picture() {
         let models = || (200, "application/json", r#"{"data":[]}"#.to_string());
-        let says = |text: &str| (200, "application/json", json!({"choices": [{"message": {"content": text}}]}).to_string());
+        let says = |text: &str| (200, "application/json", json!({"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}).to_string());
         let gone = (404, "application/json", json!({"error": {"message": "The model does not exist"}}).to_string());
         for (reply, expected) in [
             (says("Red."), Ok("can see pictures")),

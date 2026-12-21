@@ -699,18 +699,22 @@ pub fn spawn_runtime(
                             }
                             LiveServerEvent::ToolCall { id, steps } => {
                                 let c = cfg.lock().await.clone();
-                                let res_str = match execute_validated_batch(
-                                    steps,
-                                    &c,
-                                    BatchOrigin::Model,
-                                    &[],
-                                    &uia,
-                                    &overlay,
-                                    &target_bg,
-                                    &cancel_bg,
-                                    &ui_tx,
-                                    &repaint,
-                                ).await {
+                                let result = match steps {
+                                    Ok(steps) => execute_validated_batch(
+                                        steps,
+                                        &c,
+                                        BatchOrigin::Model,
+                                        &[],
+                                        &uia,
+                                        &overlay,
+                                        &target_bg,
+                                        &cancel_bg,
+                                        &ui_tx,
+                                        &repaint,
+                                    ).await,
+                                    Err(why) => Err(why),
+                                };
+                                let res_str = match result {
                                     Ok(outcome) => {
                                         if let Some(scr) = outcome.active_screen {
                                             cfg.lock().await.screen_index = scr;
