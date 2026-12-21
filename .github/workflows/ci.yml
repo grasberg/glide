@@ -54,4 +54,5 @@ jobs:
 
       - name: Package portable Windows release
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+        working-directory: rust
+        run: cargo xtask release

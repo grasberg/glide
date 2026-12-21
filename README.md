@@ -46,8 +46,8 @@ cargo run -p glide-app                                   # Run Glide from source
 Build and package a standalone portable release (`dist\Glide-<version>-win-x64\` + `.zip` + `SHA256SUMS`):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
-.\dist\Glide-2.0.1-win-x64\Glide.exe --check
+cd rust
+cargo xtask release
 ```
 
 ---
@@ -57,6 +57,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 - `rust/glide-core` — Pure-Rust core library (Win32 capture/input/DPAPI, pixel/audio DSP, EN/SV command parser, batch validator, SSE stream parser, approval sanitizer, UIA geometry).
 - `rust/glide-uia` — Isolated pure-Rust Win32 COM `IUIAutomation` child helper (`glide-uia.exe`).
 - `rust/glide-app` — Native `eframe`/`egui` GUI, Win32 layered click-through overlay, WASAPI audio, the local Whisper server, and AI agent executor (`Glide.exe`).
+- `rust/xtask` — The build tool behind `cargo xtask release`: tests, builds, packs and signs. Not shipped.
 
 ---
 

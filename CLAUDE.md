@@ -27,7 +27,8 @@ Windows x64 only. Don't add macOS, Linux, Electron or Node.js.
 | `rust/glide-core/src/lang.rs` | Shows every text in English or Swedish: `t("Stop", "Stopp")` and `tf!` |
 | `rust/glide-core/src/system.rs` | Win32: screens, capture, input, windows, opening apps, DPAPI, open at login |
 | `rust/glide-uia/src/main.rs` | Reads and presses buttons through Windows UI Automation, in its own process |
-| `scripts/` | Release build, signing and installer |
+| `rust/xtask/src/` | The build tool, never shipped: `release.rs` tests, builds and packs, `sign.rs` signs |
+| `scripts/glide-installer.nsi` | The installer and uninstaller |
 
 `browser_cmd.rs` and `capture.rs` in `glide-core` aren't used by the app.
 
@@ -156,8 +157,8 @@ Report what was tested, what wasn't and what could still go wrong.
 
 ### Release
 
-1. Raise the version in all three `Cargo.toml` files. `Cargo.lock` follows.
-2. `powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1` tests, builds and packs into `dist\`. Add `-Sign` to sign as Neonex AB, which needs `az login`.
+1. Raise the version in the `Cargo.toml` of `glide-app`, `glide-core` and `glide-uia`. `Cargo.lock` follows.
+2. `cargo xtask release` in `rust/` tests, builds, runs `--check` and packs into `dist\`. Add `--sign` to sign as Neonex AB, which needs `az login`, NSIS and the Whisper folder. `--out <folder>` puts the files somewhere else.
 3. `vendor\whisper\win-x64` isn't in git. Without it the package has no local speech.
 4. The uninstaller deletes files by name. A new shipped file must be added to `scripts\glide-installer.nsi`, or the build stops.
 5. A published `vX.Y.Z` release needs Setup, the ZIP and `SHA256SUMS`. `verify-downloads.yml` then checks the ZIP.

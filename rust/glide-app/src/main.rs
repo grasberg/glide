@@ -746,7 +746,7 @@ impl GlideApp {
     }
 
     // ========================================================================
-    // The Floating Bar (`bar.jpg`, `bar-listening.jpg`, `bar-typing.jpg`, `bar-working.jpg`)
+    // The Floating Bar
     // ========================================================================
     fn draw_bar_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, sheet_open: bool) {
         let (bar_rect, bar_resp) =
@@ -771,7 +771,7 @@ impl GlideApp {
         let time = ui.input(|i| i.time);
 
         if self.view == ActiveView::Approval {
-            // Exact `ask-pay.jpg` top strip: Sail + "Waiting for you" + mini swell + port-red Stop
+            // Top strip: Sail + "Waiting for you" + mini swell + port-red Stop
             ui.painter().text(
                 Pos2::new(bar_rect.left() + 48.0, bar_rect.center().y),
                 Align2::LEFT_CENTER,
@@ -797,7 +797,7 @@ impl GlideApp {
         }
 
         if mode == BarMode::Listening {
-            // Exact `bar-listening.jpg`: Sail + smooth filled white/teal sea swell + port-red Stop square
+            // Listening: Sail + smooth filled white/teal sea swell + port-red Stop square
             let wave_rect = Rect::from_min_max(
                 Pos2::new(bar_rect.left() + 48.0, bar_rect.top() + 8.0),
                 Pos2::new(bar_rect.right() - 48.0, bar_rect.bottom() - 8.0),
@@ -818,7 +818,7 @@ impl GlideApp {
         }
 
         if mode == BarMode::Busy {
-            // Exact `bar-working.jpg`: Sail + short status phrase + beacon-teal arc spinner + port-red Stop
+            // Working: Sail + short status phrase + beacon-teal arc spinner + port-red Stop
             text_line(
                 ui.painter(),
                 Pos2::new(bar_rect.left() + 48.0, bar_rect.center().y),
@@ -907,7 +907,7 @@ impl GlideApp {
             }
         }
 
-        // Primary circular sea-blue Mic button (exact `bar.jpg`!)
+        // Primary circular sea-blue Mic button
         let mic_rect = Rect::from_center_size(
             Pos2::new(bar_rect.right() - 23.0, bar_rect.center().y),
             vec2(30.0, 30.0),
@@ -957,7 +957,7 @@ impl GlideApp {
     }
 
     // ========================================================================
-    // Reply Sheet (`bar-reply.jpg`)
+    // Reply Sheet
     // ========================================================================
     fn draw_reply_sheet(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.draw_bar_header(ui, ctx, true);
@@ -1015,7 +1015,7 @@ impl GlideApp {
     }
 
     // ========================================================================
-    // Approval Sheet (`ask-pay.jpg`)
+    // Approval Sheet
     // ========================================================================
     fn draw_approval_sheet(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(ref pending) = self.pending_approval else {
@@ -1097,7 +1097,7 @@ impl GlideApp {
                 at_end = text.state.offset.y + text.inner_rect.height() >= text.content_size.y - 2.0;
                 ui.add_space(14.0);
 
-                // Side-by-side equal buttons matching `ask-pay.jpg`
+                // Side-by-side equal buttons
                 let btn_w = (ui.available_width() - 10.0) * 0.5;
                 ui.horizontal(|ui| {
                     if quiet_button(ui, t("Don’t do it", "Gör det inte"), vec2(btn_w, 38.0)).clicked() {
@@ -1131,7 +1131,7 @@ impl GlideApp {
     }
 
     // ========================================================================
-    // Settings Drill-Down (`settings.jpg`, `settings-voice.jpg`, `settings-more.jpg`)
+    // Settings Drill-Down
     // ========================================================================
     fn draw_subpage_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, title: &str) {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H), Sense::hover());
@@ -2592,7 +2592,7 @@ impl GlideApp {
     }
 
     // ========================================================================
-    // Sea-Chart Welcome & Setup (`welcome.jpg`, `ai.jpg`, `key-google.jpg`)
+    // Sea-Chart Welcome & Setup
     // ========================================================================
     fn draw_setup_chrome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> Rect {
         let full = ui.max_rect();
@@ -2641,7 +2641,7 @@ impl GlideApp {
         let full = self.draw_setup_chrome(ui, ctx);
         let time = ui.input(|i| i.time);
 
-        // Preview floating bar in center of chart (matching `welcome.jpg`!)
+        // Preview floating bar in center of chart
         let preview = Rect::from_center_size(
             Pos2::new(full.center().x, full.top() + 148.0),
             vec2(348.0, 48.0),
@@ -2686,7 +2686,7 @@ impl GlideApp {
             TEXT,
         );
 
-        // Display heading bottom-left (exact `welcome.jpg`)
+        // Display heading bottom-left
         let tx = full.left() + 52.0;
         ui.painter().text(
             Pos2::new(tx, full.bottom() - 168.0),
@@ -2737,7 +2737,7 @@ impl GlideApp {
             TEXT_2,
         );
 
-        // Exact `ai.jpg` 2-column card layout: big featured card on left + 3 stacked cards on right
+        // 2-column card layout: big featured card on left + 3 stacked cards on right
         let cards_top = full.top() + 118.0;
         let left_card = Rect::from_min_size(Pos2::new(tx, cards_top), vec2(246.0, 236.0));
         let lr = ui.interact(left_card, ui.id().with("card_openrouter"), Sense::click());
@@ -2876,7 +2876,7 @@ impl GlideApp {
             TEXT_2,
         );
 
-        // Dark card container matching `key-google.jpg`
+        // Dark card container
         let card = Rect::from_min_size(
             Pos2::new(tx, full.top() + 116.0),
             vec2(full.width() - 96.0, 234.0),

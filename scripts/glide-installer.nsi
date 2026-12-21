@@ -104,7 +104,7 @@ Section "Uninstall"
   RMDir /r "$SMPROGRAMS\Glide"
 
   ; Only what Glide installed. People can choose any folder, also one with
-  ; other things in it. Keep this list in step with build-release.ps1.
+  ; other things in it. `cargo xtask release` stops if a file is missing here.
   ; Without /r, RMDir only removes a folder that is empty.
   Delete "$INSTDIR\Glide.exe"
   Delete "$INSTDIR\glide-uia.exe"

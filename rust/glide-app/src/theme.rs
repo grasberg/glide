@@ -1,5 +1,4 @@
-//! Pixel-faithful Glide visual design system — matching `design/tokens.json`,
-//! `assets/icon.svg`, and `design/screens/*.jpg`.
+//! Glide's visual design system, matching `design/tokens.json` and `assets/icon.svg`.
 //!
 //! Uses native Windows `Segoe UI` & `Segoe UI Semibold` fonts, flat sea-ink surfaces,
 //! custom 24px-grid vector icons (zero emoji), smooth filled sea-swell audio waveform,
@@ -269,7 +268,7 @@ pub fn draw_mic_icon(painter: &Painter, center: Pos2, size: f32, color: Color32)
     );
 }
 
-/// Crisp vector 2-line sliders icon (settings button in bar, matching `bar-typing.jpg`).
+/// Crisp vector 2-line sliders icon (settings button in bar).
 pub fn draw_sliders_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let u = size / 24.0;
     let stroke = Stroke::new((1.7 * u).max(1.3_f32), color);
@@ -315,7 +314,7 @@ pub fn draw_chevron(painter: &Painter, center: Pos2, right: bool, color: Color32
     painter.add(Shape::line(pts, stroke));
 }
 
-/// Draw the smooth filled sea-swell audio silhouette from `bar-listening.jpg`!
+/// Draw the smooth filled sea-swell audio silhouette.
 pub fn draw_sea_swell(painter: &Painter, rect: Rect, time: f64, level: f32, active: bool) {
     let base_y = rect.bottom() - 2.0;
     let max_h = (rect.height() - 4.0).max(4.0);
@@ -347,7 +346,7 @@ pub fn draw_sea_swell(painter: &Painter, rect: Rect, time: f64, level: f32, acti
         Stroke::NONE,
     ));
 
-    // Front crisp fog-white sea swell (exact signature look of `bar-listening.jpg`)
+    // Front crisp fog-white sea swell
     let mut front_pts = Vec::with_capacity(steps + 3);
     front_pts.push(Pos2::new(rect.left(), base_y));
     for i in 0..=steps {
@@ -396,7 +395,7 @@ pub fn draw_sea_swell(painter: &Painter, rect: Rect, time: f64, level: f32, acti
     );
 }
 
-/// Draw the rotating beacon-teal (`#5fd3c2`) working arc spinner from `bar-working.jpg` & `welcome.jpg`.
+/// Draw the rotating beacon-teal (`#5fd3c2`) working arc spinner.
 pub fn draw_beacon_spinner(painter: &Painter, center: Pos2, radius: f32, time: f64) {
     painter.circle_stroke(
         center,
@@ -414,7 +413,7 @@ pub fn draw_beacon_spinner(painter: &Painter, center: Pos2, radius: f32, time: f
     painter.add(Shape::line(pts, Stroke::new(2.4_f32, BEACON)));
 }
 
-/// Draw smooth organic Swedish archipelago depth contours for Welcome & Setup (`welcome.jpg`).
+/// Draw smooth organic Swedish archipelago depth contours for Welcome & Setup.
 pub fn draw_sea_chart_bg(painter: &Painter, rect: Rect) {
     painter.rect_filled(
         rect,
@@ -644,7 +643,7 @@ pub fn link_button(ui: &mut Ui, label: &str, url: &str) -> Response {
     resp
 }
 
-/// Starboard-green pill toggle switch (42×24, matching `settings.jpg` & `settings-voice.jpg`).
+/// Starboard-green pill toggle switch (42×24).
 pub fn draw_pill_switch(painter: &Painter, rect: Rect, on: bool) {
     let r = rect.height() * 0.5;
     let bg = if on { ACCENT } else { OFF };
@@ -778,7 +777,7 @@ pub fn settings_toggle_row(
     clicked
 }
 
-/// Exact radio selection row matching `key-google.jpg`.
+/// Radio selection row.
 pub fn radio_choice_row(
     ui: &mut Ui,
     selected: bool,
@@ -835,7 +834,7 @@ pub fn radio_choice_row(
     resp
 }
 
-/// Dark `WELL` segmented control matching `settings.jpg` (`Tray | Taskbar | Both`).
+/// Dark `WELL` segmented control (`Tray | Taskbar | Both`).
 pub fn segmented_row(ui: &mut Ui, title: &str, options: &[&str], active: usize) -> Option<usize> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
     ui.painter().text(
