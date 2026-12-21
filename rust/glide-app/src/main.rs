@@ -4,6 +4,7 @@ mod audio_io;
 mod config;
 mod executor;
 mod live_duplex;
+mod models;
 mod overlay;
 mod providers;
 mod servers;
@@ -44,6 +45,13 @@ const APPROVAL_SETTLE_MS: u64 = 400;
 const APPROVAL_TIMEOUT_SECS: f32 = 24.0;
 
 const HOTKEY_CHOICES: [&str; 3] = ["Ctrl+Space", "Alt+Space", "Ctrl+Shift+Space"];
+
+/// The full list of a provider's models in Settings → Your AI.
+enum ModelList {
+    Loading,
+    Ready(Vec<models::Listed>),
+    Failed(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
@@ -113,6 +121,9 @@ struct GlideApp {
     reply_text: String,
     error_text: Option<String>,
     verify_status: Option<Result<String, String>>,
+    /// Every model from this provider, once someone asked to see them.
+    all_models: Option<(Provider, ModelList)>,
+    model_search: String,
     pending_approval: Option<PendingApproval>,
     whisper_dl: Option<(String, u64, u64)>,
     whisper_dl_msg: Option<Result<String, String>>,
@@ -238,6 +249,8 @@ impl GlideApp {
             reply_text: String::new(),
             error_text: None,
             verify_status: None,
+            all_models: None,
+            model_search: String::new(),
             pending_approval: None,
             whisper_dl: None,
             whisper_dl_msg: None,
@@ -334,6 +347,17 @@ impl GlideApp {
                 UiEvent::MonitorsUpdated(mons, idx) => {
                     self.monitors = mons;
                     self.selected_screen = idx;
+                }
+                UiEvent::ModelList { provider, result } => {
+                    // A late answer for a provider that is no longer shown is dropped.
+                    if let Some((shown, list @ ModelList::Loading)) = &mut self.all_models {
+                        if *shown == provider {
+                            *list = match result {
+                                Ok(models) => ModelList::Ready(models),
+                                Err(e) => ModelList::Failed(e),
+                            };
+                        }
+                    }
                 }
                 UiEvent::VerifyResult(res) => {
                     self.verify_status = Some(res);
@@ -1220,6 +1244,111 @@ impl GlideApp {
         }
     }
 
+    /// Every model the provider has, with a search field, after a button press.
+    fn draw_all_models(&mut self, ui: &mut egui::Ui) {
+        let provider = self.draft_cfg.provider;
+        ui.add_space(8.0);
+        let list = match &self.all_models {
+            Some((shown, list)) if *shown == provider => list,
+            _ => {
+                if quiet_button(ui, "Show all models", vec2(150.0, 32.0)).clicked() {
+                    let mut cfg = self.draft_cfg.clone();
+                    let key = self.draft_key_input.trim();
+                    let set = if key.is_empty() { Ok(()) } else { cfg.set_api_key(provider, key) };
+                    let list = match set {
+                        Ok(()) => {
+                            let _ = self.runtime.cmd_tx.send(AppCommand::ListModels(cfg));
+                            ModelList::Loading
+                        }
+                        Err(e) => ModelList::Failed(e),
+                    };
+                    self.model_search.clear();
+                    self.all_models = Some((provider, list));
+                }
+                return;
+            }
+        };
+        let models = match list {
+            ModelList::Loading => {
+                ui.label(
+                    egui::RichText::new(format!("Getting the list from {}…", provider.label()))
+                        .color(TEXT_3)
+                        .font(font_regular(13.0)),
+                );
+                return;
+            }
+            ModelList::Failed(e) => {
+                ui.label(egui::RichText::new(e).color(STOP).font(font_regular(13.0)));
+                ui.add_space(4.0);
+                if quiet_button(ui, "Try again", vec2(110.0, 32.0)).clicked() {
+                    self.all_models = None;
+                }
+                return;
+            }
+            ModelList::Ready(models) => models,
+        };
+
+        egui::Frame::new()
+            .fill(WELL)
+            .corner_radius(CornerRadius::same(RADIUS_TILE))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.model_search)
+                        .frame(false)
+                        .font(font_regular(13.5))
+                        .hint_text(format!("Search {} models", models.len()))
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        ui.add_space(4.0);
+        let query = self.model_search.trim().to_lowercase();
+        let found: Vec<_> = models
+            .iter()
+            .filter(|m| query.split_whitespace().all(|w| m.id.to_lowercase().contains(w)))
+            .collect();
+        if found.is_empty() {
+            ui.label(
+                egui::RichText::new("Nothing found. Try another name.")
+                    .color(TEXT_3)
+                    .font(font_regular(13.0)),
+            );
+            return;
+        }
+        let mut picked = None;
+        egui::ScrollArea::vertical()
+            .id_salt("all_models")
+            .max_height(220.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, 24.0, found.len(), |ui, rows| {
+                for m in &found[rows] {
+                    ui.horizontal(|ui| {
+                        ui.set_height(24.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let warning = m.fit.warning();
+                            if !warning.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(warning).color(WARN).font(font_regular(13.0)),
+                                );
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let on = self.draft_cfg.model.trim() == m.id;
+                                let text = egui::RichText::new(&m.id).font(font_mono(13.0));
+                                let row = egui::Button::new(text).selected(on).frame(on).truncate();
+                                if ui.add(row).on_hover_text(&m.id).clicked() {
+                                    picked = Some(m.id.clone());
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+        if let Some(id) = picked {
+            self.draft_cfg.model = id;
+            self.verify_status = None;
+        }
+    }
+
     fn draw_settings_ai(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut ai_clicked_url: Option<&'static str> = None;
         self.draw_subpage_header(ui, ctx, "Your AI");
@@ -1266,6 +1395,28 @@ impl GlideApp {
                                 .font(font_regular(13.0)),
                         );
                         ui.add_space(4.0);
+                        let provider = self.draft_cfg.provider;
+                        let choices = models::choices(provider);
+                        if !choices.is_empty() {
+                            egui::ComboBox::from_id_salt("ai_model")
+                                .selected_text(&self.draft_cfg.model)
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    for c in choices {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.draft_cfg.model,
+                                                c.id.to_string(),
+                                                c.id,
+                                            )
+                                            .changed()
+                                        {
+                                            self.verify_status = None;
+                                        }
+                                    }
+                                });
+                            ui.add_space(6.0);
+                        }
                         egui::Frame::new()
                             .fill(WELL)
                             .corner_radius(CornerRadius::same(RADIUS_TILE))
@@ -1275,9 +1426,26 @@ impl GlideApp {
                                     egui::TextEdit::singleline(&mut self.draft_cfg.model)
                                         .frame(false)
                                         .font(font_mono(13.5))
+                                        .hint_text(if choices.is_empty() {
+                                            "Model name on your server"
+                                        } else {
+                                            "Or type another model"
+                                        })
                                         .desired_width(f32::INFINITY),
                                 );
                             });
+                        let note = models::note(provider, &self.draft_cfg.model);
+                        if !note.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(note)
+                                    .color(TEXT_3)
+                                    .font(font_regular(13.0)),
+                            );
+                        }
+                        if provider != Provider::Here {
+                            self.draw_all_models(ui);
+                        }
 
                         ui.add_space(10.0);
                         if self.draft_cfg.provider.needs_key() {
@@ -1457,6 +1625,8 @@ impl GlideApp {
                         };
                         match set {
                             Ok(()) => {
+                                self.verify_status =
+                                    Some(Ok(format!("Testing {}…", test_cfg.model.trim())));
                                 let _ =
                                     self.runtime.cmd_tx.send(AppCommand::VerifyConfig(test_cfg));
                             }

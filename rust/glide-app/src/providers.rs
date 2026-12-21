@@ -178,6 +178,17 @@ pub async fn call_provider(
 ) -> Result<AgentTurnOutput, String> {
     match cfg.provider {
         Provider::Gemini => call_gemini_rest(http, cfg, system_prompt, history, &mut on_delta).await,
+        Provider::OpenAi => {
+            call_openai_responses(
+                http,
+                cfg,
+                override_base_url,
+                system_prompt,
+                history,
+                &mut on_delta,
+            )
+            .await
+        }
         _ => {
             call_openai_compat(
                 http,
@@ -190,6 +201,126 @@ pub async fn call_provider(
             .await
         }
     }
+}
+
+/// The model to ask for: the one chosen in Settings, or the provider's first.
+fn chosen_model(cfg: &AppConfig) -> &str {
+    match cfg.model.trim() {
+        "" => cfg.provider.default_model(),
+        model => model,
+    }
+}
+
+/// OpenAI's own API. Its current models only call tools through Responses, not
+/// through the Chat Completions format that other services share.
+async fn call_openai_responses(
+    http: &reqwest::Client,
+    cfg: &AppConfig,
+    override_base_url: Option<&str>,
+    system_prompt: &str,
+    history: &[ChatMessage],
+    on_delta: &mut impl FnMut(&str),
+) -> Result<AgentTurnOutput, String> {
+    const EARLY: &str = "OpenAI’s reply ended early. Try again.";
+    let base = override_base_url
+        .map(str::to_string)
+        .unwrap_or_else(|| cfg.effective_base_url(cfg.provider));
+    let root = glide_core::gateway::normalize_base_url(&base).map_err(|e| e.to_string())?;
+    let key = cfg
+        .api_key(cfg.provider)
+        .ok_or_else(|| cfg.missing_key_message(cfg.provider, "Settings → Your AI"))?;
+
+    let resp = http
+        .post(format!("{root}/responses"))
+        .header("Accept", "text/event-stream")
+        .bearer_auth(key)
+        .json(&openai_responses_body(chosen_model(cfg), system_prompt, history))
+        .send()
+        .await
+        .map_err(|e| format!("Network error reaching OpenAI: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let detail = extract_error_message(&resp.text().await.unwrap_or_default());
+        return Err(format!("OpenAI error ({status}): {detail}"));
+    }
+
+    let mut sse = SseState::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("Stream read failed: {e}"))?;
+        let (events, _) = sse.feed(&chunk).map_err(|e| e.to_string())?;
+        for ev in events {
+            let Ok(v) = serde_json::from_str::<Value>(ev.trim()) else {
+                continue;
+            };
+            match v["type"].as_str().unwrap_or_default() {
+                "response.output_text.delta" => on_delta(v["delta"].as_str().unwrap_or_default()),
+                // Actions count only from a reply that finished.
+                "response.completed" => return Ok(openai_responses_output(&v["response"])),
+                "response.incomplete" => return Err(EARLY.to_string()),
+                "response.failed" => {
+                    let detail = v["response"]["error"]["message"].as_str().unwrap_or(EARLY);
+                    return Err(format!("OpenAI error: {detail}"));
+                }
+                "error" => {
+                    let detail = v["message"].as_str().or(v["error"]["message"].as_str());
+                    return Err(format!("OpenAI error: {}", detail.unwrap_or(EARLY)));
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(EARLY.to_string())
+}
+
+fn openai_responses_body(model: &str, system_prompt: &str, history: &[ChatMessage]) -> Value {
+    let input: Vec<Value> = history
+        .iter()
+        .map(|m| {
+            let kind = if m.role == "assistant" { "output_text" } else { "input_text" };
+            let mut content = vec![json!({ "type": kind, "text": m.text })];
+            if let Some(ref img) = m.image_data_url {
+                content.push(json!({ "type": "input_image", "image_url": img }));
+            }
+            json!({ "role": m.role, "content": content })
+        })
+        .collect();
+    let mut tool = openai_desktop_tool_schema()["function"].take();
+    tool["type"] = "function".into();
+    tool["strict"] = false.into();
+    let mut body = json!({
+        "model": model,
+        "instructions": system_prompt,
+        "input": input,
+        "tools": [tool],
+        "tool_choice": "auto",
+        "stream": true,
+        // Ask OpenAI not to keep the reply. See SECURITY.md.
+        "store": false
+    });
+    // Older models refuse this. The newer ones think longer without it.
+    if model.starts_with("gpt-5") || model.starts_with("gpt-6") {
+        body["reasoning"] = json!({ "effort": "low" });
+    }
+    body
+}
+
+fn openai_responses_output(response: &Value) -> AgentTurnOutput {
+    let (mut text, mut steps) = (String::new(), Vec::new());
+    for item in response["output"].as_array().into_iter().flatten() {
+        match item["type"].as_str().unwrap_or_default() {
+            "message" => {
+                for part in item["content"].as_array().into_iter().flatten() {
+                    text.push_str(part["text"].as_str().or(part["refusal"].as_str()).unwrap_or_default());
+                }
+            }
+            "function_call" if item["name"] == "desktop" => {
+                steps.extend(parse_steps_from_args(item["arguments"].as_str().unwrap_or_default()));
+            }
+            _ => {}
+        }
+    }
+    AgentTurnOutput { text, steps }
 }
 
 async fn call_openai_compat(
@@ -227,20 +358,11 @@ async fn call_openai_compat(
         }
     }
 
-    let model = if cfg.model.trim().is_empty() {
-        cfg.provider.default_model()
-    } else {
-        cfg.model.trim()
-    };
-
-    let body = json!({
-        "model": model,
-        "messages": messages,
-        "tools": [openai_desktop_tool_schema()],
-        "tool_choice": "auto",
-        "stream": true,
-        "temperature": 0.2,
-    });
+    let model = chosen_model(cfg);
+    if model.is_empty() {
+        return Err("Type the name of a model on your server in Settings → Your AI.".to_string());
+    }
+    let body = chat_body(cfg.provider, model, messages);
 
     let mut req = http
         .post(&url)
@@ -361,11 +483,7 @@ async fn call_gemini_rest(
     let key = cfg
         .api_key(Provider::Gemini)
         .ok_or_else(|| cfg.missing_key_message(Provider::Gemini, "Settings → Your AI"))?;
-    let model = if cfg.model.trim().is_empty() {
-        Provider::Gemini.default_model()
-    } else {
-        cfg.model.trim()
-    };
+    let model = chosen_model(cfg);
 
     let mut contents = Vec::new();
     for m in history {
@@ -392,12 +510,15 @@ async fn call_gemini_rest(
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     );
-    let body = json!({
+    let mut body = json!({
         "systemInstruction": { "parts": [{ "text": system_prompt }] },
         "contents": contents,
-        "tools": [gemini_desktop_tool_schema()],
-        "generationConfig": { "temperature": 0.2 }
+        "tools": [gemini_desktop_tool_schema()]
     });
+    // These think long by default, which makes every step on the screen slow.
+    if model.starts_with("gemini-helium") || model.starts_with("gemini-4-") {
+        body["generationConfig"] = json!({ "thinkingConfig": { "thinkingLevel": "low" } });
+    }
 
     let resp = http
         .post(&url)
@@ -447,6 +568,22 @@ async fn call_gemini_rest(
     Ok(AgentTurnOutput { text, steps })
 }
 
+fn chat_body(provider: Provider, model: &str, messages: Vec<Value>) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "tools": [openai_desktop_tool_schema()],
+        "tool_choice": "auto",
+        "stream": true,
+    });
+    // Steadier answers from small models. The large companies' current models
+    // refuse or ignore it.
+    if matches!(provider, Provider::Custom | Provider::Ollama | Provider::Here) {
+        body["temperature"] = json!(0.2);
+    }
+    body
+}
+
 fn parse_steps_from_args(args_str: &str) -> Vec<Step> {
     let Ok(v) = serde_json::from_str::<Value>(args_str) else {
         return Vec::new();
@@ -476,7 +613,30 @@ fn extract_error_message(body: &str) -> String {
     }
 }
 
-/// Quick connection & API key test used by Setup and Settings.
+/// A plain red picture, so a check never needs anyone's screen.
+const TEST_PICTURE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAAyElEQVR42u3RQREAAAjDsImYf2WIQQY8clcFTabVYbEAAAABACAAAAQAgAAAEAAAAgBAAAAIAAABACAAAAQAgAAAEAAAAgBAAAAIAAABACAAAAQAgAAAEAAAAgBAAAAIAAABACAAAAQAgAAAEAAAAgBAAAAAcAEAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAAC8KEFbK8D0NOAIb0AAAAASUVORK5CYII=";
+
+/// Ask the chosen model one small question the same way real requests are sent.
+/// A key can be fine while the model is gone, can't call tools or can't see.
+async fn check_model(http: &reqwest::Client, cfg: &AppConfig) -> Result<String, String> {
+    let question = [ChatMessage {
+        role: "user".to_string(),
+        text: "What color is this picture? Answer with one word in English. Don’t use tools.".to_string(),
+        image_data_url: Some(TEST_PICTURE.to_string()),
+    }];
+    let system = "This is a connection check. Answer briefly.";
+    let out = call_provider(http, cfg, None, system, &question, |_| {}).await?;
+    let model = chosen_model(cfg);
+    if out.text.to_lowercase().contains("red") {
+        Ok(format!("{model} works and can see pictures."))
+    } else if out.text.trim().is_empty() && out.steps.is_empty() {
+        Err(format!("{model} didn’t give a usable answer. Try another model."))
+    } else {
+        Ok(format!("{model} answers, but may not see pictures. Glide needs that to use your screen."))
+    }
+}
+
+/// Check the key and then the chosen model. Used by Setup and Settings.
 pub async fn verify_connection(http: &reqwest::Client, cfg: &AppConfig) -> Result<String, String> {
     match cfg.provider {
         Provider::Here => {
@@ -500,7 +660,7 @@ pub async fn verify_connection(http: &reqwest::Client, cfg: &AppConfig) -> Resul
                 .await
                 .map_err(|e| format!("Network error: {e}"))?;
             if resp.status().is_success() {
-                Ok("Connected to Google Gemini.".to_string())
+                check_model(http, cfg).await
             } else {
                 let body = resp.text().await.unwrap_or_default();
                 Err(format!(
@@ -526,17 +686,11 @@ pub async fn verify_connection(http: &reqwest::Client, cfg: &AppConfig) -> Resul
                 .send()
                 .await
                 .map_err(|e| format!("Could not reach {}: {e}", cfg.provider.label()))?;
-            if resp.status().is_success() {
-                Ok(format!("Connected to {}.", cfg.provider.label()))
-            } else if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
                 Err(format!("{} rejected the API key.", cfg.provider.label()))
             } else {
-                // Some OpenAI-compatible gateways don't implement GET /models
-                Ok(format!(
-                    "{} responded (HTTP {}).",
-                    cfg.provider.label(),
-                    resp.status().as_u16()
-                ))
+                // Some compatible servers don't list models, so any other answer is fine.
+                check_model(http, cfg).await
             }
         }
     }
@@ -1104,5 +1258,164 @@ mod live_tests {
     fn a_long_close_reason_is_cut() {
         let msg = live_close_message(Some(1007), &"x".repeat(1000));
         assert!(msg.chars().count() < 340);
+    }
+}
+
+#[cfg(test)]
+mod main_ai_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A local stand-in for an AI service: one canned reply per request.
+    async fn service(replies: Vec<(u16, &str, String)>) -> (String, tokio::task::JoinHandle<Vec<(String, Value)>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let replies: Vec<_> = replies.into_iter().map(|(s, t, b)| (s, t.to_string(), b)).collect();
+        let task = tokio::spawn(async move {
+            let mut got = Vec::new();
+            for (status, kind, body) in replies {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let (mut raw, mut buf) = (Vec::new(), [0; 65536]);
+                let (head, start) = loop {
+                    let n = tcp.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (String::from_utf8_lossy(&raw[..i]).to_lowercase(), i + 4);
+                    }
+                };
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .map_or(0, |n| n.trim().parse().unwrap());
+                while raw.len() < start + len {
+                    let n = tcp.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                got.push((head, serde_json::from_slice(&raw[start..]).unwrap_or(Value::Null)));
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                tcp.write_all(reply.as_bytes()).await.unwrap();
+            }
+            got
+        });
+        (base, task)
+    }
+
+    fn sse(events: &[Value]) -> String {
+        events
+            .iter()
+            .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+            .collect()
+    }
+
+    fn openai() -> AppConfig {
+        let mut cfg = AppConfig { provider: Provider::OpenAi, model: "gpt-6.1-terra".into(), ..Default::default() };
+        cfg.set_api_key(Provider::OpenAi, "sk-test-1").unwrap();
+        cfg
+    }
+
+    fn ask(text: &str) -> ChatMessage {
+        ChatMessage { role: "user".into(), text: text.into(), image_data_url: Some(TEST_PICTURE.into()) }
+    }
+
+    #[tokio::test]
+    async fn openai_acts_through_responses() {
+        let done = json!({"type": "response.completed", "response": {"output": [
+            {"type": "reasoning"},
+            {"type": "message", "content": [{"type": "output_text", "text": "Sure."}]},
+            {"type": "function_call", "name": "desktop",
+             "arguments": "{\"steps\":[{\"action\":\"press\",\"text\":\"enter\",\"effect\":\"none\"}]}"}
+        ]}});
+        let (base, server) = service(vec![(200, "text/event-stream", sse(&[
+            json!({"type": "response.created"}),
+            json!({"type": "response.output_text.delta", "delta": "Su"}),
+            json!({"type": "response.output_text.delta", "delta": "re."}),
+            done,
+        ]))]).await;
+        let history = [
+            ChatMessage { role: "assistant".into(), text: "Hi".into(), image_data_url: None },
+            ask("Press enter"),
+        ];
+        let mut shown = String::new();
+        let out = call_provider(&reqwest::Client::new(), &openai(), Some(&base), "Rules", &history, |d| shown.push_str(d))
+            .await
+            .unwrap();
+        assert_eq!((shown.as_str(), out.text.as_str()), ("Sure.", "Sure."));
+        assert_eq!((out.steps.len(), out.steps[0].action.as_str()), (1, "press"));
+
+        let (head, body) = &server.await.unwrap()[0];
+        assert!(head.starts_with("post /v1/responses "), "{head}");
+        assert!(head.contains("authorization: bearer sk-test-1"));
+        assert_eq!(body["store"], false);
+        assert_eq!(body["instructions"], "Rules");
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert!(body.get("temperature").is_none(), "these models refuse it");
+        assert_eq!(body["input"][0]["content"][0]["type"], "output_text");
+        assert_eq!(body["input"][1]["content"][1]["type"], "input_image");
+        assert_eq!((&body["tools"][0]["type"], &body["tools"][0]["name"]), (&json!("function"), &json!("desktop")));
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_openai_reply_never_acts() {
+        let call = json!({"type": "response.output_item.done", "item": {"type": "function_call", "name": "desktop",
+            "arguments": "{\"steps\":[{\"action\":\"press\",\"text\":\"enter\"}]}"}});
+        for end in [None, Some(json!({"type": "response.incomplete", "response": {}})),
+                    Some(json!({"type": "response.failed", "response": {"error": {"message": "Busy"}}}))] {
+            let events: Vec<_> = std::iter::once(call.clone()).chain(end).collect();
+            let (base, _server) = service(vec![(200, "text/event-stream", sse(&events))]).await;
+            let res = call_provider(&reqwest::Client::new(), &openai(), Some(&base), "", &[ask("x")], |_| {}).await;
+            assert!(res.is_err());
+        }
+    }
+
+    #[test]
+    fn only_small_local_models_get_a_temperature() {
+        for p in [Provider::OpenRouter, Provider::Vercel, Provider::TrustedRouter, Provider::DeepSeek] {
+            assert!(chat_body(p, "m", vec![]).get("temperature").is_none(), "{p:?}");
+        }
+        assert_eq!(chat_body(Provider::Ollama, "m", vec![])["temperature"], 0.2);
+        assert!(openai_responses_body("gpt-4.1", "", &[]).get("reasoning").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_tries_the_chosen_model_with_a_picture() {
+        let models = || (200, "application/json", r#"{"data":[]}"#.to_string());
+        let says = |text: &str| (200, "application/json", json!({"choices": [{"message": {"content": text}}]}).to_string());
+        let gone = (404, "application/json", json!({"error": {"message": "The model does not exist"}}).to_string());
+        for (reply, expected) in [
+            (says("Red."), Ok("can see pictures")),
+            (says("I can't tell"), Ok("may not see pictures")),
+            (says(""), Err("usable answer")),
+            (gone, Err("does not exist")),
+        ] {
+            let (base, server) = service(vec![models(), reply]).await;
+            let mut cfg = AppConfig {
+                provider: Provider::Custom,
+                model: "my-model".into(),
+                custom_base_url: base,
+                ..Default::default()
+            };
+            cfg.set_api_key(Provider::Custom, "k").unwrap();
+            let res = verify_connection(&reqwest::Client::new(), &cfg).await;
+            match expected {
+                Ok(part) => assert!(res.as_ref().is_ok_and(|m| m.contains(part)), "{res:?}"),
+                Err(part) => assert!(res.as_ref().is_err_and(|m| m.contains(part)), "{res:?}"),
+            }
+            let got = server.await.unwrap();
+            assert_eq!(got[1].1["model"], "my-model");
+            assert_eq!(got[1].1["messages"][1]["content"][1]["image_url"]["url"], TEST_PICTURE);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_is_reported_before_the_model_is_asked() {
+        let (base, server) = service(vec![(401, "application/json", "{}".to_string())]).await;
+        let mut cfg = AppConfig { provider: Provider::Custom, model: "m".into(), custom_base_url: base, ..Default::default() };
+        cfg.set_api_key(Provider::Custom, "k").unwrap();
+        let err = verify_connection(&reqwest::Client::new(), &cfg).await.unwrap_err();
+        assert!(err.contains("rejected the API key"), "{err}");
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 }

@@ -44,6 +44,8 @@ Glide can click and type in apps with your desktop permissions. A model can misr
 | Gemini STT (cloud speech-to-text) | Only your completed spoken audio clip is sent to Google Gemini (`generateContent`) for verbatim transcription. No screenshots leave your PC for transcription. Local commands and your selected main AI provider handle actions. Uses the same DPAPI-encrypted Google Gemini key (`GEMINI_API_KEY`). |
 | Gemini Live · OpenRouter | OpenRouter and Google receive the same kinds of audio and screen updates. |
 
+**Model lists.** **Settings → Your AI → Show all models** asks the chosen company for its list, only when you press it. OpenRouter, Vercel and TrustedRouter get no key. Google, OpenAI, DeepSeek and your own server get the key you saved for them. The request contains nothing you said, typed or have on screen.
+
 ### Custom gateways
 
 Only connect to a server you trust to see your screen and suggest desktop actions. Use HTTPS for remote servers. HTTP works on `localhost`, `127.0.0.1` and `[::1]`. Since 0.9.0, HTTP also works for private network addresses (10.x, 172.16–31.x, 192.168.x, `.local` and IPv6 local addresses). Glide warns you first, because others on a shared network could read your screenshots and key.

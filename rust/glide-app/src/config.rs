@@ -67,15 +67,10 @@ impl Provider {
 
     pub fn default_model(self) -> &'static str {
         match self {
-            Self::Gemini => "gemini-2.5-flash",
-            Self::OpenAi => "gpt-4.1-mini",
-            Self::DeepSeek => "deepseek-chat",
-            Self::OpenRouter => "google/gemini-2.5-flash",
-            Self::TrustedRouter => "openai/gpt-4.1-mini",
-            Self::Vercel => "openai/gpt-4.1-mini",
-            Self::Custom => "gpt-4.1-mini",
-            Self::Ollama => "qwen2.5vl:7b",
+            // Only the server's owner knows what it calls its models.
+            Self::Custom => "",
             Self::Here => "local",
+            _ => crate::models::choices(self)[0].id,
         }
     }
 
@@ -563,6 +558,9 @@ impl AppConfig {
         if cfg.model.trim().is_empty() {
             cfg.model = cfg.provider.default_model().to_string();
         }
+        if let Some(new) = crate::models::replacement(cfg.provider, &cfg.model) {
+            cfg.model = new.to_string();
+        }
         // Migrate legacy `voice_live: true` configs that predate explicit `speech_mode`.
         if !raw.contains("\"speech_mode\"") && cfg.voice_live {
             cfg.speech_mode = SpeechMode::GeminiLive;
@@ -814,6 +812,22 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         assert_eq!(loaded.speech_mode, SpeechMode::GeminiLive);
         assert!(loaded.voice_live);
+    }
+
+    #[test]
+    fn a_model_that_is_gone_is_replaced_when_settings_load() {
+        let tmp = std::env::temp_dir().join("glide_test_main_model.json");
+        for (provider, saved, expected) in [
+            ("gemini", "gemini-2.5-flash", "gemini-3.5-flash-lite"),
+            ("gemini", "gemini-4-neon", "gemini-4-neon"),
+            ("deepseek", "deepseek-chat", "deepseek-flash"),
+            ("custom", "gpt-4.1-mini", "gpt-4.1-mini"),
+            ("openai", "", "gpt-6.1-terra"),
+        ] {
+            fs::write(&tmp, format!(r#"{{"provider":"{provider}","model":"{saved}"}}"#)).unwrap();
+            assert_eq!(AppConfig::load_from(&tmp).model, expected, "{provider} {saved}");
+        }
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]

@@ -221,14 +221,15 @@ Glide doesn’t have an AI of its own. You choose one, and you can change it whe
 
 **Which model you start with**
 
-| Key from | Starts with | Live conversation |
+| Key from | Starts with | Also on the list |
 | --- | --- | --- |
-| OpenAI | GPT-6.1 Terra | GPT Realtime 2.1 |
-| Google | Gemini 4 Live, which is a live conversation | Gemini 4 Live or 3.8 Live. Turn it off to use Gemini 4 Neon |
-| OpenRouter | GPT-6.1 Terra | Gemini 3.8 Live |
-| Vercel AI Gateway | GPT-6.1 Terra | – |
+| Google | Gemini Helium | Gemini 4 Neon, Gemini 4 Carbon, Gemini 3.5 Flash-Lite |
+| OpenAI | GPT-6.1 Terra | GPT-6.2 Sol, GPT-6 Luna, GPT-6.3 Astra |
+| OpenRouter, Vercel AI Gateway | GPT-6.1 Terra | Gemini Helium, Claude Haiku 5.5, Claude Sonnet 5.5 |
 | DeepSeek | DeepSeek Flash | – |
-| TrustedRouter | Claude Haiku 5.5 | – |
+| TrustedRouter | Claude Haiku 5.5 | GPT-6.1 Terra, Gemini Helium, Claude Sonnet 5.5 |
+
+This is the main AI. It answers what you type and what you say through Whisper or Gemini speech-to-text. A live conversation has its own model under **Settings → Voice**. These models can all see pictures and call tools. **Show all models** gets every model the company offers that answers in text, with a search field. Models that can’t see the screen or control the computer come last and say so, where the company tells. You can also type a name. If a model Glide used to start with is turned off, a saved choice moves to the one the company itself points to, never to a more expensive one. [models.rs](rust/glide-app/src/models.rs) has the list.
 
 **Two ways to talk to an AI.** Normally, your AI gets text and a picture of your screen only when you ask for something. In a **live conversation** it hears you directly and follows along until you stop. That feels quicker and costs more, and your voice goes to that company.
 
@@ -241,7 +242,7 @@ Glide doesn’t have an AI of its own. You choose one, and you can change it whe
 | Rule | What must stay true |
 | --- | --- |
 | **AI-1** | The AI you have stays connected until the new one works. If you set `OPENROUTER_API_KEY`, **Switch AI** lets you return to OpenRouter without pasting the key. It checks the key only when you choose that row. |
-| **AI-2** | A key is checked before it’s saved, with one small request that carries no voice, screen or request of yours. Only the latest choice can replace the current connection, after a successful response (HTTP 2xx). A late check can’t undo a newer choice or changes you made in Settings. |
+| **AI-2** | A key is checked before it’s saved, with one small request that carries no voice, screen or request of yours. Only the latest choice can replace the current connection, after a successful response (HTTP 2xx). A late check can’t undo a newer choice or changes you made in Settings. **Test** then asks the chosen model about a plain red test picture, so a model that’s gone, can’t call tools or can’t see is found before you need it. That request is billed like any other. |
 | **AI-3** | A key is only ever sent to the company it belongs to. A server’s key belongs to one address and isn’t sent to another. A key that clearly comes from another company is neither saved nor used, and Glide says whose it looks like. |
 | **AI-4** | Keys are encrypted by your system. If it can’t do that, Glide doesn’t save the key. |
 | **AI-5** | Glide never switches to another AI by itself, and a failed ChatGPT request never turns into API charges. |

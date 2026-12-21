@@ -53,6 +53,10 @@ pub enum UiEvent {
     NumbersActive(usize),
     MonitorsUpdated(Vec<MonitorRect>, usize),
     VerifyResult(Result<String, String>),
+    ModelList {
+        provider: Provider,
+        result: Result<Vec<crate::models::Listed>, String>,
+    },
     DiagnosticReport(String),
     WhisperDownloadProgress {
         model_id: String,
@@ -74,6 +78,8 @@ pub enum AppCommand {
     UpdateConfig(AppConfig),
     SelectScreen(usize),
     VerifyConfig(AppConfig),
+    /// Ask the provider for every model it has. Only when someone asks to see them.
+    ListModels(AppConfig),
     RunSelfCheck,
     DownloadWhisperModel(String),
     CancelWhisperDownload,
@@ -256,6 +262,19 @@ pub fn spawn_runtime(
                                 tokio::spawn(async move {
                                     let res = verify_connection(&http_c, &test_cfg).await;
                                     let _ = ui_c.send(UiEvent::VerifyResult(res));
+                                    (rp)();
+                                });
+                            }
+                            AppCommand::ListModels(list_cfg) => {
+                                let http_c = http.clone();
+                                let ui_c = ui_tx.clone();
+                                let rp = repaint.clone();
+                                tokio::spawn(async move {
+                                    let result = crate::models::fetch_all(&http_c, &list_cfg).await;
+                                    let _ = ui_c.send(UiEvent::ModelList {
+                                        provider: list_cfg.provider,
+                                        result,
+                                    });
                                     (rp)();
                                 });
                             }
