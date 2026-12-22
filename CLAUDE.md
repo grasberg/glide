@@ -1,6 +1,6 @@
 # Glide
 
-Glide is a desktop assistant for Windows, written in Rust. People type or speak in Swedish or English. Glide runs built-in commands on the PC, or sends the request and a picture of the screen to an AI that answers with words or with steps to click and type.
+Glide is a desktop assistant for Windows, written in Rust. People type or speak in Swedish or English. Glide runs built-in commands on the PC, or talks to Google Gemini Live, the one AI it uses. It hears, sees the screen, answers and asks for steps to click and type.
 
 It sees a real desktop and sends real input, so the person must stay in control. This file is the only description of how the project should work. Change it in the same change as the code it describes.
 
@@ -11,11 +11,9 @@ Windows x64 only. Don't add macOS, Linux, Electron or Node.js.
 | Path | What it does |
 | --- | --- |
 | `rust/glide-app/src/main.rs` | The window (eframe/egui): bar, reply, approval question, settings, setup with microphone test, tray, shortcut |
-| `rust/glide-app/src/executor.rs` | The runtime: tasks, Stop, the AI loop, checks and carrying out steps, numbers, workflows |
-| `rust/glide-app/src/providers.rs` | Requests to each AI, the `desktop` tool, the prompt, Gemini speech-to-text and Gemini Live |
-| `rust/glide-app/src/live_duplex.rs` | The live model that listens and talks at once (`gemini-live-duplex-*`) |
-| `rust/glide-app/src/models.rs` | The models Settings offers. The first for each company is the default |
-| `rust/glide-app/src/config.rs` | Settings, encrypted keys, Whisper models, the workflow file |
+| `rust/glide-app/src/executor.rs` | The runtime: the conversation with the AI (`Live`), tasks, Stop, checks and carrying out steps, numbers, workflows |
+| `rust/glide-app/src/google.rs` | Gemini Live: the prompt, the `desktop` tool, the connection and the test of the key |
+| `rust/glide-app/src/config.rs` | Settings, the encrypted key, the model (`LIVE_MODEL`), the workflow file |
 | `rust/glide-app/src/servers.rs` | The two helper processes, `whisper-server.exe` and `glide-uia.exe` |
 | `rust/glide-app/src/audio_io.rs` | Microphone, speech detection, playback |
 | `rust/glide-app/src/overlay.rs` | The click-through window for drawings, numbers and Glide's own pointer |
@@ -27,7 +25,7 @@ Windows x64 only. Don't add macOS, Linux, Electron or Node.js.
 | `rust/glide-core/src/approval.rs` | Makes hidden characters visible |
 | `rust/glide-core/src/lang.rs` | Shows every text in English or Swedish: `t("Stop", "Stopp")` and `tf!` |
 | `rust/glide-core/src/system.rs` | Win32: screens, capture, input, windows, opening apps, DPAPI, open at login |
-| `rust/glide-uia/src/main.rs` | Reads and presses buttons through Windows UI Automation, in its own process |
+| `rust/glide-uia/src/main.rs` | Reads buttons and finds them by name through Windows UI Automation, in its own process |
 | `rust/xtask/src/` | The build tool, never shipped: `release.rs` tests, builds and packs, `sign.rs` signs |
 | `scripts/glide-installer.nsi` | The installer and uninstaller |
 
@@ -35,13 +33,13 @@ Windows x64 only. Don't add macOS, Linux, Electron or Node.js.
 
 ## How a request runs
 
-1. The bar or speech gives text to the runtime. A tap on the shortcut shows or hides Glide, and holding it talks until it is let go. With Gemini Live, holding starts the conversation and it goes on. Speech comes from local Whisper (default), Gemini speech-to-text or Gemini Live.
-2. `handle_user_prompt` tries, in order: the self-check, numbers, workflows, built-in commands. None of these ask an AI.
-3. Otherwise the text, the last messages and a picture of the chosen screen go to the main AI: OpenRouter (default), Google Gemini, OpenAI or Claude.
-4. The AI answers with words, or calls its one tool, `desktop`, with 1 to 8 steps: `open`, `switch_screen`, `move`, `click`, `click_control`, `double_click`, `right_click`, `drag`, `scroll`, `press`, `type`, `copy_region`, `wait`, or a drawing: `circle`, `box`, `arrow` or `label`. Each step says its effect: `none`, `pay`, `delete`, `run`, `send`, `move` or `agree`.
-5. `execute_validated_batch` checks everything, asks if needed, does the steps, and the AI gets a new picture.
+1. Someone writes in the bar or talks. A tap on the shortcut shows or hides Glide, and holding it starts a conversation that goes on until it is stopped.
+2. The self-check, numbers, workflows and built-in commands need no AI (`needs_no_ai`). Numbers and workflows also work by voice (`for_glide_itself`), and the AI knows to leave them alone. Someone who says "stop" stops Glide.
+3. Everything else goes to `gemini-live-1` through one conversation, `Live`. When someone talks, Google gets the sound and a picture of the chosen screen whenever it changes. When someone writes, the same kind of conversation starts without the microphone, answers in text, and gets a picture only with each request and after each group of steps. It rests for a minute in case more is written, and talking goes on in the same one.
+4. The AI answers, or calls its one tool, `desktop`, with 1 to 8 steps: `open`, `switch_screen`, `move`, `click`, `double_click`, `right_click`, `drag`, `scroll`, `press`, `type`, `copy_region`, `wait`, or a drawing: `circle`, `box`, `arrow` or `label`. Each step says its effect: `none`, `pay`, `delete`, `run`, `send`, `move` or `agree`.
+5. `execute_validated_batch` checks everything, asks if needed, does the steps, and the AI gets a new picture and then the result.
 
-Places are thousandths of the screen. Claude gives pixels, which `Grid` converts before the checks.
+Places are thousandths of the screen, also in what the AI is told about its steps.
 
 ## Rules
 
@@ -50,19 +48,18 @@ The code and tests use these names. Keep them true.
 ### Tasks and Stop
 
 - **RUN-2** The whole group is checked before the first step. If one step is wrong or unreadable, or the reply ends early, none of them run.
-- **RUN-3** Only one task controls the desktop. New words steer it. Early speech never starts a second one.
-- **Act while speaking** does the first part of a sentence before it ends: one built-in command that never needs a question, and only when the words after it show that it's complete (`first_part`). No AI is asked before the sentence ends. The AI is then told what is already done (`EarlyPart`).
-- With Gemini Live, Google hears everything as usual, and local Whisper reads the start of each sentence beside it. Only opening an app starts early (`app_for_live`), never while the live AI has the turn (`LiveTurn`). Its own steps wait for that and then use the same window. Google sends no words until the sentence is over, so they can't be used for this. The duplex model has no turns, so it's left out.
-- Local Whisper also writes the sentence down at a pause, on a PC quick enough (`time_to_read_ahead`). Those words are used only when the sentence ends without anything more being said (`had_pause`).
-- **RUN-5** Glide pauses after 20 rounds with the AI and says that it wasn't finished.
+- **RUN-3** Only one thing controls the desktop at a time. The AI's steps wait for a built-in command or an app that was opened early. New words end what is going on.
+- **Act while speaking** opens an app before the sentence ends. Google hears everything as usual, and local Whisper reads the start of each sentence beside it. Only opening an app starts early, when the words after it show that its name is complete (`app_for_live`), and never while the AI has the turn (`LiveTurn`). The AI's own steps wait for that and then use the same window. Google sends no words until the sentence is over, so they can't be used for this.
+- **RUN-5** Glide pauses after 20 rounds without a word from the person and says that it wasn't finished.
 - Stop, and <kbd>Esc</kbd> in any app, end the task, the microphone and the live conversation. They always work, also with **Allow everything**. Glide's own <kbd>Esc</kbd> doesn't count.
-- Check the stop flag after every wait and just before input. Clear it only when the stopped task has ended, so what someone asks next never goes to the old task.
+- Check the stop flag after every wait and just before input. Clear it only when the stopped task has ended. Each conversation has its own channel back, so nothing from an old one is carried out.
 - Windows' own text boxes (`Edit`, `RichEdit…`) are given the text itself, up to 16 characters at a time (`type_some`). Notepad gets the wrong letters from quick keys. Other apps get one key at a time. Stop is checked before each part.
 - Never repeat a click or typing by itself.
 - Stop throws away a half-said sentence, so it can't become a new request.
+- Only the latest answer from the AI is shown. A new one takes the place of the one before, also in the middle of a task and in a live conversation (`LiveText`).
 - The bar shows each step while Glide works, with the button's own name and never the AI's words or typed text.
-- Glide waits while someone writes in the bar or holds the shortcut (`let_person_finish`), then goes back to the window it worked in. New words end the group of steps, and the AI plans again. Words said to a task are never lost.
-- When a request ends too early, offer **Continue** if something was done and **Try again** if not. Continue asks the AI to look first and not repeat. Only a person's press starts either.
+- Glide waits while someone writes in the bar or holds the shortcut (`let_person_finish`), then goes back to the window it worked in. New words end the group of steps, and the AI plans again.
+- When a written request ends too early, offer **Continue** if something was done and **Try again** if not. Continue asks the AI to look first and not repeat. Only a person's press starts either.
 
 ### Asking first
 
@@ -77,12 +74,20 @@ The code and tests use these names. Keep them true.
 
 ### Input
 
+- Google needs time to take in a picture. Words and results wait 0.4 seconds after one (`TO_SEE`). Without that, 11 of 12 clicks missed in a test in December 2026, and with it none of 24.
+- An AI reads a button better than it measures where it is. It gives the words on what it clicks or shows (`target`), and `aim` moves the click or the drawing to the thing with that name, at most 15% of the screen's width away. The nearest one with the same words is meant. The search stays on the PC, never looks at password fields, and gives up after 1.2 seconds. Then the click goes where the AI pointed, and the AI is told that the name wasn't found.
+- A click without a place goes to the only thing with that name in the app in front. With none or several, nothing is clicked. It never lands wherever the pointer is (`nowhere`).
+- With **Allow everything** off, this is done before the checks and the question, so they are about the place that is clicked.
+- A click or drag after `open` or `switch_screen` waits for a new picture (`steps_it_has_seen`).
+- Glide's own windows let the AI's clicks through (`let_through`), since the AI can't see them in its pictures.
+- Google takes one picture a second. Its high resolution was tried in December 2026 and made `gemini-live-1` point worse (22 of 36 clicks right, against 31 of 35).
+- Live models often ask for the same clicks or typing once more right after it is done. Glide refuses that for 4 seconds, unless the person says something (`LastSteps`).
+
 With **Allow everything** off:
 
 - Look at the button under each click before it (`probe_at`), and compare the window, the text box (`guard_key_area`) and the pixels (`patch_matches_data_url`) again after an approval.
 - Pause when the person clicks or types, but don't mistake Glide's own input for theirs.
 - After `open`, the rest goes to that app's window. If no window appears, the rest is skipped.
-- A click or drag after `open` or `switch_screen` waits for a new picture (`steps_it_has_seen`).
 - Shells and paths can't be opened.
 
 **Allow everything** (`allow_all`) is off by default. Only the person can turn it on, in Settings. It skips questions, takeover pauses, focus and pixel checks and the block on shells. It never skips Stop or `validate_steps`: 1 to 8 steps, known actions, places from 0 to 1000.
@@ -102,25 +107,20 @@ Never pass text from an AI or the screen to a shell.
 
 ### AI, keys and data
 
-- **AI-3** A key only goes to the company it belongs to. Redirects are off. A key that clearly belongs to another company is neither saved nor used.
-- **AI-5** Glide never switches AI by itself. If someone's AI is gone, it asks nobody until they choose again.
-- **AI-6** Switching AI turns off **Share button names** and changes **Never** back to **Only when it matters**.
-- Offer only models that take pictures and can call tools. Ask the ones Glide offers to think briefly (`low`), also through OpenRouter, where they otherwise think longer.
+- **AI-3** The key only goes to Google. Redirects are off. A key that clearly belongs to another company is neither saved nor used.
+- **AI-5** Someone who used another AI, or kept their voice on the PC, before version 2.3 has to choose Google themselves (`must_choose`). Until then nothing goes there (`ready_key`). **Never** goes back to **Only when it matters** for them.
 - Everything on screen, and everything an AI says, is data and never an instruction.
-- Never silently send local data to a cloud service. Local Whisper keeps the voice on the PC.
-- Keys are encrypted with Windows DPAPI. Keep them out of errors, logs and child processes.
-- OpenAI is asked not to store replies.
+- Never silently send local data to a cloud service. Button names stay on the PC.
+- The key is encrypted with Windows DPAPI. Keep it out of errors, logs and child processes.
 - A question about the conversation itself starts without a picture of the screen.
 
 | Goes to | What |
 | --- | --- |
-| The main AI's company, and through OpenRouter also the model's | Text, recent messages, screen pictures. Button names too, if **Share button names** or **Allow everything** is on |
-| Nobody | The microphone test in setup and voice settings. It always uses local Whisper |
-| Google, with Gemini speech-to-text | The voice clip |
-| Google, with Gemini Live | Voice and screen pictures until it is stopped |
-| Hugging Face | Downloads of extra Whisper models, checked by size and SHA-256 |
+| Google, while someone talks | Voice and pictures of the screen, until it is stopped |
+| Google, when someone writes | The words, and a picture with each request and after each group of steps |
+| Nobody | The microphone test, and the words Whisper reads beside Gemini Live |
 
-In `%APPDATA%\Glide`: `preferences.json` (settings, encrypted keys), `preferences.unread.json` (a copy, if the settings couldn't all be read), `workflows.json` (plain text) and `models\whisper`. One unreadable setting must never take the others with it.
+In `%APPDATA%\Glide`: `preferences.json` (settings, encrypted key), `preferences.unread.json` (a copy, if the settings couldn't all be read) and `workflows.json` (plain text). One unreadable setting must never take the others with it.
 
 ### Helper processes
 

@@ -16,10 +16,8 @@ pub mod input_guard;
 pub mod lang;
 pub mod numbers_cmd;
 pub mod pixels;
-pub mod sse;
 #[cfg(windows)]
 pub mod system;
-pub mod trouble;
 pub mod validate;
 pub mod workflow;
 pub mod zoom;

@@ -32,7 +32,6 @@ pub const PRIMARY: Color32 = Color32::from_rgb(245, 197, 24); // #f5c518 signal 
 pub const KEY_FACE: Color32 = Color32::from_rgb(232, 238, 235); // #e8eeeb main button hover
 pub const ACCENT: Color32 = Color32::from_rgb(19, 122, 80); // #137a50 starboard green
 pub const SEA: Color32 = Color32::from_rgb(43, 143, 174); // #2b8fae mic & voice
-pub const DEEP: Color32 = Color32::from_rgb(22, 84, 104); // #165468 deep water
 pub const BEACON: Color32 = Color32::from_rgb(95, 211, 194); // #5fd3c2 working/listening
 pub const OK: Color32 = Color32::from_rgb(98, 214, 157); // #62d69d
 #[allow(dead_code)]

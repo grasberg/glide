@@ -40,8 +40,9 @@ pub struct Step {
     pub effect: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
-    pub control_ref: Option<String>,
+    /// The words on the thing to click, so Glide can find it by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,24 +95,6 @@ fn is_valid_action(a: &str) -> bool {
     )
 }
 
-fn is_valid_control_ref(r: &str) -> bool {
-    // Exact format: `c` + 12 lowercase hex chars + `-` + 1..=99
-    let Some(rest) = r.strip_prefix('c') else {
-        return false;
-    };
-    let Some((hex, num)) = rest.split_once('-') else {
-        return false;
-    };
-    hex.len() == 12
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && !num.is_empty()
-        && num.len() <= 2
-        && !num.starts_with('0')
-        && num.bytes().all(|b| b.is_ascii_digit())
-}
-
 fn is_valid_effect(e: &str) -> bool {
     matches!(
         e,
@@ -127,7 +110,7 @@ fn is_safe_int(v: f64) -> bool {
 /// Validate an entire batch of 1..=8 steps before the first action executes.
 /// Canonicalizes `open` app names, `press` chords, and `switch_screen` indices in place.
 pub fn validate_steps(steps: &mut [Step], require_effect: bool) -> Result<(), ValidationError> {
-    validate_steps_with_refs(steps, require_effect, false, false)
+    validate_steps_with_options(steps, require_effect, false)
 }
 
 /// Same as `validate_steps`, with optional `allow_all` mode (opt-in user setting in Settings):
@@ -139,38 +122,11 @@ pub fn validate_steps_with_options(
     require_effect: bool,
     allow_all: bool,
 ) -> Result<(), ValidationError> {
-    validate_steps_with_refs(steps, require_effect, allow_all, false)
-}
-
-/// Same as `validate_steps_with_options`, optionally allowing single-use `click_control`
-/// references issued from the latest UIA control map (`^c[0-9a-f]{12}-[1-9][0-9]?$`).
-pub fn validate_steps_with_refs(
-    steps: &mut [Step],
-    require_effect: bool,
-    allow_all: bool,
-    allow_click_control: bool,
-) -> Result<(), ValidationError> {
     if steps.is_empty() || steps.len() > MAX_STEPS {
         return Err(ValidationError::InvalidStepCount(t("Expected 1–8 actions", "1 till 8 steg behövs")));
     }
 
     for s in steps.iter_mut() {
-        if s.action == "click_control" {
-            if !allow_click_control {
-                return Err(ValidationError::UnsupportedAction(t("Unsupported action", "Steget stöds inte")));
-            }
-            let valid_ref = s
-                .control_ref
-                .as_deref()
-                .is_some_and(is_valid_control_ref);
-            if !valid_ref {
-                return Err(ValidationError::InvalidField(t("Invalid control ref", "Okänd knapp")));
-            }
-            continue;
-        }
-        if s.control_ref.is_some() {
-            return Err(ValidationError::UnsupportedAction(t("Unsupported action", "Steget stöds inte")));
-        }
         if !is_valid_action(&s.action) {
             return Err(ValidationError::UnsupportedAction(t("Unsupported action", "Steget stöds inte")));
         }
@@ -415,24 +371,6 @@ mod tests {
         }];
         assert!(validate_steps_with_options(&mut allowed_shell, true, true).is_ok());
         assert_eq!(allowed_shell[0].effect.as_deref(), Some("none"));
-
-        // `click_control` is rejected without active refs and accepted with valid ref format
-        let mut cc = vec![Step {
-            action: "click_control".into(),
-            control_ref: Some("c0123456789ab-7".into()),
-            effect: Some("none".into()),
-            ..Default::default()
-        }];
-        assert!(validate_steps(&mut cc, true).is_err());
-        assert!(validate_steps_with_refs(&mut cc, true, false, true).is_ok());
-
-        let mut cc_bad = vec![Step {
-            action: "click_control".into(),
-            control_ref: Some("bad-ref".into()),
-            effect: Some("none".into()),
-            ..Default::default()
-        }];
-        assert!(validate_steps_with_refs(&mut cc_bad, true, true, true).is_err());
 
         // `drag` requires finite 0..=1000 start and destination coords
         let mut drag_ok = vec![Step {

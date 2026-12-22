@@ -23,11 +23,7 @@ body:
       options:
         - Before setup or during installation
         - Built-in command
-        - Gemini Live · Google AI Studio
-        - OpenRouter API
-        - Google Gemini API
-        - OpenAI API
-        - Claude API
+        - Google Gemini Live
         - Other or unknown
   - type: dropdown
     id: priority

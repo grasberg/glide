@@ -60,11 +60,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, ClipCursor, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetAncestor, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SendMessageTimeoutW,
-    SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, GUITHREADINFO,
+    SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW, ShowWindow,
+    WindowFromPoint, GA_ROOT, GUITHREADINFO,
     GWL_EXSTYLE, GWL_STYLE, SMTO_ABORTIFHUNG, SW_RESTORE,
-    SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WS_EX_TOOLWINDOW,
+    SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1062,6 +1063,44 @@ pub fn pin_cursor(x: i32, y: i32) {
 pub fn unpin_cursor() {
     unsafe {
         ClipCursor(ptr::null());
+    }
+}
+
+/// Glide's windows as they were before they let clicks through.
+pub struct LetThrough(Vec<(isize, i32)>);
+
+/// Let input through Glide's own windows at these places for as long as this is
+/// kept. Glide isn't in the pictures an AI gets, so an AI may well point at
+/// something behind the bar.
+pub fn let_through(places: &[(i32, i32)]) -> LetThrough {
+    let mut before = Vec::new();
+    for &(x, y) in places {
+        // Another one of them may lie below.
+        for _ in 0..4 {
+            unsafe {
+                let hwnd = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+                let mut pid = 0u32;
+                if hwnd.is_null()
+                    || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+                    || pid != std::process::id()
+                    || before.iter().any(|(seen, _)| *seen == hwnd as isize)
+                {
+                    break;
+                }
+                let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                before.push((hwnd as isize, style));
+                SetWindowLongW(hwnd, GWL_EXSTYLE, style | (WS_EX_LAYERED | WS_EX_TRANSPARENT) as i32);
+            }
+        }
+    }
+    LetThrough(before)
+}
+
+impl Drop for LetThrough {
+    fn drop(&mut self) {
+        for (hwnd, style) in self.0.drain(..) {
+            unsafe { SetWindowLongW(hwnd as HWND, GWL_EXSTYLE, style) };
+        }
     }
 }
 

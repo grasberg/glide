@@ -4,18 +4,15 @@ mod audio_io;
 mod config;
 mod draw;
 mod executor;
-mod live_duplex;
-mod models;
+mod google;
 mod overlay;
-mod providers;
 mod servers;
 mod theme;
 
 use glide_core::lang::t;
 use glide_core::tf;
 use crate::config::{
-    AppConfig, CursorSpeed, Language, OverlayStyle, Provider, ReviewMode, SpeechMode,
-    GEMINI_LIVE_MODELS, GEMINI_LIVE_VOICES, GEMINI_STT_MODELS,
+    AppConfig, CursorSpeed, Language, OverlayStyle, ReviewMode, GEMINI_LIVE_VOICES, KEY_PAGE,
 };
 use crate::executor::{AppCommand, ApprovalPrompt, RuntimeHandle, UiEvent};
 use crate::theme::{
@@ -24,8 +21,8 @@ use crate::theme::{
     draw_close_icon, draw_mic_icon, draw_sail_logo, draw_sea_chart_bg, draw_sea_swell,
     draw_sliders_icon, font_mono, font_regular, font_semibold, link_button, primary_button,
     quiet_button, radio_choice_row, segmented_row, settings_nav_row, settings_toggle_row, stop_square_button,
-    WaveMode, DEEP, FILL, FILL_HOVER, LINE, OK, PORT, PRIMARY, RADIUS_CARD,
-    RADIUS_CONTROL, RADIUS_TILE, SEA, STOP, SURFACE_CARD, SURFACE_TOP, TEXT, TEXT_2, TEXT_3, WARN,
+    WaveMode, FILL, FILL_HOVER, LINE, OK, PORT, RADIUS_CARD,
+    RADIUS_CONTROL, RADIUS_TILE, SEA, STOP, SURFACE_TOP, TEXT, TEXT_2, TEXT_3, WARN,
     WELL,
 };
 use eframe::egui;
@@ -56,27 +53,19 @@ const APPROVAL_TIMEOUT_SECS: f32 = 24.0;
 
 const HOTKEY_CHOICES: [&str; 3] = ["Ctrl+Space", "Alt+Space", "Ctrl+Shift+Space"];
 
-/// All of a provider's models that work in Glide, in Settings → Your AI.
-enum ModelList {
-    Loading,
-    Ready(Vec<String>),
-    Failed(String),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
     Bar,
     Reply,
     Approval,
     SettingsRoot,
-    SettingsAi,
+    SettingsKey,
     SettingsVoice,
     SettingsAskBefore,
     SettingsScreen,
     SettingsShortcut,
     SettingsMore,
     SetupWelcome,
-    SetupChooseAi,
     SetupKey,
     SetupMic,
     SetupTry,
@@ -120,6 +109,14 @@ enum Tried {
 }
 
 /// The first things to say to Glide.
+/// What leaves the PC, on the pages where someone gives a key.
+fn what_google_gets() -> &'static str {
+    t(
+        "While you talk to Glide, Google gets your voice and pictures of the screen. When you write, it gets your words and a picture, and a new one after each step.",
+        "Medan du pratar med Glide får Google din röst och bilder av skärmen. När du skriver får den orden och en bild, och en ny efter varje steg.",
+    )
+}
+
 fn things_to_try() -> [&'static str; 2] {
     [
         t("Open Notepad", "Öppna Anteckningar"),
@@ -188,7 +185,6 @@ struct GlideApp {
     cfg: AppConfig,
     draft_cfg: AppConfig,
     draft_key_input: String,
-    draft_gemini_key_input: String,
     runtime: RuntimeHandle,
     ui_rx: mpsc::Receiver<UiEvent>,
 
@@ -227,14 +223,9 @@ struct GlideApp {
     unfinished: Option<(String, bool)>,
     mic_test: MicTest,
     tried: [Tried; 2],
-    verify_status: Option<Result<String, String>>,
-    /// Every model from this provider, once someone asked to see them.
-    all_models: Option<(Provider, ModelList)>,
-    model_search: String,
+    /// What happened to the typed key.
+    key_msg: Option<Result<String, String>>,
     pending_approval: Option<PendingApproval>,
-    whisper_dl: Option<(String, u64, u64)>,
-    whisper_dl_msg: Option<Result<String, String>>,
-    gemini_voice_key_msg: Option<Result<String, String>>,
 }
 
 struct TrayMenu {
@@ -336,9 +327,9 @@ impl GlideApp {
 
         let initial_view = start_view_override.unwrap_or_else(|| {
             if cfg.needs_setup() {
-                // Someone whose AI is gone already knows Glide.
-                if cfg.old_ai.is_some() {
-                    ActiveView::SetupChooseAi
+                // Someone who used another AI already knows Glide.
+                if cfg.must_choose {
+                    ActiveView::SetupKey
                 } else {
                     ActiveView::SetupWelcome
                 }
@@ -359,7 +350,6 @@ impl GlideApp {
         Self {
             draft_cfg: cfg.clone(),
             draft_key_input: String::new(),
-            draft_gemini_key_input: String::new(),
             cfg,
             runtime,
             ui_rx,
@@ -391,18 +381,12 @@ impl GlideApp {
             unfinished: None,
             mic_test: MicTest::Off,
             tried: [Tried::No, Tried::No],
-            verify_status: None,
-            all_models: None,
-            model_search: String::new(),
+            key_msg: None,
             pending_approval: None,
-            whisper_dl: None,
-            whisper_dl_msg: None,
-            gemini_voice_key_msg: None,
         }
     }
 
     fn save_config_now(&mut self) {
-        self.draft_cfg.voice_live = self.draft_cfg.speech_mode == SpeechMode::GeminiLive;
         let hk_changed = self.draft_cfg.hotkey != self.cfg.hotkey;
         self.cfg = self.draft_cfg.clone();
         if hk_changed {
@@ -523,47 +507,13 @@ impl GlideApp {
                     self.monitors = mons;
                     self.selected_screen = idx;
                 }
-                UiEvent::ModelList { provider, result } => {
-                    // A late answer for a provider that is no longer shown is dropped.
-                    if let Some((shown, list @ ModelList::Loading)) = &mut self.all_models {
-                        if *shown == provider {
-                            *list = match result {
-                                Ok(models) => ModelList::Ready(models),
-                                Err(e) => ModelList::Failed(e),
-                            };
-                        }
-                    }
-                }
-                UiEvent::VerifyResult(res) => {
-                    self.verify_status = Some(res);
+                UiEvent::KeyChecked(result) => {
+                    self.key_msg = Some(result);
                 }
                 UiEvent::DiagnosticReport(report) => {
                     self.reply_text = report;
                     self.error_text = None;
                     self.view = ActiveView::Reply;
-                }
-                UiEvent::WhisperDownloadProgress {
-                    model_id,
-                    downloaded,
-                    total,
-                } => {
-                    self.whisper_dl = Some((model_id, downloaded, total));
-                    self.whisper_dl_msg = None;
-                }
-                UiEvent::WhisperDownloadDone { model_id, result } => {
-                    self.whisper_dl = None;
-                    if result.is_ok() {
-                        self.cfg.whisper_model = model_id.clone();
-                        self.draft_cfg.whisper_model = model_id;
-                    }
-                    self.whisper_dl_msg = Some(result);
-                }
-                UiEvent::WhisperModelDeleted(model_id) => {
-                    if self.cfg.whisper_model == model_id {
-                        self.cfg.whisper_model = "base-q5_1".to_string();
-                        self.draft_cfg.whisper_model = "base-q5_1".to_string();
-                    }
-                    self.whisper_dl_msg = Some(Ok(t("Model deleted.", "Modellen är borttagen.").to_string()));
                 }
             }
         }
@@ -664,7 +614,7 @@ impl GlideApp {
     fn open_settings(&mut self) {
         self.draft_cfg = self.cfg.clone();
         self.draft_key_input.clear();
-        self.verify_status = None;
+        self.key_msg = None;
         self.mic_devices = audio_io::list_input_devices();
         self.view = ActiveView::SettingsRoot;
     }
@@ -1215,28 +1165,21 @@ impl GlideApp {
             Stroke::new(1.0_f32, LINE),
         );
 
-        let ai_sub = format!("{}, {}", self.cfg.provider.label(), self.cfg.model);
-        if settings_nav_row(ui, t("Your AI", "Din AI"), Some(&ai_sub), None).clicked() {
+        let key_sub = self.cfg.api_key_status();
+        if settings_nav_row(ui, "Google Gemini", Some(&key_sub), None).clicked() {
             self.draft_cfg = self.cfg.clone();
             self.draft_key_input.clear();
-            self.verify_status = None;
-            self.view = ActiveView::SettingsAi;
+            self.key_msg = None;
+            self.view = ActiveView::SettingsKey;
         }
 
-        let voice_sub = match self.cfg.speech_mode {
-            SpeechMode::LocalWhisper => {
-                let label = crate::config::find_whisper_spec(&self.cfg.whisper_model)
-                    .map(|s| s.label)
-                    .unwrap_or("Base (q5_1)");
-                tf!("Local Whisper · {label}", "Lokal Whisper · {label}")
-            }
-            SpeechMode::GeminiStt => t("Gemini STT (cloud speech-to-text)", "Gemini STT (tal till text i molnet)").to_string(),
-            SpeechMode::GeminiLive => t("Gemini Live (voice & live screen)", "Gemini Live (röst och skärm direkt)").to_string(),
+        let voice_sub = if self.cfg.gemini_live_reply_audio {
+            tf!("Answers aloud · {}", "Svarar med röst · {}", self.cfg.gemini_live_voice)
+        } else {
+            t("Answers in text", "Svarar med text").to_string()
         };
         if settings_nav_row(ui, t("Voice", "Röst"), Some(&voice_sub), None).clicked() {
             self.draft_cfg = self.cfg.clone();
-            self.draft_gemini_key_input.clear();
-            self.gemini_voice_key_msg = None;
             self.mic_devices = audio_io::list_input_devices();
             self.view = ActiveView::SettingsVoice;
         }
@@ -1289,549 +1232,124 @@ impl GlideApp {
         if self.draft_key_input.trim().is_empty() {
             return true;
         }
-        match self
-            .draft_cfg
-            .set_api_key(self.draft_cfg.provider, &self.draft_key_input)
-        {
+        match self.draft_cfg.set_api_key(&self.draft_key_input) {
             Ok(()) => {
                 self.draft_key_input.clear();
                 true
             }
             Err(e) => {
-                self.verify_status = Some(Err(e));
+                self.key_msg = Some(Err(e));
                 false
             }
         }
     }
 
-    fn key_status_color(&self, provider: Provider) -> Color32 {
-        if self.draft_cfg.has_key_for(provider) {
-            OK
-        } else {
-            WARN
+    /// Save the typed key and start using Google. False when there is no key to use.
+    fn use_key(&mut self) -> bool {
+        if !self.keep_typed_key() {
+            return false;
         }
+        let chosen = AppConfig { must_choose: false, ..self.draft_cfg.clone() };
+        if let Err(why) = chosen.ready_key() {
+            self.key_msg = Some(Err(why));
+            return false;
+        }
+        self.draft_cfg.must_choose = false;
+        self.draft_cfg.setup_done = true;
+        self.save_config_now();
+        true
     }
 
-    fn open_external_link(&mut self, url: &str, for_voice: bool) {
-        if let Err(e) = glide_core::system::open_https_url(url) {
-            if for_voice {
-                self.gemini_voice_key_msg = Some(Err(e.to_string()));
-            } else {
-                self.verify_status = Some(Err(e.to_string()));
-            }
-        }
-    }
-
-    fn draw_api_key_overview_card(&mut self, ui: &mut egui::Ui) {
-        let main_p = self.draft_cfg.provider;
-        let main_env = main_p.env_key_name();
-        let main_status = self.draft_cfg.api_key_status(main_p);
-        let gemini_status = self.draft_cfg.api_key_status(Provider::Gemini);
-        let voice_note = match self.draft_cfg.speech_mode {
-            SpeechMode::LocalWhisper => {
-                t("Only needed if Voice is set to Gemini STT or Live.", "Behövs bara om Röst är inställd på Gemini STT eller Live.")
-            }
-            SpeechMode::GeminiStt => t("Active now for Gemini STT (cloud transcription).", "Används nu för Gemini STT (tal till text i molnet)."),
-            SpeechMode::GeminiLive => t("Active now for Gemini Live (voice & live screen).", "Används nu för Gemini Live (röst och skärm direkt)."),
-        };
-        let mut clicked_url: Option<&'static str> = None;
-
-        egui::Frame::new()
-            .fill(SURFACE_CARD)
-            .stroke(Stroke::new(1.0_f32, LINE))
-            .corner_radius(CornerRadius::same(RADIUS_CARD))
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(t("API keys — what each key is for", "API-nycklar – vad de används till"))
-                        .color(TEXT)
-                        .font(font_semibold(13.5)),
-                );
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(t("Main AI (screen & actions)", "Huvud-AI (skärm och handlingar)"))
-                            .color(TEXT)
-                            .font(font_semibold(13.0)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(&main_status)
-                                .color(self.key_status_color(main_p))
-                                .font(font_regular(13.0)),
-                        );
-                    });
-                });
-                ui.label(
-                    egui::RichText::new(tf!(
-                        "{} · {main_env} — Reads screenshots & chooses actions.", "{} · {main_env} – Läser skärmbilder och väljer vad som ska göras.",
-                        main_p.label()
-                    ))
-                    .color(TEXT_3)
-                    .font(font_regular(13.0)),
-                );
-                let (url, name) = main_p.api_key_url();
-                ui.add_space(2.0);
-                if link_button(ui, &tf!("Get key on {name}", "Hämta nyckel hos {name}"), url).clicked() {
-                    clicked_url = Some(url);
-                }
-
-                ui.add_space(6.0);
-                let div_y = ui.cursor().top();
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(ui.min_rect().left(), div_y),
-                        Pos2::new(ui.min_rect().right(), div_y),
-                    ],
-                    Stroke::new(1.0_f32, LINE),
-                );
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(t("Voice / Speech (Gemini)", "Röst och tal (Gemini)"))
-                            .color(TEXT)
-                            .font(font_semibold(13.0)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(&gemini_status)
-                                .color(self.key_status_color(Provider::Gemini))
-                                .font(font_regular(13.0)),
-                        );
-                    });
-                });
-                ui.label(
-                    egui::RichText::new(tf!(
-                        "Google Gemini · GEMINI_API_KEY — {voice_note}", "Google Gemini · GEMINI_API_KEY – {voice_note}"
-                    ))
-                    .color(TEXT_3)
-                    .font(font_regular(13.0)),
-                );
-                let (url, name) = Provider::Gemini.api_key_url();
-                ui.add_space(2.0);
-                if link_button(ui, &tf!("Get key on {name}", "Hämta nyckel hos {name}"), url).clicked() {
-                    clicked_url = Some(url);
-                }
-            });
-
-        if let Some(url) = clicked_url {
-            self.open_external_link(url, false);
-        }
-    }
-
-    fn draw_gemini_voice_key_card(&mut self, ui: &mut egui::Ui) {
-        let status = self.draft_cfg.api_key_status(Provider::Gemini);
-        let has_key = self.draft_cfg.has_key_for(Provider::Gemini);
-        let main_p = self.draft_cfg.provider;
-        let mut open_url: Option<&'static str> = None;
-
-        egui::Frame::new()
-            .fill(SURFACE_CARD)
-            .stroke(Stroke::new(
-                1.0_f32,
-                if has_key { LINE } else { WARN },
-            ))
-            .corner_radius(CornerRadius::same(RADIUS_CARD))
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(t("Gemini Voice API key", "API-nyckel för Gemini-röst"))
-                            .color(TEXT)
-                            .font(font_semibold(13.5)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(&status)
-                                .color(self.key_status_color(Provider::Gemini))
-                                .font(font_regular(13.0)),
-                        );
-                    });
-                });
-                ui.add_space(4.0);
-                let note = if main_p == Provider::Gemini {
-                    t("Uses GEMINI_API_KEY — shared with Google Gemini in Your AI.", "Använder GEMINI_API_KEY, samma som Google Gemini under Din AI.")
-                        .to_string()
-                } else {
-                    tf!(
-                        "Uses GEMINI_API_KEY for Voice only (shared with Google Gemini in Your AI). Your main AI stays {}.", "Använder GEMINI_API_KEY bara för rösten (samma som Google Gemini under Din AI). Din huvud-AI är fortfarande {}.",
-                        main_p.label()
-                    )
-                };
-                ui.label(
-                    egui::RichText::new(note)
-                        .color(TEXT_3)
-                        .font(font_regular(13.0)),
-                );
-                let (url, name) = Provider::Gemini.api_key_url();
-                ui.add_space(4.0);
-                if link_button(ui, &tf!("Get Gemini API key on {name}", "Hämta Gemini-nyckel hos {name}"), url).clicked() {
-                    open_url = Some(url);
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let input_w = (ui.available_width() - 92.0).max(140.0);
-                    egui::Frame::new()
-                        .fill(WELL)
-                        .corner_radius(CornerRadius::same(RADIUS_TILE))
-                        .inner_margin(egui::Margin::symmetric(10, 7))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.draft_gemini_key_input)
-                                    .frame(false)
-                                    .password(true)
-                                    .font(font_mono(13.0))
-                                    .hint_text(if has_key {
-                                        t("Saved — paste to replace", "Sparad – klistra in ny")
-                                    } else {
-                                        t("Paste GEMINI_API_KEY...", "Klistra in GEMINI_API_KEY...")
-                                    })
-                                    .desired_width(input_w - 20.0),
-                            );
-                        });
-                    ui.add_space(8.0);
-                    let can_save = !self.draft_gemini_key_input.trim().is_empty();
-                    if primary_button(ui, t("Save key", "Spara"), vec2(84.0, 34.0), can_save).clicked() {
-                        match self
-                            .draft_cfg
-                            .set_api_key(Provider::Gemini, &self.draft_gemini_key_input)
-                        {
-                            Ok(()) => {
-                                self.draft_gemini_key_input.clear();
-                                self.save_config_now();
-                                self.gemini_voice_key_msg =
-                                    Some(Ok(t("Gemini Voice key saved (encrypted).", "Nyckeln för Gemini-röst är sparad (krypterad).").to_string()));
-                            }
-                            Err(e) => {
-                                self.gemini_voice_key_msg = Some(Err(e));
-                            }
-                        }
-                    }
-                });
-                if let Some(ref msg) = self.gemini_voice_key_msg {
-                    ui.add_space(6.0);
-                    match msg {
-                        Ok(t) => {
-                            ui.label(
-                                egui::RichText::new(t).color(OK).font(font_regular(13.0)),
-                            );
-                        }
-                        Err(e) => {
-                            ui.label(
-                                egui::RichText::new(e).color(STOP).font(font_regular(13.0)),
-                            );
-                        }
-                    }
-                }
-            });
-        if let Some(url) = open_url {
-            self.open_external_link(url, true);
-        }
-    }
-
-    /// Every model from the provider that works in Glide, after a button press.
-    fn draw_all_models(&mut self, ui: &mut egui::Ui) {
-        let provider = self.draft_cfg.provider;
-        ui.add_space(8.0);
-        let list = match &self.all_models {
-            Some((shown, list)) if *shown == provider => list,
-            _ => {
-                if quiet_button(ui, t("Show all models", "Visa alla modeller"), vec2(150.0, 32.0)).clicked() {
-                    let mut cfg = self.draft_cfg.clone();
-                    let key = self.draft_key_input.trim();
-                    let set = if key.is_empty() { Ok(()) } else { cfg.set_api_key(provider, key) };
-                    let list = match set {
-                        Ok(()) => {
-                            let _ = self.runtime.cmd_tx.send(AppCommand::ListModels(cfg));
-                            ModelList::Loading
-                        }
-                        Err(e) => ModelList::Failed(e),
-                    };
-                    self.model_search.clear();
-                    self.all_models = Some((provider, list));
-                }
-                return;
-            }
-        };
-        let models = match list {
-            ModelList::Loading => {
-                ui.label(
-                    egui::RichText::new(tf!("Getting the list from {}…", "Hämtar listan från {}…", provider.label()))
-                        .color(TEXT_3)
-                        .font(font_regular(13.0)),
-                );
-                return;
-            }
-            ModelList::Failed(e) => {
-                ui.label(egui::RichText::new(e).color(STOP).font(font_regular(13.0)));
-                ui.add_space(4.0);
-                if quiet_button(ui, t("Try again", "Försök igen"), vec2(110.0, 32.0)).clicked() {
-                    self.all_models = None;
-                }
-                return;
-            }
-            ModelList::Ready(models) => models,
-        };
-
+    /// The field for the key, where to get one and what happened to it.
+    fn draw_key_field(&mut self, ui: &mut egui::Ui) {
+        let saved = self.draft_cfg.api_key().is_some();
         egui::Frame::new()
             .fill(WELL)
             .corner_radius(CornerRadius::same(RADIUS_TILE))
-            .inner_margin(egui::Margin::symmetric(10, 7))
+            .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.model_search)
+                    egui::TextEdit::singleline(&mut self.draft_key_input)
                         .frame(false)
-                        .font(font_regular(13.5))
-                        .hint_text(tf!("Search {} models that work in Glide", "Sök bland {} modeller som fungerar i Glide", models.len()))
+                        .password(true)
+                        .font(font_mono(14.0))
+                        .hint_text(if saved {
+                            t("Saved. Paste to replace it", "Sparad. Klistra in för att byta")
+                        } else {
+                            t("Paste your key from Google", "Klistra in din nyckel från Google")
+                        })
                         .desired_width(f32::INFINITY),
                 );
             });
-        ui.add_space(4.0);
-        let query = self.model_search.trim().to_lowercase();
-        let found: Vec<_> = models
-            .iter()
-            .filter(|id| query.split_whitespace().all(|w| id.to_lowercase().contains(w)))
-            .collect();
-        if found.is_empty() {
-            ui.label(
-                egui::RichText::new(t("Nothing found. Try another name.", "Inget hittades. Prova ett annat namn."))
-                    .color(TEXT_3)
-                    .font(font_regular(13.0)),
-            );
-            return;
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(t(
+                "Encrypted by Windows and only ever sent to Google.",
+                "Krypteras av Windows och skickas bara till Google.",
+            ))
+            .color(OK)
+            .font(font_regular(13.0)),
+        );
+        ui.add_space(6.0);
+        let (url, name) = KEY_PAGE;
+        if link_button(ui, &tf!("Get a key at {name}", "Hämta en nyckel hos {name}"), url).clicked() {
+            if let Err(e) = glide_core::system::open_https_url(url) {
+                self.key_msg = Some(Err(e.to_string()));
+            }
         }
-        let mut picked = None;
-        egui::ScrollArea::vertical()
-            .id_salt("all_models")
-            .max_height(220.0)
-            .auto_shrink([false, true])
-            .show_rows(ui, 24.0, found.len(), |ui, rows| {
-                for id in &found[rows] {
-                    ui.horizontal(|ui| {
-                        ui.set_height(24.0);
-                        let on = self.draft_cfg.model.trim() == id.as_str();
-                        let text = egui::RichText::new(id.as_str()).font(font_mono(13.0));
-                        let row = egui::Button::new(text).selected(on).frame(on).truncate();
-                        if ui.add(row).on_hover_text(id.as_str()).clicked() {
-                            picked = Some(id.to_string());
-                        }
-                    });
-                }
-            });
-        if let Some(id) = picked {
-            self.draft_cfg.model = id;
-            self.verify_status = None;
+        if let Some(msg) = &self.key_msg {
+            ui.add_space(8.0);
+            let (text, color) = match msg {
+                Ok(text) => (text, OK),
+                Err(text) => (text, STOP),
+            };
+            ui.add(egui::Label::new(egui::RichText::new(text).color(color).font(font_regular(13.5))).wrap());
         }
     }
 
-    fn draw_settings_ai(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let mut ai_clicked_url: Option<&'static str> = None;
-        self.draw_subpage_header(ui, ctx, t("Your AI", "Din AI"));
-        let scroll_h = (ui.available_height() - 62.0).max(160.0);
-        egui::ScrollArea::vertical()
-            .max_height(scroll_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(16, 12))
-                    .show(ui, |ui| {
-                        self.draw_api_key_overview_card(ui);
-                        ui.add_space(12.0);
-
-                        ui.label(
-                            egui::RichText::new(t("Main AI provider", "Leverantör för huvud-AI"))
-                                .color(TEXT_2)
-                                .font(font_regular(13.0)),
-                        );
-                        ui.add_space(4.0);
-                        egui::ComboBox::from_id_salt("ai_provider")
-                            .selected_text(self.draft_cfg.provider.label())
-                            .width(ui.available_width())
-                            .show_ui(ui, |ui| {
-                                for p in Provider::ALL {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.draft_cfg.provider,
-                                            p,
-                                            p.label(),
-                                        )
-                                        .changed()
-                                    {
-                                        self.draft_cfg.model = p.default_model().to_string();
-                                        self.verify_status = None;
-                                    }
-                                }
-                            });
-
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(t("Model", "Modell"))
-                                .color(TEXT_2)
-                                .font(font_regular(13.0)),
-                        );
-                        ui.add_space(4.0);
-                        let provider = self.draft_cfg.provider;
-                        let choices = models::choices(provider);
-                        egui::ComboBox::from_id_salt("ai_model")
-                            .selected_text(&self.draft_cfg.model)
-                            .width(ui.available_width())
-                            .show_ui(ui, |ui| {
-                                for c in choices {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.draft_cfg.model,
-                                            c.id.to_string(),
-                                            c.id,
-                                        )
-                                        .changed()
-                                    {
-                                        self.verify_status = None;
-                                    }
-                                }
-                            });
-                        ui.add_space(6.0);
-                        egui::Frame::new()
-                            .fill(WELL)
-                            .corner_radius(CornerRadius::same(RADIUS_TILE))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.draft_cfg.model)
-                                        .frame(false)
-                                        .font(font_mono(13.5))
-                                        .hint_text(t("Or type another model", "Eller skriv en annan modell"))
-                                        .desired_width(f32::INFINITY),
-                                );
-                            });
-                        let note = models::note(provider, &self.draft_cfg.model);
-                        if !note.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(note)
-                                    .color(TEXT_3)
-                                    .font(font_regular(13.0)),
-                            );
-                        }
-                        self.draw_all_models(ui);
-
-                        ui.add_space(10.0);
-                        let has = self.draft_cfg.has_key_for(self.draft_cfg.provider);
-                        let env_name = provider.env_key_name();
-                        ui.label(
-                            egui::RichText::new(tf!(
-                                "{} API key ({env_name}) — for main AI", "API-nyckel för {} ({env_name}) – till huvud-AI",
-                                self.draft_cfg.provider.label()
-                            ))
-                            .color(TEXT_2)
-                            .font(font_regular(13.0)),
-                        );
-                        ui.add_space(4.0);
-                        egui::Frame::new()
-                            .fill(WELL)
-                            .corner_radius(CornerRadius::same(RADIUS_TILE))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.draft_key_input)
-                                        .frame(false)
-                                        .password(true)
-                                        .font(font_mono(13.5))
-                                        .hint_text(if has {
-                                            t("Saved (encrypted) — paste to replace", "Sparad (krypterad) – klistra in för att byta")
-                                        } else {
-                                            t("Paste API key...", "Klistra in API-nyckel...")
-                                        })
-                                        .desired_width(f32::INFINITY),
-                                );
-                            });
-                        ui.add_space(4.0);
-                        let purpose_hint = if self.draft_cfg.provider == Provider::Gemini {
-                            t("Reads screenshots & runs actions. Also used for Gemini STT and Gemini Live in Voice.", "Läser skärmbilder och utför saker. Används också för Gemini STT och Gemini Live under Röst.")
-                        } else {
-                            t("Reads screenshots & runs actions. Gemini Voice uses GEMINI_API_KEY in Settings → Voice.", "Läser skärmbilder och utför saker. Gemini-rösten använder GEMINI_API_KEY i Inställningar → Röst.")
-                        };
-                        ui.label(
-                            egui::RichText::new(purpose_hint)
-                                .color(TEXT_3)
-                                .font(font_regular(13.0)),
-                        );
-                        let (url, name) = provider.api_key_url();
-                        ui.add_space(4.0);
-                        if link_button(ui, &tf!("Get {name} API key", "Hämta API-nyckel hos {name}"), url).clicked() {
-                            ai_clicked_url = Some(url);
-                        }
-
-                        if let Some(ref res) = self.verify_status {
-                            ui.add_space(8.0);
-                            match res {
-                                Ok(msg) => {
-                                    ui.label(
-                                        egui::RichText::new(msg).color(OK).font(font_regular(13.5)),
-                                    );
-                                }
-                                Err(err) => {
-                                    ui.label(
-                                        egui::RichText::new(err)
-                                            .color(STOP)
-                                            .font(font_regular(13.5)),
-                                    );
-                                }
-                            }
-                        }
-                    });
-            });
-
-        let bar_y = ui.cursor().top();
-        ui.painter().line_segment(
-            [Pos2::new(16.0, bar_y), Pos2::new(BAR_SHEET_W - 16.0, bar_y)],
-            Stroke::new(1.0_f32, LINE),
-        );
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(16, 12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if quiet_button(ui, t("Test", "Testa"), vec2(90.0, 36.0)).clicked() {
-                        let mut test_cfg = self.draft_cfg.clone();
-                        let set = if self.draft_key_input.trim().is_empty() {
-                            Ok(())
-                        } else {
-                            test_cfg.set_api_key(test_cfg.provider, &self.draft_key_input)
-                        };
-                        match set {
-                            Ok(()) => {
-                                self.verify_status =
-                                    Some(Ok(tf!("Testing {}…", "Testar {}…", test_cfg.model.trim())));
-                                let _ =
-                                    self.runtime.cmd_tx.send(AppCommand::VerifyConfig(test_cfg));
-                            }
-                            Err(e) => self.verify_status = Some(Err(e)),
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary_button(ui, t("Save", "Spara"), vec2(110.0, 36.0), true).clicked()
-                            && self.keep_typed_key()
-                        {
-                            // AI-6: switching AI resets t("Never", "Aldrig") back to t("Only when it matters", "Bara när det spelar roll")
-                            // and turns off t("Share button names", "Dela knappnamn").
-                            if self.draft_cfg.provider != self.cfg.provider {
-                                if self.draft_cfg.review == ReviewMode::Never {
-                                    self.draft_cfg.review = ReviewMode::Matters;
-                                }
-                                self.draft_cfg.share_controls = false;
-                            }
-                            self.draft_cfg.setup_done = true;
-                            self.draft_cfg.old_ai = None;
-                            self.save_config_now();
-                            self.view = ActiveView::SettingsRoot;
-                        }
-                    });
-                });
-            });
-        if let Some(url) = ai_clicked_url {
-            self.open_external_link(url, false);
+    /// Ask Google about the typed key, or the saved one.
+    fn test_key(&mut self) {
+        let mut cfg = self.draft_cfg.clone();
+        let typed = self.draft_key_input.trim();
+        if let Err(e) = if typed.is_empty() { Ok(()) } else { cfg.set_api_key(typed) } {
+            self.key_msg = Some(Err(e));
+            return;
         }
+        self.key_msg = Some(Ok(t("Testing the key…", "Testar nyckeln…").to_string()));
+        let _ = self.runtime.cmd_tx.send(AppCommand::CheckKey(cfg));
+    }
+
+    fn draw_settings_key(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.draw_subpage_header(ui, ctx, "Google Gemini");
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 14)).show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(what_google_gets()).color(TEXT_2).font(font_regular(13.5)),
+                )
+                .wrap(),
+            );
+            ui.add_space(14.0);
+            ui.label(
+                egui::RichText::new(t("API key", "API-nyckel")).color(TEXT_2).font(font_regular(13.0)),
+            );
+            ui.add_space(4.0);
+            self.draw_key_field(ui);
+        });
+        let bottom = Rect::from_min_max(
+            Pos2::new(ui.max_rect().left() + 16.0, ui.max_rect().bottom() - 50.0),
+            Pos2::new(ui.max_rect().right() - 16.0, ui.max_rect().bottom() - 14.0),
+        );
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bottom));
+        row.horizontal(|ui| {
+            if quiet_button(ui, t("Test", "Testa"), vec2(90.0, 36.0)).clicked() {
+                self.test_key();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_button(ui, t("Save", "Spara"), vec2(110.0, 36.0), true).clicked() && self.use_key() {
+                    self.view = ActiveView::SettingsRoot;
+                }
+            });
+        });
     }
 
     fn draw_settings_voice(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1856,461 +1374,49 @@ impl GlideApp {
                     self.save_config_now();
                 }
 
+                let reply_idx = if self.draft_cfg.gemini_live_reply_audio { 0 } else { 1 };
+                if let Some(pick) = segmented_row(
+                    ui,
+                    t("Reply mode", "Svarar med"),
+                    &[t("Voice & text", "Röst och text"), t("Text only", "Bara text")],
+                    reply_idx,
+                ) {
+                    self.draft_cfg.gemini_live_reply_audio = pick == 0;
+                    self.save_config_now();
+                }
+
+                let mut act_early = self.draft_cfg.act_while_speaking;
+                if settings_toggle_row(
+                    ui,
+                    t("Act while speaking", "Agera medan du pratar"),
+                    Some(t("Open an app before you finish the sentence", "Öppna ett program innan du har pratat klart")),
+                    &mut act_early,
+                ) {
+                    self.draft_cfg.act_while_speaking = act_early;
+                    self.save_config_now();
+                }
+
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(16, 10))
                     .show(ui, |ui| {
                         ui.label(
-                            egui::RichText::new(t("Speech engine", "Talmotor"))
+                            egui::RichText::new(t("Gemini’s voice", "Geminis röst"))
                                 .color(TEXT_2)
                                 .font(font_regular(13.0)),
                         );
-                    });
-
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(8, 0))
-                    .show(ui, |ui| {
-                        if radio_choice_row(
-                            ui,
-                            self.draft_cfg.speech_mode == SpeechMode::LocalWhisper,
-                            t("Local Whisper", "Lokal Whisper"),
-                            t("Your voice never leaves your PC", "Rösten lämnar aldrig datorn"),
-                            Some("Offline"),
-                        )
-                        .clicked()
-                        {
-                            self.draft_cfg.speech_mode = SpeechMode::LocalWhisper;
-                            self.save_config_now();
-                        }
-                        if radio_choice_row(
-                            ui,
-                            self.draft_cfg.speech_mode == SpeechMode::GeminiStt,
-                            "Gemini STT",
-                            t("Google turns your voice into text", "Google gör rösten till text"),
-                            Some(t("Cloud", "Moln")),
-                        )
-                        .clicked()
-                        {
-                            self.draft_cfg.speech_mode = SpeechMode::GeminiStt;
-                            self.gemini_voice_key_msg = None;
-                            self.save_config_now();
-                        }
-                        if radio_choice_row(
-                            ui,
-                            self.draft_cfg.speech_mode == SpeechMode::GeminiLive,
-                            "Gemini Live",
-                            t("Google hears and sees you live", "Google hör dig och ser skärmen direkt"),
-                            Some("Live"),
-                        )
-                        .clicked()
-                        {
-                            self.draft_cfg.speech_mode = SpeechMode::GeminiLive;
-                            self.gemini_voice_key_msg = None;
-                            self.save_config_now();
-                        }
-                    });
-
-                match self.draft_cfg.speech_mode {
-                    SpeechMode::LocalWhisper => {
-                        let mut act_early = self.draft_cfg.act_while_speaking;
-                        if settings_toggle_row(
-                            ui,
-                            t("Act while speaking", "Agera medan du pratar"),
-                            Some(t("Start with the first step, such as opening an app", "Börja med första steget, som att öppna ett program")),
-                            &mut act_early,
-                        ) {
-                            self.draft_cfg.act_while_speaking = act_early;
-                            self.save_config_now();
-                        }
-
-                        // Local Whisper model selector with exact download sizes
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(16, 10))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(t("Speech model (local Whisper)", "Talmodell (lokal Whisper)"))
-                                        .color(TEXT_2)
-                                        .font(font_regular(13.0)),
-                                );
-                                ui.add_space(6.0);
-
-                                for spec in crate::config::WHISPER_MODELS {
-                                    let installed =
-                                        AppConfig::is_whisper_model_downloaded(spec.id);
-                                    let selected = self.draft_cfg.whisper_model == spec.id
-                                        && (installed || spec.bundled);
-                                    let dl_state = self
-                                        .whisper_dl
-                                        .as_ref()
-                                        .filter(|(id, _, _)| id == spec.id)
-                                        .map(|(_, d, t)| (*d, *t));
-
-                                    egui::Frame::new()
-                                        .fill(if selected { SURFACE_CARD } else { WELL })
-                                        .stroke(Stroke::new(
-                                            1.0_f32,
-                                            if selected { PRIMARY } else { LINE },
-                                        ))
-                                        .corner_radius(CornerRadius::same(RADIUS_TILE))
-                                        .inner_margin(egui::Margin::symmetric(10, 8))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.set_max_width(215.0);
-                                                    let title = format!(
-                                                        "{} · {}",
-                                                        spec.label, spec.size_label
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new(title)
-                                                            .color(TEXT)
-                                                            .font(font_semibold(13.5)),
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new(t(spec.detail.0, spec.detail.1))
-                                                            .color(TEXT_3)
-                                                            .font(font_regular(13.0)),
-                                                    );
-                                                });
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if let Some((done, total)) = dl_state {
-                                                            if quiet_button(
-                                                                ui,
-                                                                t("Cancel", "Avbryt"),
-                                                                vec2(72.0, 28.0),
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                let _ = self.runtime.cmd_tx.send(
-                                                                    AppCommand::CancelWhisperDownload,
-                                                                );
-                                                            }
-                                                            let pct = if total > 0 {
-                                                                (done as f32 / total as f32) * 100.0
-                                                            } else {
-                                                                0.0
-                                                            };
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "{pct:.0}%"
-                                                                ))
-                                                                .color(PRIMARY)
-                                                                .font(font_mono(13.0)),
-                                                            );
-                                                        } else if installed {
-                                                            if selected {
-                                                                ui.label(
-                                                                    egui::RichText::new(t("In use", "Används"))
-                                                                        .color(OK)
-                                                                        .font(font_semibold(13.0)),
-                                                                );
-                                                            } else if primary_button(
-                                                                ui,
-                                                                t("Use", "Använd"),
-                                                                vec2(64.0, 28.0),
-                                                                true,
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                self.draft_cfg.whisper_model =
-                                                                    spec.id.to_string();
-                                                                self.save_config_now();
-                                                            }
-                                                            if !spec.bundled
-                                                                && quiet_button(
-                                                                    ui,
-                                                                    t("Delete", "Ta bort"),
-                                                                    vec2(64.0, 28.0),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                let _ = self.runtime.cmd_tx.send(
-                                                                    AppCommand::DeleteWhisperModel(
-                                                                        spec.id.to_string(),
-                                                                    ),
-                                                                );
-                                                            }
-                                                        } else if quiet_button(
-                                                            ui,
-                                                            t("Download", "Ladda ner"),
-                                                            vec2(88.0, 28.0),
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            self.whisper_dl = Some((
-                                                                spec.id.to_string(),
-                                                                0,
-                                                                spec.expected_bytes,
-                                                            ));
-                                                            self.whisper_dl_msg = None;
-                                                            let _ = self.runtime.cmd_tx.send(
-                                                                AppCommand::DownloadWhisperModel(
-                                                                    spec.id.to_string(),
-                                                                ),
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            if let Some((done, total)) = dl_state {
-                                                let frac = if total > 0 {
-                                                    (done as f32 / total as f32).clamp(0.0, 1.0)
-                                                } else {
-                                                    0.0
-                                                };
-                                                ui.add_space(6.0);
-                                                ui.add(
-                                                    egui::ProgressBar::new(frac)
-                                                        .desired_height(6.0)
-                                                        .fill(PRIMARY),
-                                                );
-                                                let done_mb = done as f64 / 1_048_576.0;
-                                                let tot_mb = total as f64 / 1_048_576.0;
-                                                ui.label(
-                                                    egui::RichText::new(tf!(
-                                                        "{done_mb:.0} / {tot_mb:.0} MB downloaded", "{done_mb:.0} / {tot_mb:.0} MB hämtat"
-                                                    ))
-                                                    .color(TEXT_3)
-                                                    .font(font_mono(13.0)),
-                                                );
-                                            }
-                                        });
-                                    ui.add_space(6.0);
-                                }
-
-                                if let Some(ref msg) = self.whisper_dl_msg {
-                                    match msg {
-                                        Ok(t) => {
-                                            ui.label(
-                                                egui::RichText::new(t)
-                                                    .color(OK)
-                                                    .font(font_regular(13.0)),
-                                            );
-                                        }
-                                        Err(e) => {
-                                            ui.label(
-                                                egui::RichText::new(e)
-                                                    .color(STOP)
-                                                    .font(font_regular(13.0)),
-                                            );
-                                        }
+                        ui.add_space(6.0);
+                        egui::ComboBox::from_id_salt("gemini_live_voice_combo")
+                            .selected_text(&self.draft_cfg.gemini_live_voice)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for v in GEMINI_LIVE_VOICES {
+                                    let voice = &mut self.draft_cfg.gemini_live_voice;
+                                    if ui.selectable_value(voice, v.to_string(), v).changed() {
+                                        self.save_config_now();
                                     }
                                 }
                             });
-                    }
-                    SpeechMode::GeminiStt => {
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(16, 10))
-                            .show(ui, |ui| {
-                                self.draw_gemini_voice_key_card(ui);
-                                ui.add_space(10.0);
-
-                                ui.label(
-                                    egui::RichText::new(t("Transcription model", "Modell för tal till text"))
-                                        .color(TEXT_2)
-                                        .font(font_regular(13.0)),
-                                );
-                                ui.add_space(4.0);
-                                egui::ComboBox::from_id_salt("gemini_stt_model_preset")
-                                    .selected_text(&self.draft_cfg.gemini_stt_model)
-                                    .width(ui.available_width())
-                                    .show_ui(ui, |ui| {
-                                        for m in GEMINI_STT_MODELS {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.draft_cfg.gemini_stt_model,
-                                                    m.to_string(),
-                                                    m,
-                                                )
-                                                .changed()
-                                            {
-                                                self.save_config_now();
-                                            }
-                                        }
-                                    });
-                                ui.add_space(6.0);
-                                egui::Frame::new()
-                                    .fill(WELL)
-                                    .corner_radius(CornerRadius::same(RADIUS_TILE))
-                                    .inner_margin(egui::Margin::symmetric(10, 7))
-                                    .show(ui, |ui| {
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.draft_cfg.gemini_stt_model,
-                                                )
-                                                .frame(false)
-                                                .font(font_mono(13.0))
-                                                .hint_text(t("Custom Gemini model id", "Egen Gemini-modell"))
-                                                .desired_width(f32::INFINITY),
-                                            )
-                                            .lost_focus()
-                                        {
-                                            self.save_config_now();
-                                        }
-                                    });
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        t("Only your finished voice clip is sent to Google Gemini for text transcription. Screenshots are only sent to your main AI.", "Bara ditt färdiga ljudklipp skickas till Google Gemini för att bli text. Skärmbilder skickas bara till din huvud-AI."),
-                                    )
-                                    .color(TEXT_3)
-                                    .font(font_regular(13.0)),
-                                );
-                            });
-                    }
-                    SpeechMode::GeminiLive => {
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(16, 10))
-                            .show(ui, |ui| {
-                                self.draw_gemini_voice_key_card(ui);
-                                ui.add_space(10.0);
-
-                                ui.label(
-                                    egui::RichText::new(t("Live model", "Live-modell"))
-                                        .color(TEXT_2)
-                                        .font(font_regular(13.0)),
-                                );
-                                ui.add_space(4.0);
-                                egui::ComboBox::from_id_salt("gemini_live_model_preset")
-                                    .selected_text(&self.draft_cfg.gemini_live_model)
-                                    .width(ui.available_width())
-                                    .show_ui(ui, |ui| {
-                                        for m in GEMINI_LIVE_MODELS {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.draft_cfg.gemini_live_model,
-                                                    m.to_string(),
-                                                    m,
-                                                )
-                                                .changed()
-                                            {
-                                                self.save_config_now();
-                                            }
-                                        }
-                                    });
-                                ui.add_space(6.0);
-                                egui::Frame::new()
-                                    .fill(WELL)
-                                    .corner_radius(CornerRadius::same(RADIUS_TILE))
-                                    .inner_margin(egui::Margin::symmetric(10, 7))
-                                    .show(ui, |ui| {
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.draft_cfg.gemini_live_model,
-                                                )
-                                                .frame(false)
-                                                .font(font_mono(13.0))
-                                                .hint_text(t("Custom Gemini Live model id", "Egen Gemini Live-modell"))
-                                                .desired_width(f32::INFINITY),
-                                            )
-                                            .lost_focus()
-                                        {
-                                            self.save_config_now();
-                                        }
-                                    });
-                                let note = config::gemini_live_model_note(
-                                    self.draft_cfg.gemini_live_model.trim(),
-                                );
-                                if !note.is_empty() {
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(note)
-                                            .color(TEXT_3)
-                                            .font(font_regular(13.0)),
-                                    );
-                                }
-
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new(t("Voice", "Röst"))
-                                        .color(TEXT_2)
-                                        .font(font_regular(13.0)),
-                                );
-                                ui.add_space(4.0);
-                                egui::ComboBox::from_id_salt("gemini_live_voice_combo")
-                                    .selected_text(&self.draft_cfg.gemini_live_voice)
-                                    .width(ui.available_width())
-                                    .show_ui(ui, |ui| {
-                                        for v in GEMINI_LIVE_VOICES {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.draft_cfg.gemini_live_voice,
-                                                    v.to_string(),
-                                                    v,
-                                                )
-                                                .changed()
-                                            {
-                                                self.save_config_now();
-                                            }
-                                        }
-                                    });
-                            });
-
-                        if !live_duplex::is_duplex(&self.draft_cfg.gemini_live_model) {
-                            let mut act_early = self.draft_cfg.act_while_speaking;
-                            if settings_toggle_row(
-                                ui,
-                                t("Act while speaking", "Agera medan du pratar"),
-                                Some(t("Open an app before you finish the sentence", "Öppna ett program innan du har pratat klart")),
-                                &mut act_early,
-                            ) {
-                                self.draft_cfg.act_while_speaking = act_early;
-                                self.save_config_now();
-                            }
-                        }
-
-                        let reply_idx = if self.draft_cfg.gemini_live_reply_audio {
-                            0
-                        } else {
-                            1
-                        };
-                        if let Some(pick) = segmented_row(
-                            ui,
-                            t("Reply mode", "Svarar med"),
-                            &[t("Voice & text", "Röst och text"), t("Text only", "Bara text")],
-                            reply_idx,
-                        ) {
-                            self.draft_cfg.gemini_live_reply_audio = pick == 0;
-                            self.save_config_now();
-                        }
-
-                        let fps_idx = match self.draft_cfg.live_video_fps {
-                            1 => 0,
-                            2 => 1,
-                            _ => 2,
-                        };
-                        if let Some(pick) = segmented_row(
-                            ui,
-                            t("Live video speed", "Bilder av skärmen"),
-                            &[t("1 fps", "1/s"), t("2 fps", "2/s"), t("4 fps", "4/s")],
-                            fps_idx,
-                        ) {
-                            self.draft_cfg.live_video_fps = match pick {
-                                0 => 1,
-                                1 => 2,
-                                _ => 4,
-                            };
-                            self.save_config_now();
-                        }
-
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(16, 8))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(
-                                        t("Streams mic audio and screen frames to Google Gemini Live. Live transcripts show what it heard and said.", "Skickar ljud och skärmbilder löpande till Google Gemini Live. Texten visar vad den hörde och sa."),
-                                    )
-                                    .color(TEXT_3)
-                                    .font(font_regular(13.0)),
-                                );
-                            });
-                    }
-                }
+                    });
 
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(16, 10))
@@ -2494,17 +1600,6 @@ impl GlideApp {
 
     fn draw_settings_more(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.draw_subpage_header(ui, ctx, t("More", "Mer"));
-
-        let mut share_controls = self.draft_cfg.share_controls;
-        if settings_toggle_row(
-            ui,
-            t("Share button names", "Dela knappnamn"),
-            Some(t("The AI can click buttons by name", "AI:n kan klicka på knappar med namn")),
-            &mut share_controls,
-        ) {
-            self.draft_cfg.share_controls = share_controls;
-            self.save_config_now();
-        }
 
         let spd_idx = match self.draft_cfg.cursor_speed {
             CursorSpeed::Slow => 0,
@@ -2725,270 +1820,41 @@ impl GlideApp {
         let mut btn_ui = ui.new_child(egui::UiBuilder::new().max_rect(btn_rect));
         if primary_button(&mut btn_ui, t("Set up Glide", "Kom igång"), vec2(124.0, 40.0), true).clicked() {
             self.draft_cfg = self.cfg.clone();
-            self.view = ActiveView::SetupChooseAi;
-        }
-    }
-
-    fn draw_setup_choose_ai(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let full = self.draw_setup_chrome(ui, ctx);
-        let tx = full.left() + 48.0;
-
-        ui.painter().text(
-            Pos2::new(tx, full.top() + 36.0),
-            Align2::LEFT_TOP,
-            t("Choose your AI", "Välj din AI"),
-            font_semibold(30.0),
-            TEXT,
-        );
-        ui.painter().text(
-            Pos2::new(tx, full.top() + 78.0),
-            Align2::LEFT_TOP,
-            match &self.draft_cfg.old_ai {
-                Some(old) => tf!("Glide can’t use {old} any more. Your other settings are still here.", "Glide kan inte använda {old} längre. Dina andra inställningar är kvar."),
-                None => t("It reads your screen and works out the steps. You can switch any time.", "Den läser din skärm och räknar ut stegen. Du kan byta när du vill.").to_string(),
-            },
-            font_regular(14.5),
-            TEXT_2,
-        );
-
-        // 2-column card layout: big featured card on left + 3 stacked cards on right
-        let cards_top = full.top() + 118.0;
-        let left_card = Rect::from_min_size(Pos2::new(tx, cards_top), vec2(246.0, 236.0));
-        let lr = ui.interact(left_card, ui.id().with("card_openrouter"), Sense::click());
-        let l_bg = if lr.hovered() {
-            Color32::from_rgb(26, 94, 114)
-        } else {
-            DEEP
-        };
-        ui.painter()
-            .rect_filled(left_card, CornerRadius::same(RADIUS_CARD), l_bg);
-        ui.painter().rect_stroke(
-            left_card,
-            CornerRadius::same(RADIUS_CARD),
-            Stroke::new(1.5_f32, PRIMARY),
-            egui::StrokeKind::Inside,
-        );
-        // t("Best for most people", "Bäst för de flesta") pill top-right inside card
-        let pill = Rect::from_min_size(
-            Pos2::new(left_card.right() - 140.0, left_card.top() + 16.0),
-            vec2(124.0, 24.0),
-        );
-        ui.painter()
-            .rect_filled(pill, CornerRadius::same(RADIUS_CONTROL), FILL);
-        ui.painter().text(
-            pill.center(),
-            Align2::CENTER_CENTER,
-            t("Best for most people", "Bäst för de flesta"),
-            font_semibold(12.0),
-            TEXT,
-        );
-        ui.painter().text(
-            Pos2::new(left_card.left() + 18.0, left_card.bottom() - 88.0),
-            Align2::LEFT_TOP,
-            t("Use OpenRouter", "Använd OpenRouter"),
-            font_semibold(21.0),
-            TEXT,
-        );
-        ui.painter().text(
-            Pos2::new(left_card.left() + 18.0, left_card.bottom() - 56.0),
-            Align2::LEFT_TOP,
-            t("One key for models from OpenAI,\nGoogle, Anthropic and others.", "En nyckel för modeller från OpenAI,\nGoogle, Anthropic och andra."),
-            font_regular(13.5),
-            TEXT_2,
-        );
-        if lr.clicked() {
-            self.draft_cfg.provider = Provider::OpenRouter;
-            self.draft_cfg.model = Provider::OpenRouter.default_model().to_string();
+            self.key_msg = None;
             self.view = ActiveView::SetupKey;
-        }
-
-        // Right 3 stacked cards
-        let right_x = left_card.right() + 14.0;
-        let right_w = full.right() - 48.0 - right_x;
-        let choices: [(&str, &str, Provider); 3] = [
-            (
-                t("Use Google Gemini", "Använd Google Gemini"),
-                t("Works with Google’s free plan.", "Fungerar med Googles gratisplan."),
-                Provider::Gemini,
-            ),
-            (
-                t("Use OpenAI", "Använd OpenAI"),
-                t("GPT models, straight from OpenAI.", "Direkt från OpenAI."),
-                Provider::OpenAi,
-            ),
-            (
-                t("Use Claude", "Använd Claude"),
-                t("Claude models, straight from Anthropic.", "Direkt från Anthropic."),
-                Provider::Claude,
-            ),
-        ];
-
-        for (i, (title, sub, prov)) in choices.iter().enumerate() {
-            let r = Rect::from_min_size(
-                Pos2::new(right_x, cards_top + (i as f32) * 80.0),
-                vec2(right_w, 72.0),
-            );
-            let resp = ui.interact(r, ui.id().with(("card_r", i)), Sense::click());
-            let bg = if resp.hovered() {
-                Color32::from_rgb(22, 66, 80)
-            } else {
-                SURFACE_CARD
-            };
-            ui.painter()
-                .rect_filled(r, CornerRadius::same(RADIUS_CARD), bg);
-            ui.painter().rect_stroke(
-                r,
-                CornerRadius::same(RADIUS_CARD),
-                Stroke::new(1.0_f32, LINE),
-                egui::StrokeKind::Inside,
-            );
-            ui.painter().text(
-                Pos2::new(r.left() + 16.0, r.top() + 14.0),
-                Align2::LEFT_TOP,
-                *title,
-                font_semibold(15.0),
-                TEXT,
-            );
-            ui.painter().text(
-                Pos2::new(r.left() + 16.0, r.top() + 38.0),
-                Align2::LEFT_TOP,
-                *sub,
-                font_regular(13.0),
-                TEXT_2,
-            );
-            if resp.clicked() {
-                self.draft_cfg.provider = *prov;
-                self.draft_cfg.model = prov.default_model().to_string();
-                self.view = ActiveView::SetupKey;
-            }
-        }
-
-        // Bottom-left Back `<` button
-        let back_rect = Rect::from_min_size(Pos2::new(tx, full.bottom() - 56.0), vec2(34.0, 34.0));
-        let mut back_ui = ui.new_child(egui::UiBuilder::new().max_rect(back_rect));
-        if quiet_button(&mut back_ui, "<", vec2(34.0, 34.0)).clicked() {
-            self.view = ActiveView::SetupWelcome;
         }
     }
 
     fn draw_setup_key(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let full = self.draw_setup_chrome(ui, ctx);
-        let tx = full.left() + 48.0;
-
-        ui.painter().text(
-            Pos2::new(tx, full.top() + 36.0),
-            Align2::LEFT_TOP,
-            t("Paste your API key", "Klistra in din API-nyckel"),
-            font_semibold(30.0),
-            TEXT,
+        let (title, text) = if self.cfg.must_choose {
+            (
+                t("Glide now uses Google", "Glide använder Google nu"),
+                t("The other AIs are gone. Your other settings are still here.", "De andra AI:erna är borta. Dina andra inställningar är kvar."),
+            )
+        } else {
+            (
+                t("Connect to Google", "Anslut till Google"),
+                t("Glide uses Gemini Live, and you need a key of your own.", "Glide använder Gemini Live, och du behöver en egen nyckel."),
+            )
+        };
+        self.draw_setup_title(ui, full, title, text);
+        let mut card = self.setup_card(ui, full);
+        card.add(
+            egui::Label::new(egui::RichText::new(what_google_gets()).color(TEXT_2).font(font_regular(13.5))).wrap(),
         );
-        ui.painter().text(
-            Pos2::new(tx, full.top() + 78.0),
-            Align2::LEFT_TOP,
-            t("You can change your AI or switch models any time in Settings.", "Du kan byta AI eller modell när du vill i Inställningar."),
-            font_regular(14.5),
-            TEXT_2,
-        );
+        card.add_space(12.0);
+        self.draw_key_field(&mut card);
 
-        // Dark card container
-        let card = Rect::from_min_size(
-            Pos2::new(tx, full.top() + 116.0),
-            vec2(full.width() - 96.0, 234.0),
-        );
-        ui.painter()
-            .rect_filled(card, CornerRadius::same(RADIUS_CARD), SURFACE_TOP);
-        ui.painter().rect_stroke(
-            card,
-            CornerRadius::same(RADIUS_CARD),
-            Stroke::new(1.0_f32, LINE),
-            egui::StrokeKind::Inside,
-        );
-
-        let inner = card.shrink2(vec2(18.0, 16.0));
-        let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-        let mut setup_clicked_url: Option<&'static str> = None;
-
-        // Provider quick-switch pills when using API key
-        inner_ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for p in Provider::ALL {
-                let sel = self.draft_cfg.provider == p;
-                let r = if sel {
-                    primary_button(ui, p.label(), vec2(108.0, 28.0), true)
-                } else {
-                    quiet_button(ui, p.label(), vec2(108.0, 28.0))
-                };
-                if r.clicked() {
-                    self.draft_cfg.provider = p;
-                    self.draft_cfg.model = p.default_model().to_string();
-                    self.verify_status = None;
-                }
-            }
-        });
-        inner_ui.add_space(10.0);
-        egui::Frame::new()
-            .fill(WELL)
-            .corner_radius(CornerRadius::same(RADIUS_TILE))
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .show(&mut inner_ui, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.draft_key_input)
-                        .frame(false)
-                        .password(true)
-                        .font(font_mono(14.0))
-                        .hint_text(t("Paste API key...", "Klistra in API-nyckel..."))
-                        .desired_width(f32::INFINITY),
-                );
-            });
-        inner_ui.add_space(8.0);
-        inner_ui.label(
-            egui::RichText::new(tf!(
-                "Encrypted with Windows DPAPI. Only ever sent to {}, never to anyone else.", "Krypteras med Windows DPAPI. Skickas bara till {}, aldrig till någon annan.",
-                self.draft_cfg.provider.label()
-            ))
-            .color(OK)
-            .font(font_regular(13.0)),
-        );
-        let (url, name) = self.draft_cfg.provider.api_key_url();
-        inner_ui.add_space(6.0);
-        if link_button(&mut inner_ui, &tf!("Get your API key on {name}", "Hämta din API-nyckel hos {name}"), url).clicked() {
-            setup_clicked_url = Some(url);
-        }
-
-        if let Some(ref res) = self.verify_status {
-            inner_ui.add_space(8.0);
-            match res {
-                Ok(m) => {
-                    inner_ui.label(egui::RichText::new(m).color(OK).font(font_regular(13.5)));
-                }
-                Err(e) => {
-                    inner_ui.label(egui::RichText::new(e).color(STOP).font(font_regular(13.5)));
-                }
-            }
-        }
-
-        // Bottom Back `<` + Test + Signal-yellow `Continue`
-        let back_rect = Rect::from_min_size(Pos2::new(tx, full.bottom() - 56.0), vec2(34.0, 34.0));
-        let mut back_ui = ui.new_child(egui::UiBuilder::new().max_rect(back_rect));
-        if quiet_button(&mut back_ui, "<", vec2(34.0, 34.0)).clicked() {
-            self.view = ActiveView::SetupChooseAi;
-        }
-
-        let cont_rect = Rect::from_min_size(
-            Pos2::new(full.right() - 168.0, full.bottom() - 60.0),
-            vec2(120.0, 40.0),
-        );
-        let mut cont_ui = ui.new_child(egui::UiBuilder::new().max_rect(cont_rect));
-        if primary_button(&mut cont_ui, t("Continue", "Fortsätt"), vec2(120.0, 40.0), true).clicked()
-            && self.keep_typed_key()
-        {
-            self.draft_cfg.setup_done = true;
-            self.draft_cfg.old_ai = None;
-            self.save_config_now();
+        let (back, next) = self.setup_buttons(ui, full, t("Continue", "Fortsätt"));
+        let test = Rect::from_min_size(Pos2::new(full.left() + 92.0, full.bottom() - 56.0), vec2(90.0, 34.0));
+        let mut test_ui = ui.new_child(egui::UiBuilder::new().max_rect(test));
+        if quiet_button(&mut test_ui, t("Test", "Testa"), vec2(90.0, 34.0)).clicked() {
+            self.test_key();
+        } else if back {
+            self.view = ActiveView::SetupWelcome;
+        } else if next && self.use_key() {
             self.open_mic_test();
-        }
-        if let Some(url) = setup_clicked_url {
-            self.open_external_link(url, false);
         }
     }
 
@@ -3202,8 +2068,8 @@ impl GlideApp {
             full,
             t("Two things to try", "Två saker att prova"),
             &tf!(
-                "Hold {} and say them, or press the button. No AI needed.",
-                "Håll ner {} och säg dem, eller tryck på knappen. Ingen AI behövs.",
+                "Press the button, or hold {} and say them.",
+                "Tryck på knappen, eller håll ner {} och säg dem.",
                 self.cfg.hotkey
             ),
         );
@@ -3299,7 +2165,6 @@ impl eframe::App for GlideApp {
                 self.view,
                 ActiveView::Bar
                     | ActiveView::SetupWelcome
-                    | ActiveView::SetupChooseAi
                     | ActiveView::SetupKey
                     | ActiveView::SetupMic
                     | ActiveView::SetupTry
@@ -3329,14 +2194,13 @@ impl eframe::App for GlideApp {
                 ActiveView::Reply => self.draw_reply_sheet(ui, ctx),
                 ActiveView::Approval => self.draw_approval_sheet(ui, ctx),
                 ActiveView::SettingsRoot => self.draw_settings_root(ui, ctx),
-                ActiveView::SettingsAi => self.draw_settings_ai(ui, ctx),
+                ActiveView::SettingsKey => self.draw_settings_key(ui, ctx),
                 ActiveView::SettingsVoice => self.draw_settings_voice(ui, ctx),
                 ActiveView::SettingsAskBefore => self.draw_settings_ask_before(ui, ctx),
                 ActiveView::SettingsScreen => self.draw_settings_screen(ui, ctx),
                 ActiveView::SettingsShortcut => self.draw_settings_shortcut(ui, ctx),
                 ActiveView::SettingsMore => self.draw_settings_more(ui, ctx),
                 ActiveView::SetupWelcome => self.draw_setup_welcome(ui, ctx),
-                ActiveView::SetupChooseAi => self.draw_setup_choose_ai(ui, ctx),
                 ActiveView::SetupKey => self.draw_setup_key(ui, ctx),
                 ActiveView::SetupMic => self.draw_setup_mic(ui, ctx),
                 ActiveView::SetupTry => self.draw_setup_try(ui, ctx),
@@ -3363,14 +2227,13 @@ fn preview_view(name: &str) -> Option<ActiveView> {
         "unfinished" => ActiveView::Reply,
         "question" => ActiveView::Approval,
         "settings" => ActiveView::SettingsRoot,
-        "ai" => ActiveView::SettingsAi,
+        "google" => ActiveView::SettingsKey,
         "voice" => ActiveView::SettingsVoice,
         "ask" => ActiveView::SettingsAskBefore,
         "screen" => ActiveView::SettingsScreen,
         "shortcut" => ActiveView::SettingsShortcut,
         "more" => ActiveView::SettingsMore,
         "welcome" => ActiveView::SetupWelcome,
-        "choose" => ActiveView::SetupChooseAi,
         "key" => ActiveView::SetupKey,
         "mic" => ActiveView::SetupMic,
         "try" => ActiveView::SetupTry,
@@ -3589,7 +2452,6 @@ fn compute_window_size(
     let write_h = if mode == BarMode::Busy { WRITE_H } else { 0.0 };
     match view {
         ActiveView::SetupWelcome
-        | ActiveView::SetupChooseAi
         | ActiveView::SetupKey
         | ActiveView::SetupMic
         | ActiveView::SetupTry => vec2(SETUP_W, SETUP_H),
@@ -3611,12 +2473,12 @@ fn compute_window_size(
         }
         ActiveView::Approval => vec2(BAR_SHEET_W, 214.0),
         ActiveView::SettingsRoot => vec2(BAR_SHEET_W, BAR_H + 362.0 + write_h),
-        ActiveView::SettingsAi => vec2(BAR_SHEET_W, 576.0),
-        ActiveView::SettingsVoice => vec2(BAR_SHEET_W, 580.0),
+        ActiveView::SettingsKey => vec2(BAR_SHEET_W, 344.0),
+        ActiveView::SettingsVoice => vec2(BAR_SHEET_W, 398.0),
         ActiveView::SettingsAskBefore => vec2(BAR_SHEET_W, 386.0),
         ActiveView::SettingsScreen => vec2(BAR_SHEET_W, 240.0),
         ActiveView::SettingsShortcut => vec2(BAR_SHEET_W, 252.0),
-        ActiveView::SettingsMore => vec2(BAR_SHEET_W, 536.0),
+        ActiveView::SettingsMore => vec2(BAR_SHEET_W, 408.0),
     }
 }
 

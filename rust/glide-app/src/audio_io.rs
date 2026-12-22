@@ -21,15 +21,11 @@ pub struct SpeechVad {
     quiet_streak: usize,
     max_blocks: usize,
     last_early_block: usize,
-    /// How loud the end of the pause was, while nothing more has been said after it.
-    pause_level: Option<f64>,
-    /// See `MicEvent::UtteranceWav`.
-    ended_with_pause: bool,
 }
 
 /// What a 20 ms block led to: the loudness, a finished sentence, and the words
-/// so far with whether the person paused after them.
-type Heard = (f32, Option<Vec<u8>>, Option<(Vec<u8>, bool)>);
+/// so far.
+type Heard = (f32, Option<Vec<u8>>, Option<Vec<u8>>);
 
 impl SpeechVad {
     /// How often the words so far are read during a sentence: 1.5 seconds.
@@ -51,8 +47,6 @@ impl SpeechVad {
             quiet_streak: 0,
             max_blocks: 50 * 25, // max 25 seconds per utterance
             last_early_block: 0,
-            pause_level: None,
-            ended_with_pause: false,
         }
     }
 
@@ -108,10 +102,6 @@ impl SpeechVad {
         } else {
             self.quiet_streak += 1;
         }
-        // A word can end more quietly than `is_loud` hears.
-        if self.pause_level.is_some_and(|quiet| loud || level > quiet + 0.08) {
-            self.pause_level = None;
-        }
 
         // End utterance after ~850 ms silence (42 blocks) or max length
         if self.quiet_streak >= 42 || self.chunks.len() >= self.max_blocks {
@@ -125,15 +115,10 @@ impl SpeechVad {
             let paused = self.quiet_streak == 16;
             // A pause that has begun is waited for, so the end isn't read twice.
             let due = loud && self.chunks.len() - self.last_early_block >= Self::LOOK_EVERY;
-            if paused {
-                let end = self.chunks.iter().rev().take(6);
-                self.pause_level =
-                    end.map(|b| glide_core::audio::measure_audio(b).1).reduce(f64::max);
-            }
             if paused || due {
                 self.last_early_block = self.chunks.len();
                 let slices: Vec<&[u8]> = self.chunks.iter().map(|c| c.as_slice()).collect();
-                Some((glide_core::audio::encode_wave_bytes(&slices, self.rate), paused))
+                Some(glide_core::audio::encode_wave_bytes(&slices, self.rate))
             } else {
                 None
             }
@@ -155,7 +140,6 @@ impl SpeechVad {
     }
 
     fn finish_wav(&mut self) -> Option<Vec<u8>> {
-        self.ended_with_pause = self.pause_level.is_some();
         let slices: Vec<&[u8]> = self.chunks.iter().map(|c| c.as_slice()).collect();
         let wav = if slices.len() >= 8 {
             Some(glide_core::audio::encode_wave_bytes(&slices, self.rate))
@@ -171,7 +155,6 @@ impl SpeechVad {
         self.loud_streak = 0;
         self.quiet_streak = 0;
         self.last_early_block = 0;
-        self.pause_level = None;
         self.chunks.clear();
         self.pre_roll.clear();
     }
@@ -225,12 +208,10 @@ impl MonoResampler {
 }
 
 pub enum MicEvent {
-    /// A whole sentence. `had_pause` when nothing was said after the last
-    /// `PartialWav` with a pause, so its words are the same.
-    UtteranceWav { wav: Vec<u8>, had_pause: bool },
-    /// Mid-sentence partial clip for speculative transcription & early action.
-    /// `paused` when it ends with a pause and not in the middle of a word.
-    PartialWav { wav: Vec<u8>, paused: bool },
+    /// A whole sentence, for the microphone test.
+    UtteranceWav(Vec<u8>),
+    /// The words so far, to start with the first part.
+    PartialWav(Vec<u8>),
     LivePcm16(Vec<u8>),
     /// Someone stopped talking to a live AI, which has heard it all already.
     LiveSentenceEnd,
@@ -241,7 +222,7 @@ pub enum MicEvent {
 fn beside_live(vad: &mut SpeechVad, block: &[u8]) -> Option<MicEvent> {
     match vad.push_block_streaming(block, true) {
         (_, Some(_), _) => Some(MicEvent::LiveSentenceEnd),
-        (_, _, Some((wav, paused))) => Some(MicEvent::PartialWav { wav, paused }),
+        (_, _, Some(wav)) => Some(MicEvent::PartialWav(wav)),
         _ => None,
     }
 }
@@ -367,8 +348,6 @@ pub struct MicCapture {
     _stream: Stream,
     active: Arc<AtomicBool>,
     vad: Arc<Mutex<SpeechVad>>,
-    live: bool,
-    tx: tokio::sync::mpsc::UnboundedSender<MicEvent>,
 }
 
 impl MicCapture {
@@ -407,7 +386,7 @@ impl MicCapture {
         let active_cb = active.clone();
         let vad = Arc::new(Mutex::new(SpeechVad::new(target_rate)));
         let vad_cb = vad.clone();
-        let tx_cb = tx.clone();
+        let tx_cb = tx;
 
         let resampler = Arc::new(Mutex::new(MonoResampler::new(in_rate, target_rate)));
         let pcm_acc = Arc::new(Mutex::new(Vec::<u8>::with_capacity(4096)));
@@ -447,12 +426,10 @@ impl MicCapture {
                         }
                     }
                 } else if let Ok(mut v) = vad_cb.lock() {
-                    let (lvl, done_wav, early_wav) = v.push_block_streaming(&block, emit_early);
+                    let (lvl, done_wav, _) = v.push_block_streaming(&block, false);
                     level_bits.store(lvl.to_bits(), Ordering::Relaxed);
                     if let Some(wav) = done_wav {
-                        let _ = tx_cb.send(MicEvent::UtteranceWav { wav, had_pause: v.ended_with_pause });
-                    } else if let Some((wav, paused)) = early_wav {
-                        let _ = tx_cb.send(MicEvent::PartialWav { wav, paused });
+                        let _ = tx_cb.send(MicEvent::UtteranceWav(wav));
                     }
                 }
             }
@@ -516,8 +493,6 @@ impl MicCapture {
             _stream: stream,
             active,
             vad,
-            live: live_mode,
-            tx,
         })
     }
 
@@ -526,17 +501,6 @@ impl MicCapture {
         self.active.store(false, Ordering::Relaxed);
         if let Ok(mut v) = self.vad.lock() {
             let _ = v.flush();
-        }
-    }
-
-    /// Stop, and pass on the sentence that was being said.
-    pub fn stop_and_flush(self) {
-        self.active.store(false, Ordering::Relaxed);
-        if let Ok(mut v) = self.vad.lock() {
-            // A live AI has heard it already.
-            if let Some(wav) = v.flush().filter(|_| !self.live) {
-                let _ = self.tx.send(MicEvent::UtteranceWav { wav, had_pause: v.ended_with_pause });
-            }
         }
     }
 }
@@ -855,7 +819,7 @@ mod tests {
             // Two sentences of three seconds, each with a second of silence after it.
             let block = block_at(if i % 200 < 150 { 0.1 } else { 0.0 });
             match beside_live(&mut vad, &block) {
-                Some(MicEvent::PartialWav { .. }) => looks += 1,
+                Some(MicEvent::PartialWav(_)) => looks += 1,
                 Some(MicEvent::LiveSentenceEnd) => ends += 1,
                 Some(_) => panic!("nothing else may come from here"),
                 None => {}
@@ -873,30 +837,6 @@ mod tests {
         rs.push_mono(&input, &mut out);
         // Should be ~1600 samples = 3200 bytes
         assert!((out.len() as isize - 3200).abs() <= 4);
-    }
-
-    #[test]
-    fn a_pause_that_ends_the_sentence_is_told_from_one_that_does_not() {
-        let mut vad = SpeechVad::new(16000);
-        let tone = |size: f32| -> Vec<u8> {
-            (0..320).flat_map(|i| (((i as f32 * 0.25).sin() * size) as i16).to_le_bytes()).collect()
-        };
-        let (word, quiet_word, hum) = (tone(10000.0), tone(400.0), tone(20.0));
-        assert!(!glide_core::audio::is_loud(&quiet_word));
-        // Says something, pauses, says `more` and is then quiet until the sentence is over.
-        let mut ended_with_pause = |more: &[&[u8]], early: bool| {
-            let said = std::iter::repeat_n(&word[..], 50).chain(std::iter::repeat_n(&hum[..], 20));
-            let rest = more.iter().copied().chain(std::iter::repeat_n(&hum[..], 60));
-            let over = said.chain(rest).any(|b| vad.push_block_streaming(b, early).1.is_some());
-            assert!(over);
-            vad.reset();
-            vad.ended_with_pause
-        };
-        assert!(ended_with_pause(&[], true));
-        assert!(!ended_with_pause(&[&quiet_word, &quiet_word], true), "the end of a word");
-        // The second pause is as good as the first.
-        assert!(ended_with_pause(&[&word, &word, &word], true));
-        assert!(!ended_with_pause(&[], false), "nobody has read the words");
     }
 
     #[test]
@@ -925,16 +865,15 @@ mod tests {
                 break;
             }
         }
-        let (ew, paused) = early_wav.expect("VAD should emit early partial WAV on short pause");
+        let ew = early_wav.expect("VAD should emit early partial WAV on short pause");
         assert_eq!(&ew[0..4], b"RIFF");
-        assert!(paused);
 
         // Someone who goes on without a pause is heard on the way, too.
         vad.reset();
         for _ in 0..2 {
-            let blocks = (1..200).find_map(|i| vad.push_block_streaming(&loud, true).2.map(|p| (i, p.1)));
-            let (blocks, paused) = blocks.expect("the words so far");
-            assert!(blocks <= SpeechVad::LOOK_EVERY && !paused, "{blocks} blocks, paused: {paused}");
+            let blocks = (1..200).find_map(|i| vad.push_block_streaming(&loud, true).2.map(|_| i));
+            let blocks = blocks.expect("the words so far");
+            assert!(blocks <= SpeechVad::LOOK_EVERY, "{blocks} blocks");
         }
     }
 }

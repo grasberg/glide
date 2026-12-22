@@ -100,7 +100,6 @@ pub fn find_bundled_file(rel_paths: &[&str]) -> Option<PathBuf> {
 pub struct WhisperManager {
     child: Option<Child>,
     base_url: Option<String>,
-    loaded_model_id: String,
     http: reqwest::Client,
 }
 
@@ -120,16 +119,15 @@ impl WhisperManager {
         Self {
             child: None,
             base_url: None,
-            loaded_model_id: String::new(),
             http,
         }
     }
 
     pub fn is_bundled() -> bool {
-        Self::find_binaries("base-q5_1").is_some()
+        Self::find_binaries().is_some()
     }
 
-    fn find_binaries(model_id: &str) -> Option<(PathBuf, Option<PathBuf>, PathBuf, String)> {
+    fn find_binaries() -> Option<(PathBuf, Option<PathBuf>, PathBuf)> {
         let main_bin = find_bundled_file(&[
             "whisper/whisper-server.exe",
             "vendor/whisper/win-x64/whisper-server.exe",
@@ -138,40 +136,26 @@ impl WhisperManager {
             "whisper/whisper-server-compat.exe",
             "vendor/whisper/win-x64/whisper-server-compat.exe",
         ]);
-        // Use selected downloaded model if present & exact expected size; else fall back to bundled base.
-        if let Some(spec) = crate::config::find_whisper_spec(model_id) {
-            if !spec.bundled && crate::config::AppConfig::is_whisper_model_downloaded(spec.id) {
-                let p = crate::config::AppConfig::downloaded_whisper_path(spec);
-                return Some((main_bin, compat_bin, p, spec.id.to_string()));
-            }
-        }
         let model = find_bundled_file(&[
             "whisper/ggml-base-q5_1.bin",
             "vendor/whisper/win-x64/ggml-base-q5_1.bin",
         ])?;
-        Some((main_bin, compat_bin, model, "base-q5_1".to_string()))
+        Some((main_bin, compat_bin, model))
     }
 
-    pub async fn ensure_started_for(&mut self, model_id: &str) -> Result<String, String> {
-        let desired_id = if crate::config::AppConfig::is_whisper_model_downloaded(model_id) {
-            model_id
-        } else {
-            "base-q5_1"
-        };
-        if self.loaded_model_id == desired_id {
-            if let (Some(ref url), Some(ref mut ch)) = (&self.base_url, &mut self.child) {
-                if matches!(ch.try_wait(), Ok(None)) {
-                    return Ok(url.clone());
-                }
+    pub async fn ensure_started(&mut self) -> Result<String, String> {
+        if let (Some(url), Some(ch)) = (&self.base_url, &mut self.child) {
+            if matches!(ch.try_wait(), Ok(None)) {
+                return Ok(url.clone());
             }
         }
         self.stop().await;
 
-        let (main_bin, compat_bin, model, resolved_id) = Self::find_binaries(desired_id)
+        let (main_bin, compat_bin, model) = Self::find_binaries()
             .ok_or_else(|| t("Bundled local Whisper server or model not found.", "Whisper eller dess modell följer inte med den här installationen.").to_string())?;
 
         // Try AVX2 primary binary first, fall back to compat binary if startup fails.
-        let res = match self.spawn_whisper(&main_bin, &model).await {
+        match self.spawn_whisper(&main_bin, &model).await {
             Ok(url) => Ok(url),
             Err(first_err) => {
                 if let Some(compat) = compat_bin {
@@ -182,11 +166,7 @@ impl WhisperManager {
                     Err(first_err)
                 }
             }
-        };
-        if res.is_ok() {
-            self.loaded_model_id = resolved_id;
         }
-        res
     }
 
     async fn spawn_whisper(&mut self, bin: &Path, model: &Path) -> Result<String, String> {
@@ -223,7 +203,6 @@ impl WhisperManager {
         let health_url = format!("http://127.0.0.1:{port}{prefix}/health");
         let base_url = format!("http://127.0.0.1:{port}{prefix}");
 
-        // Poll /health up to 25 seconds (larger Whisper models take longer to load into RAM)
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
         let mut ready = false;
         while tokio::time::Instant::now() < deadline {
@@ -249,16 +228,15 @@ impl WhisperManager {
         Ok(base_url)
     }
 
-    /// Transcribe a mono 16 kHz WAV clip using local `whisper-server.exe` with the chosen model.
+    /// Turn a mono 16 kHz WAV clip into text on this PC.
     pub async fn transcribe(
         &mut self,
         wav_bytes: Vec<u8>,
         language: &str,
-        model_id: &str,
         // Words that are likely to come. Empty for none.
         hint: &str,
     ) -> Result<String, String> {
-        let base = self.ensure_started_for(model_id).await?;
+        let base = self.ensure_started().await?;
         let url = format!("{base}/inference");
 
         let lang_param = match language {
@@ -312,122 +290,7 @@ impl WhisperManager {
             let _ = ch.kill().await;
         }
         self.base_url = None;
-        self.loaded_model_id.clear();
     }
-}
-
-/// Download a verified Whisper GGML model from Hugging Face with exact byte-size & SHA-256 check.
-pub async fn download_whisper_model(
-    model_id: &str,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    on_progress: impl Fn(u64, u64) + Send + Sync,
-) -> Result<PathBuf, String> {
-    use futures_util::StreamExt;
-    use std::io::Write;
-    use std::sync::atomic::Ordering;
-
-    let spec = crate::config::find_whisper_spec(model_id)
-        .ok_or_else(|| t("Unknown Whisper model.", "Okänd Whisper-modell.").to_string())?;
-    if spec.bundled {
-        return Err(t("Base model is already built in.", "Modellen Base följer redan med.").to_string());
-    }
-    if !spec.download_url.starts_with("https://huggingface.co/") {
-        return Err(t("Refused non-Hugging Face download URL.", "Adressen hör inte till Hugging Face, så inget laddades ner.").to_string());
-    }
-
-    let dest = crate::config::AppConfig::downloaded_whisper_path(spec);
-    let part = dest.with_extension("bin.part");
-    if dest.is_file() && std::fs::metadata(&dest).is_ok_and(|m| m.len() == spec.expected_bytes) {
-        return Ok(dest);
-    }
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| tf!("HTTP client error: {e}", "Nätverksfel: {e}"))?;
-
-    let resp = client
-        .get(spec.download_url)
-        .send()
-        .await
-        .map_err(|e| tf!("Download failed: {e}", "Nedladdningen misslyckades: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(tf!("Download returned HTTP {}", "Nedladdningen svarade med HTTP {}", resp.status()));
-    }
-
-    let file = std::fs::File::create(&part)
-        .map_err(|e| tf!("Could not create temp model file: {e}", "Kunde inte skapa filen: {e}"))?;
-    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
-
-    let mut downloaded: u64 = 0;
-    let mut last_reported: u64 = 0;
-    let mut stream = resp.bytes_stream();
-    on_progress(0, spec.expected_bytes);
-
-    while let Some(chunk_res) = stream.next().await {
-        if cancel.load(Ordering::SeqCst) {
-            drop(writer);
-            let _ = std::fs::remove_file(&part);
-            return Err(t("Download cancelled.", "Nedladdningen avbröts.").to_string());
-        }
-        let chunk = match chunk_res {
-            Ok(c) => c,
-            Err(e) => {
-                drop(writer);
-                let _ = std::fs::remove_file(&part);
-                return Err(tf!("Download interrupted: {e}", "Nedladdningen bröts: {e}"));
-            }
-        };
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if downloaded > spec.expected_bytes {
-            drop(writer);
-            let _ = std::fs::remove_file(&part);
-            return Err(t("Downloaded file exceeded expected size; discarded.", "Filen var större än den ska vara och togs bort.").to_string());
-        }
-        if let Err(e) = writer.write_all(&chunk) {
-            drop(writer);
-            let _ = std::fs::remove_file(&part);
-            return Err(tf!("Disk write failed: {e}", "Kunde inte skriva till disken: {e}"));
-        }
-        if downloaded.saturating_sub(last_reported) >= 512 * 1024 || downloaded == spec.expected_bytes {
-            last_reported = downloaded;
-            on_progress(downloaded, spec.expected_bytes);
-        }
-    }
-
-    if let Err(e) = writer.flush() {
-        drop(writer);
-        let _ = std::fs::remove_file(&part);
-        return Err(tf!("Disk flush failed: {e}", "Kunde inte skriva klart till disken: {e}"));
-    }
-    drop(writer);
-
-    if downloaded != spec.expected_bytes {
-        let _ = std::fs::remove_file(&part);
-        return Err(t("Incomplete download; discarded partial file.", "Nedladdningen blev inte klar, så filen togs bort.").to_string());
-    }
-
-    // Verify exact SHA-256 digest on a blocking thread before promoting `.part` -> `.bin`
-    let part_str = part.to_string_lossy().to_string();
-    let hash_hex = tokio::task::spawn_blocking(move || {
-        glide_core::input_guard::hash_file(&part_str, "sha256", "hex")
-    })
-    .await
-    .map_err(|e| tf!("Hash task failed: {e}", "Filen kunde inte kontrolleras: {e}"))?
-    .map_err(|e| tf!("SHA-256 verification failed: {e}", "Filen kunde inte kontrolleras: {e}"))?;
-
-    if !hash_hex.eq_ignore_ascii_case(spec.sha256) {
-        let _ = std::fs::remove_file(&part);
-        return Err(t("SHA-256 mismatch — downloaded file was deleted for safety.", "Filen stämmer inte med originalet och togs bort för säkerhets skull.").to_string());
-    }
-
-    if dest.exists() {
-        let _ = std::fs::remove_file(&dest);
-    }
-    std::fs::rename(&part, &dest)
-        .map_err(|e| tf!("Could not save verified model file: {e}", "Kunde inte spara modellen: {e}"))?;
-
-    Ok(dest)
 }
 
 // ============================================================================
@@ -437,7 +300,6 @@ pub async fn download_whisper_model(
 
 #[derive(Debug, Clone)]
 pub struct UiaControlItem {
-    pub id: String,
     pub name: String,
     pub role: String,
     /// Normalized 0..1000 coordinates relative to the active monitor
@@ -451,8 +313,6 @@ pub struct UiaControlItem {
 
 #[derive(Debug, Deserialize)]
 struct RawUiaControl {
-    #[serde(default)]
-    id: String,
     #[serde(default)]
     role: String,
     #[serde(default)]
@@ -508,7 +368,19 @@ struct RawUiaFollowReply {
     #[serde(default)]
     view: Option<RawUiaView>,
     #[serde(default)]
-    invoked: Option<bool>,
+    found: Option<FoundControl>,
+}
+
+/// Where something with the right words on it is, in pixels.
+#[derive(Debug, Deserialize)]
+pub struct FoundControl {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 /// Read the helper's answer to question `id`, and nothing else.
@@ -634,7 +506,6 @@ impl UiaClient {
         let w = (c.width * 1000.0) / mw;
         let h = (c.height * 1000.0) / mh;
         UiaControlItem {
-            id: c.id,
             name: glide_core::controls::clean_name(&c.name),
             role: c.role,
             left,
@@ -717,29 +588,27 @@ impl UiaClient {
             .map(|c| Self::convert_control(c, mon)))
     }
 
-    /// Invoke a verified UIA control directly via COM `InvokePattern` / `SelectionItemPattern` / `TogglePattern`.
-    pub async fn invoke_at(
-        &mut self,
-        window_id: &str,
-        control_id: &str,
-        px_x: i32,
-        px_y: i32,
-    ) -> Result<bool, String> {
-        if window_id.is_empty() || control_id.is_empty() {
-            return Ok(false);
+    /// Find the thing with `words` on it, at most `reach` pixels from `at`. Without
+    /// a place, it's found only if there is one of it in the app in front.
+    /// A click shouldn't wait long for an app that answers slowly.
+    pub async fn find_named(&mut self, words: &str, at: Option<(i32, i32)>, reach: f64) -> Option<FoundControl> {
+        let (x, y) = at.unwrap_or_default();
+        let question = self.send_follow(serde_json::json!({
+            "follow": true,
+            "self": std::process::id(),
+            "find": words,
+            "x": x,
+            "y": y,
+            "reach": reach,
+            "anywhere": at.is_none(),
+        }));
+        match tokio::time::timeout(std::time::Duration::from_millis(1200), question).await {
+            Ok(reply) => reply.ok()?.found,
+            Err(_) => {
+                self.stop().await;
+                None
+            }
         }
-        let reply = self
-            .send_follow(serde_json::json!({
-                "follow": true,
-                "self": std::process::id(),
-                "window": window_id,
-                "x": px_x,
-                "y": px_y,
-                "invoke": true,
-                "target_id": control_id,
-            }))
-            .await?;
-        Ok(reply.invoked.unwrap_or(false))
     }
 
     pub async fn stop(&mut self) {
