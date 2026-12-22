@@ -245,10 +245,39 @@ pub fn warm_app_index() {
     }
 }
 
+/// The app in a list that may be out of date. Only a name that is exactly right
+/// counts, or something installed since then could be mistaken for another app.
+fn in_old_list(index: &AppIndex, query: &str, allow_all: bool) -> Option<AppEntry> {
+    let name = norm_alnum(query);
+    index.find_best(query, allow_all).filter(|e| !name.is_empty() && e.compact == name).cloned()
+}
+
+/// Make a new list while the old one is still used. One at a time.
+#[cfg(windows)]
+fn renew_in_background() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if !BUSY.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            warm_app_index();
+            BUSY.store(false, Ordering::SeqCst);
+        });
+    }
+}
+
 #[cfg(windows)]
 pub fn find_app(query: &str, allow_all: bool) -> Option<AppEntry> {
     let need_build = match index_cache().read() {
-        Ok(g) => g.as_ref().is_none_or(|(t, _)| t.elapsed() >= INDEX_TTL),
+        Ok(g) => match g.as_ref() {
+            Some((t, index)) if t.elapsed() >= INDEX_TTL => {
+                if let Some(app) = in_old_list(index, query, allow_all) {
+                    renew_in_background();
+                    return Some(app);
+                }
+                true
+            }
+            list => list.is_none(),
+        },
         Err(_) => true,
     };
     if need_build {
@@ -681,6 +710,17 @@ fn collect_path_exes(out: &mut Vec<AppEntry>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_list_only_counts_for_an_exact_name() {
+        let app = |name: &str| AppEntry::new(name.into(), AppTarget::Shell(name.into()), 0);
+        let old = AppIndex { entries: vec![app("Paint 3D"), app("Google Chrome")] };
+        assert_eq!(in_old_list(&old, "google chrome", false).unwrap().name, "Google Chrome");
+        // Paint may have been installed since the list was made.
+        assert!(old.find_best("paint", false).is_some());
+        assert!(in_old_list(&old, "paint", false).is_none());
+        assert!(in_old_list(&old, "", false).is_none());
+    }
 
     #[test]
     fn fuzzy_and_priority_matching_handles_typos_and_prefixes() {

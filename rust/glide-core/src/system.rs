@@ -60,9 +60,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, ClipCursor, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetCursorPos,
-    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, GWL_EXSTYLE, SW_RESTORE,
+    GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SendMessageTimeoutW,
+    SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, GUITHREADINFO,
+    GWL_EXSTYLE, GWL_STYLE, SMTO_ABORTIFHUNG, SW_RESTORE,
     SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WS_EX_TOOLWINDOW,
 };
 
@@ -921,8 +922,12 @@ pub fn wait_for_app_window(
     timeout_ms: u64,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Option<WindowInfo> {
+    const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(15);
+    // A window that only flashes by is nobody's answer.
+    const STAYS: std::time::Duration = std::time::Duration::from_millis(100);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let initial_fg = active_window();
+    let mut in_front = (initial_fg, std::time::Instant::now());
     while std::time::Instant::now() < deadline {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
@@ -938,12 +943,15 @@ pub fn wait_for_app_window(
         }
         // 2. Foreground switched to a different non-Glide window after launch
         let fg = active_window();
-        if fg != 0 && fg != initial_fg && !is_taskbar_window(fg) {
+        if fg != in_front.0 {
+            in_front = (fg, std::time::Instant::now());
+        }
+        if fg != 0 && fg != initial_fg && in_front.1.elapsed() >= STAYS && !is_taskbar_window(fg) {
             if let Some(w) = wins.iter().find(|w| w.hwnd == fg) {
                 return Some(w.clone());
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(LOOK_EVERY);
     }
     // Fallback: return any matching window even if it was already listed (e.g. single-instance app raised itself)
     find_matching_window(exe_hint, app_query, self_pid)
@@ -1272,13 +1280,98 @@ pub fn send_chord(chord: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn send_type_char(ch: char) -> Result<(), &'static str> {
+/// How many characters a text box gets at once. Stop is checked between each group.
+const TYPED_AT_ONCE: usize = 16;
+
+/// The first part of `text` to give a text box. A new line or a tab ends it, since
+/// the app may do something with it before the next character comes.
+fn first_group(text: &str) -> &str {
+    let mut count = 0;
+    for (at, ch) in text.char_indices() {
+        count += 1;
+        let end = at + ch.len_utf8();
+        if ch == '\r' && text[end..].starts_with('\n') {
+            return &text[..end + 1];
+        }
+        if count == TYPED_AT_ONCE || matches!(ch, '\n' | '\r' | '\t') {
+            return &text[..end];
+        }
+    }
+    text
+}
+
+/// One of Windows' own text boxes, and whether it has more than one line.
+struct TextBox {
+    hwnd: HWND,
+    many_lines: bool,
+}
+
+/// The text box with the keyboard, when it's a kind that can be given text
+/// directly. Not one that is read-only or only takes digits: the app decides
+/// there, so it gets keys.
+fn focused_text_box() -> Option<TextBox> {
+    const ES_MULTILINE: u32 = 0x4;
+    const ES_READONLY: u32 = 0x800;
+    const ES_NUMBER: u32 = 0x2000;
+    unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), ptr::null_mut());
+        let mut info: GUITHREADINFO = zeroed();
+        info.cbSize = size_of::<GUITHREADINFO>() as u32;
+        if thread == 0 || GetGUIThreadInfo(thread, &mut info) == 0 || info.hwndFocus.is_null() {
+            return None;
+        }
+        let style = GetWindowLongW(info.hwndFocus, GWL_STYLE) as u32;
+        (is_text_box(&window_class(info.hwndFocus)) && style & (ES_READONLY | ES_NUMBER) == 0)
+            .then_some(TextBox { hwnd: info.hwndFocus, many_lines: style & ES_MULTILINE != 0 })
+    }
+}
+
+fn is_text_box(class: &str) -> bool {
+    let class = class.to_ascii_lowercase();
+    class == "edit" || class.starts_with("richedit")
+}
+
+/// Put text where the cursor is, as typing would, and wait until it's there.
+fn give_text(to: &TextBox, text: &str) -> Result<(), &'static str> {
+    const EM_REPLACESEL: u32 = 0xC2;
+    let text = text.replace("\r\n", "\n").replace(['\n', '\r'], "\r\n");
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut answer = 0;
+    // 1 lets the person undo it.
+    let done = unsafe {
+        SendMessageTimeoutW(to.hwnd, EM_REPLACESEL, 1, wide.as_ptr() as LPARAM, SMTO_ABORTIFHUNG, 2000, &mut answer)
+    };
+    if done == 0 {
+        // It may still arrive, so it's never typed again.
+        return Err(t("The app didn’t take the text. Check what was typed.", "Programmet tog inte emot texten. Kontrollera vad som skrevs."));
+    }
+    Ok(())
+}
+
+/// Type the first part of `text`, and say how many bytes of it that was. Call it
+/// until nothing is left.
+///
+/// Notepad looks up each key too late and gets the wrong letters when they come
+/// quickly, so Windows' own text boxes are given the text itself. Other apps get
+/// one key at a time.
+pub fn type_some(text: &str) -> Result<usize, &'static str> {
+    let Some(first) = text.chars().next() else {
+        return Ok(0);
+    };
+    if let Some(to) = focused_text_box() {
+        let group = first_group(text);
+        // In a box with one line, a new line or a tab is for the app.
+        let group = if to.many_lines { group } else { group.trim_end_matches(['\n', '\r', '\t']) };
+        if !group.is_empty() {
+            return give_text(&to, group).map(|()| group.len());
+        }
+    }
     let mut buf = [0u16; 2];
-    for &mut unit in ch.encode_utf16(&mut buf) {
+    for &mut unit in first.encode_utf16(&mut buf) {
         send_vk(unit, true, true)?;
         send_vk(unit, false, true)?;
     }
-    Ok(())
+    Ok(first.len_utf8())
 }
 
 // --- Windows App & Folder Launcher (no PATH search, exact allowlist) ---
@@ -1710,7 +1803,33 @@ fn _keep_jpeg_types(_: Option<(Encoder<Vec<u8>>, ColorType)>) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{is_safe_https_url, matching_window, WindowInfo};
+    use super::{first_group, is_safe_https_url, is_text_box, matching_window, WindowInfo, TYPED_AT_ONCE};
+
+    #[test]
+    fn a_text_box_gets_small_groups_and_nothing_is_lost() {
+        let text = format!("Hej 👋🏽\nnästa rad\toch {} slut\r\nklart", "å".repeat(50));
+        let (mut rest, mut groups) = (&text[..], Vec::new());
+        while !rest.is_empty() {
+            groups.push(first_group(rest));
+            rest = &rest[groups[groups.len() - 1].len()..];
+        }
+        assert_eq!(groups.concat(), text);
+        assert!(groups.iter().all(|g| (1..=TYPED_AT_ONCE + 1).contains(&g.chars().count())));
+        // Nothing follows a new line or a tab in the same group, and \r\n is one new line.
+        assert_eq!(&groups[..2], ["Hej 👋🏽\n", "nästa rad\t"]);
+        assert!(groups.iter().any(|g| g.ends_with(" slut\r\n")));
+        assert_eq!(first_group(""), "");
+    }
+
+    #[test]
+    fn only_windows_own_text_boxes_are_given_text() {
+        for class in ["Edit", "RichEditD2DPT", "RICHEDIT50W", "RichEdit20W"] {
+            assert!(is_text_box(class), "{class}");
+        }
+        for class in ["Chrome_WidgetWin_1", "Scintilla", "EditorWindow", "ConsoleWindowClass", ""] {
+            assert!(!is_text_box(class), "{class}");
+        }
+    }
 
     fn window(hwnd: u64, exe: &str, title: &str) -> WindowInfo {
         WindowInfo {

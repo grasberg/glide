@@ -290,6 +290,12 @@ fn early_words(words: &str, paused: bool, lang: &str, allow_all: bool) -> Option
         .or_else(|| glide_core::commands::first_part(words, lang, allow_all))
 }
 
+/// True when Whisper can read the words twice between a pause and the end of the
+/// sentence, about half a second later. Otherwise the end would have to wait.
+fn time_to_read_ahead(whisper_takes: std::time::Duration) -> bool {
+    whisper_takes <= std::time::Duration::from_millis(265)
+}
+
 /// Helps Whisper with the first words, which are often the name of an app.
 fn early_hint(lang: &str) -> &'static str {
     match lang {
@@ -693,6 +699,10 @@ pub fn spawn_runtime(
             let mut active_task: Option<ActiveTaskHandle> = None;
             // Tracks an early mid-sentence local command so final transcript won't run it twice
             let mut last_early_local_cmd: Option<String> = None;
+            // The sentence as it was at the last pause, being written down in case it was over.
+            let mut read_ahead: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
+            // How long Whisper needs on this PC.
+            let mut whisper_takes = std::time::Duration::MAX;
             // The same for Gemini Live: Whisper reads the first words beside it.
             let mut live_turn = LiveTurn::default();
             let mut live_opening: Option<tokio::task::JoinHandle<()>> = None;
@@ -971,7 +981,7 @@ pub fn spawn_runtime(
                                         && !crate::live_duplex::is_duplex(&c.gemini_live_model);
                                     let emit_early = c.act_while_speaking
                                         && (c.speech_mode == SpeechMode::LocalWhisper || beside_live);
-                                    if beside_live && emit_early {
+                                    if emit_early || c.speech_mode == SpeechMode::LocalWhisper {
                                         // Load it now, or the first sentence is over before it's ready.
                                         let whisper = whisper.clone();
                                         let model = c.whisper_model.clone();
@@ -982,6 +992,7 @@ pub fn spawn_runtime(
                                     live_turn.person_begins();
                                     live_turn.next_sentence();
                                     last_early_local_cmd = None;
+                                    read_ahead = None;
                                     person_bg.early.take();
                                     last_live_frame = None;
                                     match MicCapture::start(
@@ -1137,6 +1148,7 @@ pub fn spawn_runtime(
                                 });
                             }
                             MicEvent::PartialWav { wav, paused } => {
+                                read_ahead = None;
                                 let c = cfg.lock().await.clone();
                                 if c.speech_mode != SpeechMode::LocalWhisper
                                     || !c.act_while_speaking
@@ -1148,12 +1160,22 @@ pub fn spawn_runtime(
                                     continue;
                                 }
                                 let lang = c.language.code().to_string();
-                                if let Ok(text) = whisper
-                                    .lock()
-                                    .await
+                                let mut reader = whisper.lock().await;
+                                if paused && time_to_read_ahead(whisper_takes) {
+                                    // Waits for its turn, after the reading below.
+                                    let (whisper, wav) = (whisper.clone(), wav.clone());
+                                    let (lang, model) = (lang.clone(), c.whisper_model.clone());
+                                    read_ahead = Some(tokio::spawn(async move {
+                                        whisper.lock().await.transcribe(wav, &lang, &model, "").await
+                                    }));
+                                }
+                                let began = std::time::Instant::now();
+                                let heard = reader
                                     .transcribe(wav, early_language(&c), &c.whisper_model, early_hint(early_language(&c)))
-                                    .await
-                                {
+                                    .await;
+                                drop(reader);
+                                whisper_takes = began.elapsed();
+                                if let Ok(text) = heard {
                                     let clean = text.trim();
                                     if clean.is_empty() || clean.starts_with('[') || clean.starts_with('(') {
                                         continue;
@@ -1209,7 +1231,7 @@ pub fn spawn_runtime(
                                     }
                                 }
                             }
-                            MicEvent::UtteranceWav(wav) if mic_test => {
+                            MicEvent::UtteranceWav { wav, .. } if mic_test => {
                                 if let Some(m) = active_mic.take() { m.stop_and_discard(); }
                                 while mic_rx.try_recv().is_ok() {}
                                 mic_test = false;
@@ -1225,7 +1247,8 @@ pub fn spawn_runtime(
                                 emit(UiEvent::Heard(heard));
                                 emit(UiEvent::Status { text: t("Ready", "Redo").into(), wave: WaveMode::Idle });
                             }
-                            MicEvent::UtteranceWav(wav) => {
+                            MicEvent::UtteranceWav { wav, had_pause } => {
+                                let ahead = read_ahead.take().filter(|_| had_pause);
                                 let c = cfg.lock().await.clone();
                                 let lang = c.language.code().to_string();
                                 let stopped_before = cancel_bg.load(Ordering::SeqCst);
@@ -1256,11 +1279,18 @@ pub fn spawn_runtime(
                                             text: t("Transcribing locally…", "Gör tal till text…").into(),
                                             wave: WaveMode::Thinking,
                                         });
-                                        whisper
-                                            .lock()
-                                            .await
-                                            .transcribe(wav, &lang, &c.whisper_model, "")
-                                            .await
+                                        let known = match ahead {
+                                            Some(reading) => reading.await.ok().and_then(Result::ok),
+                                            None => None,
+                                        };
+                                        match known {
+                                            Some(words) => Ok(words),
+                                            None => whisper
+                                                .lock()
+                                                .await
+                                                .transcribe(wav, &lang, &c.whisper_model, "")
+                                                .await,
+                                        }
                                     }
                                 };
                                 let prior_early = last_early_local_cmd.take();
@@ -1904,6 +1934,12 @@ async fn handle_user_prompt(
     }
 
     let follow_up_only = glide_core::conversation::is_conversation_followup(&prompt);
+    if !cfg.allow_all {
+        // Starts the helper while the AI thinks, so the first check needn't wait for it.
+        let uia = uia.clone();
+        let mon = glide_core::system::enum_monitors()[0];
+        tokio::spawn(async move { uia.lock().await.focus_snapshot(mon).await.map(drop) });
+    }
 
     let mut turn = 0usize;
     // Words that came just as the AI thought it was finished.
@@ -2487,7 +2523,14 @@ async fn execute_validated_batch(
         let app_id = front_target.as_ref().map(|f| f.id.as_str());
         let app_display = front_target.as_ref().map(|f| f.name.as_str());
 
-        // Capture baseline focus snapshot & baseline screenshot for target stability checks
+        // Capture baseline focus snapshot & baseline screenshot for target stability checks.
+        // The picture is taken while the buttons are looked up, and only a click needs it.
+        let clicks = steps
+            .iter()
+            .any(|s| matches!(s.action.as_str(), "click" | "double_click" | "right_click"));
+        let shot = clicks.then(|| {
+            tokio::task::spawn_blocking(move || glide_core::system::capture_monitor_jpeg(mon, 70).ok())
+        });
         let focus = uia.lock().await.focus_snapshot(mon).await;
         let mut helper_failed = focus.is_err();
         baseline_focus = focus.ok().flatten();
@@ -2495,7 +2538,6 @@ async fn execute_validated_batch(
             .as_ref()
             .and_then(|f| f.window.clone())
             .unwrap_or_default();
-        baseline_shot = glide_core::system::capture_monitor_jpeg(mon, 70).ok();
 
         // 2. Probe click targets with UIA + classify risk for reviewable steps (matching app/controls/guard.js)
         let mut needs_approval = false;
@@ -2587,6 +2629,9 @@ async fn execute_validated_batch(
                 return Err(t("Stopped by user.", "Stoppat.").to_string());
             }
             waited_for_approval = true;
+            if let Some(shot) = shot {
+                baseline_shot = shot.await.ok().flatten();
+            }
             let title = match highest_cost {
                 Some("pay") => t("Approve payment action?", "Godkänn att betala?").to_string(),
                 Some("delete") => t("Approve delete action?", "Godkänn att ta bort?").to_string(),
@@ -2979,7 +3024,8 @@ async fn execute_validated_batch(
             }
             "type" => {
                 let txt = s.text.as_deref().unwrap_or("");
-                for ch in txt.chars() {
+                let mut rest = txt;
+                while !rest.is_empty() {
                     if waits {
                         match let_person_finish(person, cancel, say).await {
                             Turned::NewWords => {
@@ -2999,7 +3045,8 @@ async fn execute_validated_batch(
                         overlay.clear();
                         return Err(t("Stopped while typing.", "Stoppat medan Glide skrev.").to_string());
                     }
-                    glide_core::system::send_type_char(ch).map_err(|e| e.to_string())?;
+                    let typed = glide_core::system::type_some(rest).map_err(|e| e.to_string())?;
+                    rest = &rest[typed..];
                     tokio::time::sleep(std::time::Duration::from_millis(6)).await;
                 }
                 touched_ui = true;
@@ -3118,13 +3165,14 @@ async fn animate_ai_cursor(
         );
         return;
     }
-    let steps = (duration_ms / 18).clamp(4, 24);
-    let step_delay = std::time::Duration::from_millis((duration_ms / steps).max(8));
-    for i in 1..=steps {
+    // By the clock, since Windows makes each short wait longer than asked for.
+    let duration = std::time::Duration::from_millis(duration_ms);
+    let began = std::time::Instant::now();
+    loop {
         if cancel.load(Ordering::SeqCst) {
             return;
         }
-        let t = i as f64 / steps as f64;
+        let t = (began.elapsed().as_secs_f64() / duration.as_secs_f64()).min(1.0);
         let eased = 1.0 - (1.0 - t).powi(3);
         let cx = start_px + ((target_px - start_px) as f64 * eased).round() as i32;
         let cy = start_py + ((target_py - start_py) as f64 * eased).round() as i32;
@@ -3136,10 +3184,14 @@ async fn animate_ai_cursor(
             Some(crate::overlay::AiCursor {
                 px: cx - mon.x,
                 py: cy - mon.y,
-                clicking: clicking && i == steps,
+                clicking: clicking && t >= 1.0,
             }),
         );
-        tokio::time::sleep(step_delay).await;
+        if t >= 1.0 {
+            break;
+        }
+        let left = duration.saturating_sub(began.elapsed());
+        tokio::time::sleep(left.min(std::time::Duration::from_millis(12))).await;
     }
     if clicking {
         tokio::time::sleep(std::time::Duration::from_millis(90)).await;

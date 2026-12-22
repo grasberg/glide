@@ -104,6 +104,12 @@ pub struct WhisperManager {
     http: reqwest::Client,
 }
 
+/// Half of the processor for Whisper, and never fewer threads than 4. More than
+/// 12 gives nothing.
+fn whisper_threads(processors: usize) -> usize {
+    (processors / 2).clamp(4, 12)
+}
+
 impl WhisperManager {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
@@ -199,7 +205,7 @@ impl WhisperManager {
             "--request-path",
             &prefix,
             "--threads",
-            "4",
+            &whisper_threads(std::thread::available_parallelism().map_or(4, |n| n.get())).to_string(),
             "--no-timestamps",
         ])
         .stdin(Stdio::piped())
@@ -230,7 +236,7 @@ impl WhisperManager {
                     break;
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
 
         if !ready {
@@ -748,6 +754,11 @@ impl UiaClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whisper_leaves_half_of_the_processor_alone() {
+        assert_eq!([1, 4, 8, 16, 24, 64].map(whisper_threads), [4, 4, 4, 8, 12, 12]);
+    }
 
     #[test]
     fn an_answer_to_another_question_is_refused() {

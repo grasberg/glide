@@ -757,13 +757,18 @@ fn chat_body(model: &str, system_prompt: &str, history: &[ChatMessage], grid: Gr
             messages.push(json!({ "role": m.role, "content": m.text }));
         }
     }
-    json!({
+    let mut body = json!({
         "model": model,
         "messages": messages,
         "tools": [desktop_tool(grid)],
         "tool_choice": "auto",
         "stream": true,
-    })
+    });
+    // These think longer without it. Some others don't think unless asked to.
+    if crate::models::choices(Provider::OpenRouter).iter().any(|c| c.id == model) {
+        body["reasoning"] = json!({ "effort": "low" });
+    }
+    body
 }
 
 /// Every step in a call to `desktop`, or nothing when any of them can’t be read.
@@ -1808,6 +1813,15 @@ mod main_ai_tests {
             );
             assert_eq!(cost, None, "{s:?}");
         }
+    }
+
+    #[test]
+    fn openrouter_asks_its_own_models_to_think_briefly() {
+        for c in crate::models::choices(Provider::OpenRouter) {
+            assert_eq!(chat_body(c.id, "", &[], Grid::Thousandths)["reasoning"]["effort"], "low");
+        }
+        // One that someone typed in may not think at all, and this would start it.
+        assert!(chat_body("openai/gpt-5.4-mini", "", &[], Grid::Thousandths).get("reasoning").is_none());
     }
 
     #[test]

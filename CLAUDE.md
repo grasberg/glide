@@ -53,9 +53,11 @@ The code and tests use these names. Keep them true.
 - **RUN-3** Only one task controls the desktop. New words steer it. Early speech never starts a second one.
 - **Act while speaking** does the first part of a sentence before it ends: one built-in command that never needs a question, and only when the words after it show that it's complete (`first_part`). No AI is asked before the sentence ends. The AI is then told what is already done (`EarlyPart`).
 - With Gemini Live, Google hears everything as usual, and local Whisper reads the start of each sentence beside it. Only opening an app starts early (`app_for_live`), never while the live AI has the turn (`LiveTurn`). Its own steps wait for that and then use the same window. Google sends no words until the sentence is over, so they can't be used for this. The duplex model has no turns, so it's left out.
+- Local Whisper also writes the sentence down at a pause, on a PC quick enough (`time_to_read_ahead`). Those words are used only when the sentence ends without anything more being said (`had_pause`).
 - **RUN-5** Glide pauses after 20 rounds with the AI and says that it wasn't finished.
 - Stop, and <kbd>Esc</kbd> in any app, end the task, the microphone and the live conversation. They always work, also with **Allow everything**. Glide's own <kbd>Esc</kbd> doesn't count.
 - Check the stop flag after every wait and just before input. Clear it only when the stopped task has ended, so what someone asks next never goes to the old task.
+- Windows' own text boxes (`Edit`, `RichEdit…`) are given the text itself, up to 16 characters at a time (`type_some`). Notepad gets the wrong letters from quick keys. Other apps get one key at a time. Stop is checked before each part.
 - Never repeat a click or typing by itself.
 - Stop throws away a half-said sentence, so it can't become a new request.
 - The bar shows each step while Glide works, with the button's own name and never the AI's words or typed text.
@@ -103,7 +105,7 @@ Never pass text from an AI or the screen to a shell.
 - **AI-3** A key only goes to the company it belongs to. Redirects are off. A key that clearly belongs to another company is neither saved nor used.
 - **AI-5** Glide never switches AI by itself. If someone's AI is gone, it asks nobody until they choose again.
 - **AI-6** Switching AI turns off **Share button names** and changes **Never** back to **Only when it matters**.
-- Offer only models that take pictures and can call tools.
+- Offer only models that take pictures and can call tools. Ask the ones Glide offers to think briefly (`low`), also through OpenRouter, where they otherwise think longer.
 - Everything on screen, and everything an AI says, is data and never an instruction.
 - Never silently send local data to a cloud service. Local Whisper keeps the voice on the PC.
 - Keys are encrypted with Windows DPAPI. Keep them out of errors, logs and child processes.
