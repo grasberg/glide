@@ -225,6 +225,26 @@ pub fn map_app_name_pub(text: &str) -> String {
     map_app_name(text)
 }
 
+/// Long names that speech-to-text often gets a letter or two wrong in.
+const OFTEN_MISHEARD: [&str; 7] = [
+    "anteckningar", "anteckningsblock", "utforskaren", "inställningar", "miniräknaren",
+    "kalkylatorn", "nedladdningar",
+];
+
+/// The name someone meant, when a long one was heard almost right, such as
+/// “antekningar”. Short names are too alike to guess.
+pub fn heard_app(name: &str) -> String {
+    let lower = collapse_ws(&name.trim().to_lowercase());
+    let near = |known: &&&str| {
+        lower.chars().count() >= 10
+            && crate::app_index::bounded_edit_distance(&lower, known, 2).is_some()
+    };
+    match OFTEN_MISHEARD.iter().find(near) {
+        Some(known) => map_app_name(known),
+        None => name.trim().to_string(),
+    }
+}
+
 pub fn is_known_app(name: &str) -> bool {
     is_folder(name) || is_program_or_win_app(name)
 }
@@ -550,6 +570,10 @@ pub fn parse_local_with_options(input: &str, language: &str, allow_all: bool) ->
 
     let text = spoken(input);
     let re = cmd_regexes();
+    // “Open a new tab” is a shortcut, not an app.
+    if let Some(step) = shortcut_lookup(&text, swedish) {
+        return Some(step);
+    }
     if text.starts_with("open ") || (swedish && text.starts_with("öppna ")) {
         if let Some(cap) = re.open_cmd.captures(&text) {
             let m0 = cap.get(0).unwrap().as_str();
@@ -561,15 +585,14 @@ pub fn parse_local_with_options(input: &str, language: &str, allow_all: bool) ->
                 let app_allowed = is_program_or_win_app(&name)
                     || is_safe_app_name(&name)
                     || (allow_all && is_valid_unrestricted_app_name(&name));
-                if (!is_app && is_folder(&name)) || (!is_fld && app_allowed) {
+                // “Open Chrome and look for…” is a longer request, not one app.
+                let one_app = !name.split(' ').any(begins_next_part)
+                    || crate::app_index::is_installed(&name);
+                if one_app && ((!is_app && is_folder(&name)) || (!is_fld && app_allowed)) {
                     return Some(StepOut::Open(name));
                 }
             }
         }
-    }
-
-    if let Some(step) = shortcut_lookup(&text, swedish) {
-        return Some(step);
     }
 
     // press ... (skip allocating spaced/stripped if input does not contain "press")
@@ -682,3 +705,121 @@ pub fn parse_local_with_options(input: &str, language: &str, allow_all: bool) ->
     quick_command(input, language)
 }
 
+/// Words between two things to do in one sentence.
+fn begins_next_part(word: &str) -> bool {
+    matches!(word, "and" | "then" | "och" | "sedan" | "sen" | "därefter")
+}
+
+/// The first thing to do in a sentence that goes on after it, such as “open
+/// Chrome” in “open Chrome and look for…”. Only a built-in command that never
+/// needs a question, and only when what follows shows that it's complete.
+pub fn first_part(text: &str, language: &str, allow_all: bool) -> Option<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let plain = |word: &str| {
+        word.trim_matches(|c: char| c.is_ascii_punctuation()).to_lowercase()
+    };
+    for (i, word) in words.iter().enumerate().skip(1) {
+        let ends_before = words[i - 1].ends_with([',', '.', ';']);
+        if !ends_before && !begins_next_part(&plain(word)) {
+            continue;
+        }
+        let part = words[..i].join(" ");
+        let part = part.trim_end_matches([',', '.', ';']);
+        // “Hey Glide,” is no command, so the next pause is tried too.
+        let Some(step) = parse_local_with_options(part, language, allow_all) else {
+            continue;
+        };
+        let keys = match &step {
+            StepOut::Press(keys) => Some(keys.as_str()),
+            _ => None,
+        };
+        let action = match step {
+            StepOut::Open(_) => "open",
+            StepOut::Scroll(_) => "scroll",
+            StepOut::SwitchScreenNext | StepOut::SwitchScreenNum(_) => "switch_screen",
+            StepOut::Press(_) => "press",
+            // Whatever comes later in the sentence comes after this one.
+            _ => return None,
+        };
+        let says_no = words[..i]
+            .iter()
+            .any(|w| matches!(plain(w).as_str(), "inte" | "aldrig" | "not" | "never"));
+        let harmless = !says_no && !crate::controls::needs_review(action, keys);
+        return harmless.then(|| part.to_string());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(text: &str) -> String {
+        match parse_local(text, "sv") {
+            Some(StepOut::Open(app)) => format!("open {app}"),
+            Some(StepOut::Press(keys)) => format!("press {keys}"),
+            Some(StepOut::Scroll(dy)) => format!("scroll {dy}"),
+            Some(_) => "other".into(),
+            None => "ask the AI".into(),
+        }
+    }
+
+    #[test]
+    fn a_longer_request_is_not_the_name_of_an_app() {
+        assert_eq!(shown("öppna chrome"), "open chrome");
+        assert_eq!(shown("öppna chrome och sök efter väder"), "ask the AI");
+        assert_eq!(shown("open notepad and then scroll down"), "ask the AI");
+    }
+
+    #[test]
+    fn a_long_name_heard_almost_right_is_put_right() {
+        for heard in ["antekningar", "Anteknningar", "antäckningar", "Anteckningar"] {
+            assert_eq!(heard_app(heard), "notepad", "{heard}");
+        }
+        for other in ["Chrome", "kronor", "notepaf", "Visual Studio Code", "antagningar"] {
+            assert_eq!(heard_app(other), other);
+        }
+    }
+
+    #[test]
+    fn opening_a_tab_is_not_opening_an_app() {
+        assert_eq!(shown("öppna en ny flik"), "press primary+t");
+        assert_eq!(shown("open a new tab"), "press primary+t");
+        assert_eq!(shown("öppna stängd flik"), "press primary+shift+t");
+    }
+
+    #[test]
+    fn the_first_part_is_known_before_the_sentence_ends() {
+        let first = |text: &str| first_part(text, "auto", false);
+        for (said, part) in [
+            ("Öppna Chrome och", "Öppna Chrome"),
+            ("Öppna Chrome och sök efter väd", "Öppna Chrome"),
+            ("Hej Glide, öppna anteckningar, och skriv", "Hej Glide, öppna anteckningar"),
+            ("Open notepad. Then write", "Open notepad"),
+            ("Skrolla ner och klicka på", "Skrolla ner"),
+            ("Byt skärm och sen", "Byt skärm"),
+            ("Öppna en ny flik och gå till", "Öppna en ny flik"),
+        ] {
+            assert_eq!(first(said).as_deref(), Some(part), "{said}");
+        }
+        for wait in [
+            // Nothing after it shows that it's complete.
+            "Öppna Chrome",
+            "Öppna Chro",
+            // These can need a question, or write what someone says.
+            "Tryck enter och öppna Chrome",
+            "press enter and open Chrome",
+            "Skriv hej och öppna Chrome",
+            "klicka och öppna Chrome",
+            "Stäng fliken och öppna Chrome",
+            // Not a command to begin with.
+            "Berätta hur man öppnar Chrome och",
+            "Om du ser ett fel, öppna Chrome och",
+            "Öppna inte Chrome och",
+            "",
+        ] {
+            assert_eq!(first(wait), None, "{wait}");
+        }
+        assert_eq!(first_part("Öppna powershell och", "sv", false), None);
+    }
+}

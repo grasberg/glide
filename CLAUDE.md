@@ -18,7 +18,8 @@ Windows x64 only. Don't add macOS, Linux, Electron or Node.js.
 | `rust/glide-app/src/config.rs` | Settings, encrypted keys, Whisper models, the workflow file |
 | `rust/glide-app/src/servers.rs` | The two helper processes, `whisper-server.exe` and `glide-uia.exe` |
 | `rust/glide-app/src/audio_io.rs` | Microphone, speech detection, playback |
-| `rust/glide-app/src/overlay.rs` | Click-through marks, numbers and Glide's own pointer |
+| `rust/glide-app/src/overlay.rs` | The click-through window for drawings, numbers and Glide's own pointer |
+| `rust/glide-app/src/draw.rs` | The shapes: circle, box, arrow and where a label goes |
 | `rust/glide-app/src/theme.rs` | Colors, fonts, corners and shared controls |
 | `rust/glide-core/src/commands.rs` | Built-in commands and shortcuts, Swedish and English |
 | `rust/glide-core/src/validate.rs` | Checks a whole group of steps |
@@ -37,7 +38,7 @@ Windows x64 only. Don't add macOS, Linux, Electron or Node.js.
 1. The bar or speech gives text to the runtime. A tap on the shortcut shows or hides Glide, and holding it talks until it is let go. With Gemini Live, holding starts the conversation and it goes on. Speech comes from local Whisper (default), Gemini speech-to-text or Gemini Live.
 2. `handle_user_prompt` tries, in order: the self-check, numbers, workflows, built-in commands. None of these ask an AI.
 3. Otherwise the text, the last messages and a picture of the chosen screen go to the main AI: OpenRouter (default), Google Gemini, OpenAI or Claude.
-4. The AI answers with words, or calls its one tool, `desktop`, with 1 to 8 steps: `open`, `switch_screen`, `move`, `click`, `click_control`, `double_click`, `right_click`, `drag`, `scroll`, `press`, `type`, `copy_region` or `wait`. Each step says its effect: `none`, `pay`, `delete`, `run`, `send`, `move` or `agree`.
+4. The AI answers with words, or calls its one tool, `desktop`, with 1 to 8 steps: `open`, `switch_screen`, `move`, `click`, `click_control`, `double_click`, `right_click`, `drag`, `scroll`, `press`, `type`, `copy_region`, `wait`, or a drawing: `circle`, `box`, `arrow` or `label`. Each step says its effect: `none`, `pay`, `delete`, `run`, `send`, `move` or `agree`.
 5. `execute_validated_batch` checks everything, asks if needed, does the steps, and the AI gets a new picture.
 
 Places are thousandths of the screen. Claude gives pixels, which `Grid` converts before the checks.
@@ -50,6 +51,8 @@ The code and tests use these names. Keep them true.
 
 - **RUN-2** The whole group is checked before the first step. If one step is wrong or unreadable, or the reply ends early, none of them run.
 - **RUN-3** Only one task controls the desktop. New words steer it. Early speech never starts a second one.
+- **Act while speaking** does the first part of a sentence before it ends: one built-in command that never needs a question, and only when the words after it show that it's complete (`first_part`). No AI is asked before the sentence ends. The AI is then told what is already done (`EarlyPart`).
+- With Gemini Live, Google hears everything as usual, and local Whisper reads the start of each sentence beside it. Only opening an app starts early (`app_for_live`), never while the live AI has the turn (`LiveTurn`). Its own steps wait for that and then use the same window. Google sends no words until the sentence is over, so they can't be used for this. The duplex model has no turns, so it's left out.
 - **RUN-5** Glide pauses after 20 rounds with the AI and says that it wasn't finished.
 - Stop, and <kbd>Esc</kbd> in any app, end the task, the microphone and the live conversation. They always work, also with **Allow everything**. Glide's own <kbd>Esc</kbd> doesn't count.
 - Check the stop flag after every wait and just before input. Clear it only when the stopped task has ended, so what someone asks next never goes to the old task.
@@ -68,7 +71,7 @@ The code and tests use these names. Keep them true.
 - **ASK-11** Clicking a number always asks, and so do the sensitive steps of a workflow, even with **Never**.
 - **Only when it matters** (`ReviewMode::Matters`) is the default: ask when `classify_cost` finds something. **Every click and keystroke** and **Never** are the person's choice.
 - The AI's own effect can add a question but never remove one. A button that couldn't be looked up counts as unknown and asks.
-- Opening, scrolling, moving the pointer and harmless keys don't ask. Built-in commands that someone types or says don't ask.
+- Opening, scrolling, drawing, moving the pointer and harmless keys don't ask. Built-in commands that someone types or says don't ask.
 
 ### Input
 
@@ -84,10 +87,13 @@ With **Allow everything** off:
 
 Never pass text from an AI or the screen to a shell.
 
-### Numbers and workflows
+### Drawings, numbers and workflows
 
 - **NUM-1** Up to 48 numbers, for 20 seconds.
 - **NUM-2** A number is used once. If another window comes forward, ask for new ones.
+- A drawing only shows something. It never touches an app and doesn't ask. It goes away when the person clicks, asks something new, changes window or presses <kbd>Esc</kbd>, and after 30 seconds.
+- Nothing is drawn while a question is up (`set_asking`), so an AI's label can't cover it or look like part of it. The text on a label goes through `visible()`.
+- A drawing waits for a new picture after any step that may have changed the screen.
 - A workflow is 1 to 8 built-in commands, saved with `save workflow find-text ["find on page","type {{query}}"]` and run with `run workflow find-text with tickets`. It can `wait`, but not click.
 - **FLOW-2** What fills the gap stays plain text and never becomes a command.
 - **FLOW-5** Saving and deleting only work by typing.

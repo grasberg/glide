@@ -20,8 +20,16 @@ pub struct SpeechVad {
     loud_streak: usize,
     quiet_streak: usize,
     max_blocks: usize,
-    early_emitted: bool,
     last_early_block: usize,
+}
+
+/// What a 20 ms block led to: the loudness, a finished sentence, and the words
+/// so far with whether the person paused after them.
+type Heard = (f32, Option<Vec<u8>>, Option<(Vec<u8>, bool)>);
+
+impl SpeechVad {
+    /// How often the words so far are read during a sentence: 1.5 seconds.
+    const LOOK_EVERY: usize = 75;
 }
 
 impl SpeechVad {
@@ -38,7 +46,6 @@ impl SpeechVad {
             loud_streak: 0,
             quiet_streak: 0,
             max_blocks: 50 * 25, // max 25 seconds per utterance
-            early_emitted: false,
             last_early_block: 0,
         }
     }
@@ -57,12 +64,11 @@ impl SpeechVad {
     }
 
     /// Feed a 20 ms PCM16 LE block with optional mid-sentence early partial WAV emission.
-    /// Returns `(rms_level_0_1, Option<completed_wav>, Option<early_partial_wav>)`.
     pub fn push_block_streaming(
         &mut self,
         block: &[u8],
         emit_early: bool,
-    ) -> (f32, Option<Vec<u8>>, Option<Vec<u8>>) {
+    ) -> Heard {
         let (_, level) = glide_core::audio::measure_audio(block);
         let loud = glide_core::audio::is_loud(block);
 
@@ -78,7 +84,6 @@ impl SpeechVad {
                     // Speech onset confirmed (60 ms continuous speech)
                     self.speaking = true;
                     self.quiet_streak = 0;
-                    self.early_emitted = false;
                     self.last_early_block = 0;
                     self.chunks.clear();
                     while let Some(b) = self.pre_roll.pop_front() {
@@ -105,16 +110,15 @@ impl SpeechVad {
         }
 
         // Emit early partial snapshot so Whisper can transcribe & act on safe local commands
-        // while the user is still speaking (after ~320 ms pause or every ~2.2 s continuous speech).
+        // while the user is still speaking, after a ~320 ms pause and now and then in between.
         let early = if emit_early && self.chunks.len() >= 42 {
-            let short_pause = self.quiet_streak == 16 && !self.early_emitted;
-            let periodic_long =
-                self.chunks.len().saturating_sub(self.last_early_block) >= 110;
-            if short_pause || periodic_long {
-                self.early_emitted = true;
+            let paused = self.quiet_streak == 16;
+            // A pause that has begun is waited for, so the end isn't read twice.
+            let due = loud && self.chunks.len() - self.last_early_block >= Self::LOOK_EVERY;
+            if paused || due {
                 self.last_early_block = self.chunks.len();
                 let slices: Vec<&[u8]> = self.chunks.iter().map(|c| c.as_slice()).collect();
-                Some(glide_core::audio::encode_wave_bytes(&slices, self.rate))
+                Some((glide_core::audio::encode_wave_bytes(&slices, self.rate), paused))
             } else {
                 None
             }
@@ -150,7 +154,6 @@ impl SpeechVad {
         self.speaking = false;
         self.loud_streak = 0;
         self.quiet_streak = 0;
-        self.early_emitted = false;
         self.last_early_block = 0;
         self.chunks.clear();
         self.pre_roll.clear();
@@ -207,8 +210,21 @@ impl MonoResampler {
 pub enum MicEvent {
     UtteranceWav(Vec<u8>),
     /// Mid-sentence partial clip for speculative transcription & early action.
-    PartialWav(Vec<u8>),
+    /// `paused` when it ends with a pause and not in the middle of a word.
+    PartialWav { wav: Vec<u8>, paused: bool },
     LivePcm16(Vec<u8>),
+    /// Someone stopped talking to a live AI, which has heard it all already.
+    LiveSentenceEnd,
+}
+
+/// What Glide itself listens for while a live AI hears everything. Never a
+/// whole sentence: the live AI answers it, and nobody else may.
+fn beside_live(vad: &mut SpeechVad, block: &[u8]) -> Option<MicEvent> {
+    match vad.push_block_streaming(block, true) {
+        (_, Some(_), _) => Some(MicEvent::LiveSentenceEnd),
+        (_, _, Some((wav, paused))) => Some(MicEvent::PartialWav { wav, paused }),
+        _ => None,
+    }
 }
 
 /// Loudest speaker output since it was last read, as `f32` bits.
@@ -332,10 +348,12 @@ pub struct MicCapture {
     _stream: Stream,
     active: Arc<AtomicBool>,
     vad: Arc<Mutex<SpeechVad>>,
+    live: bool,
     tx: tokio::sync::mpsc::UnboundedSender<MicEvent>,
 }
 
 impl MicCapture {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         target_rate: u32,
         live_mode: bool,
@@ -401,15 +419,21 @@ impl MicCapture {
                         None => vec![block],
                     };
                     for block in blocks {
+                        let mine = emit_early
+                            .then(|| beside_live(&mut vad_cb.lock().unwrap(), &block))
+                            .flatten();
                         let _ = tx_cb.send(MicEvent::LivePcm16(block));
+                        if let Some(event) = mine {
+                            let _ = tx_cb.send(event);
+                        }
                     }
                 } else if let Ok(mut v) = vad_cb.lock() {
                     let (lvl, done_wav, early_wav) = v.push_block_streaming(&block, emit_early);
                     level_bits.store(lvl.to_bits(), Ordering::Relaxed);
                     if let Some(wav) = done_wav {
                         let _ = tx_cb.send(MicEvent::UtteranceWav(wav));
-                    } else if let Some(wav) = early_wav {
-                        let _ = tx_cb.send(MicEvent::PartialWav(wav));
+                    } else if let Some((wav, paused)) = early_wav {
+                        let _ = tx_cb.send(MicEvent::PartialWav { wav, paused });
                     }
                 }
             }
@@ -473,6 +497,7 @@ impl MicCapture {
             _stream: stream,
             active,
             vad,
+            live: live_mode,
             tx,
         })
     }
@@ -489,7 +514,8 @@ impl MicCapture {
     pub fn stop_and_flush(self) {
         self.active.store(false, Ordering::Relaxed);
         if let Ok(mut v) = self.vad.lock() {
-            if let Some(wav) = v.flush() {
+            // A live AI has heard it already.
+            if let Some(wav) = v.flush().filter(|_| !self.live) {
                 let _ = self.tx.send(MicEvent::UtteranceWav(wav));
             }
         }
@@ -802,6 +828,25 @@ mod tests {
     }
 
     #[test]
+    fn a_live_ai_is_the_only_one_that_gets_the_whole_sentence() {
+        let mut vad = SpeechVad::new(16000);
+        let mut looks = 0;
+        let mut ends = 0;
+        for i in 0..400 {
+            // Two sentences of three seconds, each with a second of silence after it.
+            let block = block_at(if i % 200 < 150 { 0.1 } else { 0.0 });
+            match beside_live(&mut vad, &block) {
+                Some(MicEvent::PartialWav { .. }) => looks += 1,
+                Some(MicEvent::LiveSentenceEnd) => ends += 1,
+                Some(_) => panic!("nothing else may come from here"),
+                None => {}
+            }
+        }
+        assert_eq!(ends, 2);
+        assert!(looks >= 4, "{looks}");
+    }
+
+    #[test]
     fn resampler_produces_expected_length() {
         let mut rs = MonoResampler::new(48000, 16000);
         let input = vec![0.25f32; 4800]; // 100 ms @ 48 kHz
@@ -837,7 +882,16 @@ mod tests {
                 break;
             }
         }
-        let ew = early_wav.expect("VAD should emit early partial WAV on short pause");
+        let (ew, paused) = early_wav.expect("VAD should emit early partial WAV on short pause");
         assert_eq!(&ew[0..4], b"RIFF");
+        assert!(paused);
+
+        // Someone who goes on without a pause is heard on the way, too.
+        vad.reset();
+        for _ in 0..2 {
+            let blocks = (1..200).find_map(|i| vad.push_block_streaming(&loud, true).2.map(|p| (i, p.1)));
+            let (blocks, paused) = blocks.expect("the words so far");
+            assert!(blocks <= SpeechVad::LOOK_EVERY && !paused, "{blocks} blocks, paused: {paused}");
+        }
     }
 }

@@ -26,7 +26,7 @@ use glide_core::commands::StepOut;
 use glide_core::controls::LayoutInput;
 use glide_core::numbers_cmd::NumberCmd;
 use glide_core::system::MonitorRect;
-use glide_core::validate::Step;
+use glide_core::validate::{draws, Step};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -119,9 +119,77 @@ pub struct Person {
     pub new_words: AtomicBool,
     /// The current task has done something on the desktop.
     acted: AtomicBool,
+    /// The first part of a sentence, done while they were still saying it.
+    early: EarlyPart,
+    /// The app Glide opened before a live AI asked for it.
+    opened_early: std::sync::Mutex<Option<OpenedEarly>>,
+}
+
+struct OpenedEarly {
+    app: String,
+    window: u64,
+    at: std::time::Instant,
+}
+
+/// What Glide did before a sentence was finished, so the rest of the sentence
+/// doesn't make it happen twice.
+#[derive(Default)]
+struct EarlyPart(std::sync::Mutex<Early>);
+
+#[derive(Default)]
+struct Early {
+    /// The sentence isn't finished, or its last words haven't been read.
+    open: bool,
+    done: Option<String>,
+}
+
+impl EarlyPart {
+    fn begin(&self) {
+        *self.0.lock().unwrap() = Early { open: true, done: None };
+    }
+
+    fn done(&self, what: &str) {
+        let mut early = self.0.lock().unwrap();
+        if early.open {
+            early.done = Some(what.to_string());
+        }
+    }
+
+    /// The whole sentence is here. Says what was already done.
+    fn take(&self) -> Option<String> {
+        std::mem::take(&mut *self.0.lock().unwrap()).done
+    }
+}
+
+/// How a request begins.
+enum Start {
+    /// It was said or written just now.
+    New,
+    /// It goes on with an interrupted request, in the person's own words.
+    GoesOn(String),
+    /// It's the first part of a sentence the person is still saying.
+    Early,
 }
 
 impl Person {
+    fn opened(&self, app: &str, window: u64) {
+        *self.opened_early.lock().unwrap() = Some(OpenedEarly {
+            app: glide_core::commands::map_app_name_pub(app),
+            window,
+            at: std::time::Instant::now(),
+        });
+    }
+
+    /// The window to use when the live AI opens the same app. Works once.
+    fn take_opened(&self, app: &str) -> Option<u64> {
+        let mut early = self.opened_early.lock().unwrap();
+        let app = glide_core::commands::map_app_name_pub(app);
+        early
+            .take_if(|e| e.app == app)
+            .filter(|e| e.at.elapsed() < std::time::Duration::from_secs(20))
+            .map(|e| e.window)
+    }
+
     fn busy(&self) -> bool {
         self.writing.load(Ordering::SeqCst) || self.shortcut.load(Ordering::SeqCst)
     }
@@ -197,6 +265,223 @@ fn continue_text(request: &str) -> String {
     )
 }
 
+/// The request as the AI gets it, when Glide did the first part early.
+fn after_early_part(request: &str, done: Option<&str>) -> String {
+    match done {
+        Some(done) => format!(
+            "{request}\n\n[Glide already did the first part while the person was still speaking: \
+             {done}. Don’t do that again. Go on with the rest.]"
+        ),
+        None => request.to_string(),
+    }
+}
+
+/// What to do now with the words so far. After a pause the words may be all
+/// there is. In the middle of a word only a first part that has ended counts.
+fn early_words(words: &str, paused: bool, lang: &str, allow_all: bool) -> Option<String> {
+    let whole = || {
+        let step = step_out_to_step(glide_core::commands::parse_local_with_options(words, lang, allow_all)?);
+        let harmless = !glide_core::controls::needs_review(&step.action, step.text.as_deref());
+        harmless.then(|| words.to_string())
+    };
+    paused
+        .then(whole)
+        .flatten()
+        .or_else(|| glide_core::commands::first_part(words, lang, allow_all))
+}
+
+/// Helps Whisper with the first words, which are often the name of an app.
+fn early_hint(lang: &str) -> &'static str {
+    match lang {
+        "sv" => "Öppna Chrome, Edge, Firefox, Spotify, Word, Excel, Outlook, Teams, Anteckningar och Utforskaren. Skrolla ner.",
+        _ => "Open Chrome, Edge, Firefox, Spotify, Word, Excel, Outlook, Teams, Notepad and File Explorer. Scroll down.",
+    }
+}
+
+/// The app that someone is asking a live AI to open, once the words after it
+/// show that the name is complete. Nothing else is done before the live AI has
+/// heard it all: it does the whole sentence, and only opening can safely happen
+/// before that.
+fn app_for_live(words: &str, lang: &str, allow_all: bool) -> Option<String> {
+    let part = glide_core::commands::first_part(words, lang, allow_all)?;
+    let step = step_out_to_step(glide_core::commands::parse_local_with_options(&part, lang, allow_all)?);
+    let app = (step.action == "open").then_some(step.text)??;
+    let app = glide_core::commands::heard_app(&app);
+    can_open(&app, allow_all).then_some(app)
+}
+
+/// Whose turn it is in a live conversation, and which sentence is being said.
+#[derive(Default)]
+struct LiveTurn {
+    sentence: u64,
+    /// This sentence has already led to something.
+    acted: bool,
+    /// The AI is talking or using the desktop.
+    ai: bool,
+    /// It has asked for steps and hasn't said anything since.
+    steps: bool,
+}
+
+impl LiveTurn {
+    /// Only the start of a sentence is read here: 6 seconds of 16 kHz sound.
+    const START_BYTES: usize = 6 * 32_000;
+
+    fn next_sentence(&mut self) {
+        self.sentence += 1;
+        self.acted = false;
+    }
+
+    /// The AI works on what was said. What Glide heard of it is out of date.
+    fn ai_begins(&mut self) {
+        if !self.ai {
+            self.ai = true;
+            self.next_sentence();
+        }
+    }
+
+    fn ai_asks_for_steps(&mut self) {
+        self.ai_begins();
+        self.steps = true;
+    }
+
+    fn ai_talks(&mut self) {
+        self.ai_begins();
+        self.steps = false;
+    }
+
+    /// Google also says this right after it asks for steps, and then goes on
+    /// when they are done.
+    fn ai_pauses(&mut self) {
+        if !std::mem::take(&mut self.steps) {
+            self.ai = false;
+        }
+    }
+
+    fn person_begins(&mut self) {
+        self.ai = false;
+        self.steps = false;
+    }
+
+    fn may_listen(&self) -> bool {
+        !self.ai && !self.acted
+    }
+
+    fn may_open(&self, sentence: u64) -> bool {
+        self.may_listen() && sentence == self.sentence
+    }
+}
+
+/// Open an app that someone has asked a live AI for, while they are still talking.
+#[allow(clippy::too_many_arguments)]
+fn open_early(
+    app: String,
+    cfg: &Arc<Mutex<AppConfig>>,
+    uia: &Arc<Mutex<UiaClient>>,
+    overlay: &OverlayHandle,
+    last_target: &Arc<AtomicU64>,
+    cancel: &Arc<AtomicBool>,
+    ui_tx: &std::sync::mpsc::Sender<UiEvent>,
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+    person: &Arc<Person>,
+) -> tokio::task::JoinHandle<()> {
+    let (cfg, uia, overlay, last_target) = (cfg.clone(), uia.clone(), overlay.clone(), last_target.clone());
+    let (cancel, ui_tx, repaint, person) = (cancel.clone(), ui_tx.clone(), repaint.clone(), person.clone());
+    tokio::spawn(async move {
+        let c = cfg.lock().await.clone();
+        let step = Step { action: "open".into(), text: Some(app.clone()), ..Default::default() };
+        let done = execute_validated_batch(
+            vec![step], &c, BatchOrigin::LocalCommand, &[], &uia, &overlay, &last_target,
+            &cancel, &ui_tx, &repaint, &person,
+        )
+        .await;
+        // If it didn't work, the live AI tries again and tells why.
+        if let Ok(outcome) = done {
+            if let Some(screen) = outcome.active_screen {
+                cfg.lock().await.screen_index = screen;
+            }
+            if let Some(window) = outcome.window {
+                person.opened(&app, window);
+            }
+        }
+        if !cancel.load(Ordering::SeqCst) {
+            let _ = ui_tx.send(UiEvent::Status {
+                text: t("Gemini Live listening…", "Gemini Live lyssnar…").into(),
+                wave: WaveMode::Listening,
+            });
+            (repaint)();
+        }
+    })
+}
+
+/// Is this surely something Glide can open? A name that only resembles an app
+/// may be misheard, and the whole sentence tells better.
+fn can_open(name: &str, allow_all: bool) -> bool {
+    let heard = glide_core::app_index::norm_alnum(name);
+    glide_core::commands::is_known_app(&glide_core::commands::map_app_name_pub(name))
+        || glide_core::app_index::find_app(name, allow_all)
+            .is_some_and(|app| app.compact.contains(&heard))
+}
+
+/// The language of the first words. They are too few for Whisper to tell, and
+/// guessing takes it several times longer.
+fn early_language(cfg: &AppConfig) -> &'static str {
+    if cfg.shows_swedish() {
+        "sv"
+    } else {
+        "en"
+    }
+}
+
+/// How long a drawing stays if nobody does anything.
+const DRAWING_LASTS: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The window the person works in, also while they use Glide.
+fn window_in_use(last_target: &AtomicU64) -> u64 {
+    if glide_core::system::active_window_pid() == std::process::id() {
+        last_target.load(Ordering::Relaxed)
+    } else {
+        glide_core::system::active_window()
+    }
+}
+
+/// Take a drawing away when it no longer points at the right thing: the person
+/// clicked, another window came forward, or its time is up.
+fn watch_drawing(overlay: &OverlayHandle, number: u64, last_target: &Arc<AtomicU64>) {
+    let (overlay, last_target) = (overlay.clone(), last_target.clone());
+    tokio::spawn(async move {
+        let shown = std::time::Instant::now();
+        let window = window_in_use(&last_target);
+        let mut clicks = glide_core::system::clicks_count();
+        while overlay.drawing_is_up(Some(number)) {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let mut clicked = glide_core::system::clicks_count() != clicks;
+            if clicked {
+                // Windows tells a moment later that the click was in Glide.
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                if glide_core::system::active_window_pid() == std::process::id() {
+                    clicks = glide_core::system::clicks_count();
+                    clicked = false;
+                }
+            }
+            if clicked || shown.elapsed() >= DRAWING_LASTS || window_in_use(&last_target) != window {
+                overlay.clear_drawing(Some(number));
+            }
+        }
+    });
+}
+
+/// The shape a drawing step makes.
+fn annotation(s: &Step) -> Option<OverlayAnnotation> {
+    let (x, y) = (s.x?, s.y?);
+    Some(match s.action.as_str() {
+        "circle" => OverlayAnnotation::Circle { x, y, w: s.w?, h: s.h? },
+        "box" => OverlayAnnotation::Box { x, y, w: s.w?, h: s.h? },
+        "arrow" => OverlayAnnotation::Arrow { x, y, to_x: s.to_x?, to_y: s.to_y? },
+        "label" => OverlayAnnotation::Label { x, y, text: s.text.clone()? },
+        _ => return None,
+    })
+}
+
 /// The smallest listed control at a place, to name what Glide clicks.
 fn control_at(refs: &[BoundControlRef], x: f64, y: f64) -> Option<&str> {
     refs.iter()
@@ -231,6 +516,7 @@ fn progress_text(s: &Step, name: Option<&str>, number: usize, count: usize) -> S
         "switch_screen" => t("Switching screen", "Byter skärm").to_string(),
         "copy_region" => t("Copying a picture", "Kopierar en bild").to_string(),
         "wait" => t("Waiting", "Väntar").to_string(),
+        action if draws(action) => t("Drawing", "Ritar").to_string(),
         _ => t("Working", "Arbetar").to_string(),
     };
     if count > 1 {
@@ -267,10 +553,12 @@ struct Working {
     live: AtomicBool,
 }
 
-/// Stop on Escape in any app while a task or live conversation runs. In
-/// Glide's own window Escape closes the top layer first, so that one is left alone.
+/// Stop on Escape in any app while a task or live conversation runs, and take
+/// away a drawing. In Glide's own window Escape closes the top layer first, so
+/// that one is left alone.
 fn watch_escape(
     working: Arc<Working>,
+    overlay: OverlayHandle,
     cancel: Arc<AtomicBool>,
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
 ) {
@@ -280,16 +568,19 @@ fn watch_escape(
         loop {
             let busy =
                 working.tasks.load(Ordering::SeqCst) > 0 || working.live.load(Ordering::SeqCst);
-            if !busy {
+            if !busy && !overlay.drawing_is_up(None) {
                 held = true;
                 std::thread::sleep(std::time::Duration::from_millis(60));
                 continue;
             }
             let pressed = glide_core::system::escape_pressed();
             if pressed && !held && glide_core::system::active_window_pid() != std::process::id() {
-                cancel.store(true, Ordering::SeqCst);
-                if cmd_tx.send(AppCommand::StopAll).is_err() {
-                    return;
+                overlay.clear_drawing(None);
+                if busy {
+                    cancel.store(true, Ordering::SeqCst);
+                    if cmd_tx.send(AppCommand::StopAll).is_err() {
+                        return;
+                    }
                 }
             }
             held = pressed;
@@ -325,13 +616,16 @@ pub fn spawn_runtime(
     initial_cfg: AppConfig,
     ui_tx: std::sync::mpsc::Sender<UiEvent>,
     repaint: Arc<dyn Fn() + Send + Sync>,
+    // Only to look at Glide's own pages with `--allow-capture`.
+    allow_capture: bool,
 ) -> RuntimeHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AppCommand>();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let working = Arc::new(Working::default());
     let person = Arc::new(Person::default());
     let person_bg = person.clone();
-    watch_escape(working.clone(), cancel_flag.clone(), cmd_tx.clone());
+    let overlay = OverlayHandle::spawn(allow_capture);
+    watch_escape(working.clone(), overlay.clone(), cancel_flag.clone(), cmd_tx.clone());
     let audio_level = Arc::new(AtomicU32::new(0.0f32.to_bits()));
     let last_target_hwnd = Arc::new(AtomicU64::new(0));
 
@@ -360,7 +654,6 @@ pub fn spawn_runtime(
             let history = Arc::new(Mutex::new(Vec::<ChatMessage>::new()));
             let workflows = Arc::new(Mutex::new(WorkflowStore::load()));
             let numbers = Arc::new(Mutex::new(NumberOverlayState::default()));
-            let overlay = OverlayHandle::spawn();
 
             let mut active_mic: Option<MicCapture> = None;
             let mut active_live_tx: Option<mpsc::UnboundedSender<LiveClientInput>> = None;
@@ -400,6 +693,11 @@ pub fn spawn_runtime(
             let mut active_task: Option<ActiveTaskHandle> = None;
             // Tracks an early mid-sentence local command so final transcript won't run it twice
             let mut last_early_local_cmd: Option<String> = None;
+            // The same for Gemini Live: Whisper reads the first words beside it.
+            let mut live_turn = LiveTurn::default();
+            let mut live_opening: Option<tokio::task::JoinHandle<()>> = None;
+            let live_reading = Arc::new(AtomicBool::new(false));
+            let (live_app_tx, mut live_app_rx) = mpsc::unbounded_channel::<(u64, String)>();
             // Cancel token for an active Whisper model download
             let mut whisper_dl_cancel: Option<Arc<AtomicBool>> = None;
             // The microphone is on for a test: what it hears is only shown.
@@ -437,11 +735,14 @@ pub fn spawn_runtime(
                                 while mic_rx.try_recv().is_ok() {}
                                 mic_test = false;
                                 person_bg.new_words.store(false, Ordering::SeqCst);
+                                person_bg.early.take();
                                 if let Some(ltx) = active_live_tx.take() { let _ = ltx.send(LiveClientInput::Stop); }
                                 active_player = None;
                                 level_bg.store(0.0f32.to_bits(), Ordering::Relaxed);
                                 emit(UiEvent::MicState(false));
                                 emit(UiEvent::Status { text: t("Stopped.", "Stoppat.").into(), wave: WaveMode::Idle });
+                                // It has to end before anyone clears the stop flag.
+                                if let Some(opening) = live_opening.take() { let _ = opening.await; }
                             }
                             AppCommand::ToggleNumbers => {
                                 let is_on = numbers.lock().await.active;
@@ -665,9 +966,23 @@ pub fn spawn_runtime(
                                     } else {
                                         Some(c.mic_device.as_str())
                                     };
-                                    let emit_early =
-                                        c.speech_mode == SpeechMode::LocalWhisper && c.act_while_speaking;
+                                    // The duplex model talks and listens at once, so it has no turns to follow.
+                                    let beside_live = use_live
+                                        && !crate::live_duplex::is_duplex(&c.gemini_live_model);
+                                    let emit_early = c.act_while_speaking
+                                        && (c.speech_mode == SpeechMode::LocalWhisper || beside_live);
+                                    if beside_live && emit_early {
+                                        // Load it now, or the first sentence is over before it's ready.
+                                        let whisper = whisper.clone();
+                                        let model = c.whisper_model.clone();
+                                        tokio::spawn(async move {
+                                            let _ = whisper.lock().await.ensure_started_for(&model).await;
+                                        });
+                                    }
+                                    live_turn.person_begins();
+                                    live_turn.next_sentence();
                                     last_early_local_cmd = None;
+                                    person_bg.early.take();
                                     last_live_frame = None;
                                     match MicCapture::start(
                                         16_000,
@@ -709,7 +1024,7 @@ pub fn spawn_runtime(
                                 cancel_bg.store(false, Ordering::SeqCst);
                                 active_task = Some(spawn_prompt_task(
                                     continue_text(&request),
-                                    Some(request),
+                                    Start::GoesOn(request),
                                     &cfg,
                                     &http,
                                     &uia,
@@ -749,6 +1064,8 @@ pub fn spawn_runtime(
                                     continue;
                                 }
 
+                                // What is written has nothing to do with a half-said sentence.
+                                person_bg.early.take();
                                 end_stopped_task(&mut active_task, &cancel_bg).await;
                                 // Mid-task steering: if a task is already running, steer it instead of spawning a competing task!
                                 if let Some(ref task) = active_task {
@@ -764,7 +1081,7 @@ pub fn spawn_runtime(
                                 cancel_bg.store(false, Ordering::SeqCst);
                                 active_task = Some(spawn_prompt_task(
                                     trimmed,
-                                    None,
+                                    Start::New,
                                     &cfg,
                                     &http,
                                     &uia,
@@ -790,9 +1107,43 @@ pub fn spawn_runtime(
                                     let _ = ltx.send(LiveClientInput::AudioPcm16k(pcm));
                                 }
                             }
-                            MicEvent::PartialWav(wav) => {
+                            MicEvent::LiveSentenceEnd => live_turn.next_sentence(),
+                            MicEvent::PartialWav { wav, .. } if active_live_tx.is_some() => {
+                                if !live_turn.may_listen()
+                                    || wav.len() > LiveTurn::START_BYTES
+                                    || live_reading.swap(true, Ordering::SeqCst)
+                                {
+                                    continue;
+                                }
+                                // Apart from this loop, which has to keep the sound going to Google.
                                 let c = cfg.lock().await.clone();
-                                if c.speech_mode != SpeechMode::LocalWhisper || !c.act_while_speaking
+                                let (whisper, reading) = (whisper.clone(), live_reading.clone());
+                                let (tell, sentence) = (live_app_tx.clone(), live_turn.sentence);
+                                tokio::spawn(async move {
+                                    let lang = early_language(&c);
+                                    let heard = whisper
+                                        .lock()
+                                        .await
+                                        .transcribe(wav, lang, &c.whisper_model, early_hint(lang))
+                                        .await;
+                                    reading.store(false, Ordering::SeqCst);
+                                    // Without Whisper, the live AI does it all by itself.
+                                    let app = heard.ok().and_then(|words| {
+                                        app_for_live(&words, c.language.code(), c.allow_all)
+                                    });
+                                    if let Some(app) = app {
+                                        let _ = tell.send((sentence, app));
+                                    }
+                                });
+                            }
+                            MicEvent::PartialWav { wav, paused } => {
+                                let c = cfg.lock().await.clone();
+                                if c.speech_mode != SpeechMode::LocalWhisper
+                                    || !c.act_while_speaking
+                                    // The start of this sentence is taken care of.
+                                    || last_early_local_cmd.is_some()
+                                    // More of it is here, so don't let the end wait.
+                                    || !mic_rx.is_empty()
                                 {
                                     continue;
                                 }
@@ -800,7 +1151,7 @@ pub fn spawn_runtime(
                                 if let Ok(text) = whisper
                                     .lock()
                                     .await
-                                    .transcribe(wav, &lang, &c.whisper_model)
+                                    .transcribe(wav, early_language(&c), &c.whisper_model, early_hint(early_language(&c)))
                                     .await
                                 {
                                     let clean = text.trim();
@@ -820,20 +1171,26 @@ pub fn spawn_runtime(
                                     if active_task.as_ref().is_some_and(|t| t.running.load(Ordering::SeqCst)) {
                                         continue;
                                     }
-                                    // Act mid-sentence ONLY for unambiguous safe local commands (open/scroll/switch_screen/safe keys)
-                                    if let Some(local_step) =
-                                        glide_core::commands::parse_local_with_options(clean, &lang, c.allow_all)
-                                    {
-                                        let step = step_out_to_step(local_step);
-                                        let key = format!("{}:{}", step.action, step.text.as_deref().unwrap_or(""));
-                                        if !glide_core::controls::needs_review(&step.action, step.text.as_deref())
-                                            && last_early_local_cmd.as_deref() != Some(key.as_str())
-                                        {
-                                            last_early_local_cmd = Some(key);
+                                    // Only built-in commands that never need a question, and
+                                    // only one for each sentence. No AI is asked before it ends.
+                                    let mut part = early_words(clean, paused, &lang, c.allow_all);
+                                    if let Some(local_step) = part.as_deref().and_then(|part| {
+                                        glide_core::commands::parse_local_with_options(part, &lang, c.allow_all)
+                                    }) {
+                                        let mut step = step_out_to_step(local_step);
+                                        if step.action == "open" {
+                                            let app = glide_core::commands::heard_app(step.text.as_deref().unwrap_or(""));
+                                            part = Some(format!("open {app}"));
+                                            step.text = Some(app);
+                                        }
+                                        let words = step.text.as_deref().unwrap_or("");
+                                        if step.action != "open" || can_open(words, c.allow_all) {
+                                            last_early_local_cmd = Some(format!("{}:{words}", step.action));
                                             cancel_bg.store(false, Ordering::SeqCst);
+                                            person_bg.early.begin();
                                             active_task = Some(spawn_prompt_task(
-                                                clean.to_string(),
-                                                None,
+                                                part.unwrap_or_default(),
+                                                Start::Early,
                                                 &cfg,
                                                 &http,
                                                 &uia,
@@ -863,7 +1220,7 @@ pub fn spawn_runtime(
                                 let heard = whisper
                                     .lock()
                                     .await
-                                    .transcribe(wav, c.language.code(), &c.whisper_model)
+                                    .transcribe(wav, c.language.code(), &c.whisper_model, "")
                                     .await;
                                 emit(UiEvent::Heard(heard));
                                 emit(UiEvent::Status { text: t("Ready", "Redo").into(), wave: WaveMode::Idle });
@@ -902,7 +1259,7 @@ pub fn spawn_runtime(
                                         whisper
                                             .lock()
                                             .await
-                                            .transcribe(wav, &lang, &c.whisper_model)
+                                            .transcribe(wav, &lang, &c.whisper_model, "")
                                             .await
                                     }
                                 };
@@ -931,6 +1288,7 @@ pub fn spawn_runtime(
                                                     let step = step_out_to_step(local_step);
                                                     let key = format!("{}:{}", step.action, step.text.as_deref().unwrap_or(""));
                                                     if key == prev {
+                                                        person_bg.early.take();
                                                         emit(UiEvent::Status { text: t("Ready", "Redo").into(), wave: WaveMode::Idle });
                                                         continue;
                                                     }
@@ -954,7 +1312,7 @@ pub fn spawn_runtime(
                                                 cancel_bg.store(false, Ordering::SeqCst);
                                                 active_task = Some(spawn_prompt_task(
                                                     clean.to_string(),
-                                                    None,
+                                                    Start::New,
                                                     &cfg,
                                                     &http,
                                                     &uia,
@@ -988,12 +1346,30 @@ pub fn spawn_runtime(
                         }
                     }
 
+                    Some((sentence, app)) = live_app_rx.recv() => {
+                        // One at a time (RUN-3), and never after Stop.
+                        let busy = active_task.as_ref().is_some_and(|t| t.running.load(Ordering::SeqCst))
+                            || live_opening.as_ref().is_some_and(|t| !t.is_finished());
+                        if active_live_tx.is_some()
+                            && live_turn.may_open(sentence)
+                            && !busy
+                            && !cancel_bg.load(Ordering::SeqCst)
+                        {
+                            live_turn.acted = true;
+                            live_opening = Some(open_early(
+                                app, &cfg, &uia, &overlay, &target_bg, &cancel_bg, &ui_tx, &repaint, &person_bg,
+                            ));
+                        }
+                    }
+
                     Some(live_ev) = live_ev_rx.recv() => {
                         match live_ev {
                             LiveServerEvent::Ready => {
                                 emit(UiEvent::Status { text: t("Gemini Live connected", "Gemini Live är ansluten").into(), wave: WaveMode::Listening });
                             }
+                            LiveServerEvent::TurnOver => live_turn.ai_pauses(),
                             LiveServerEvent::AudioPcm24k(pcm) => {
+                                live_turn.ai_talks();
                                 if let Some(ref p) = active_player {
                                     p.push_pcm16(&pcm, 24_000);
                                 }
@@ -1003,6 +1379,8 @@ pub fn spawn_runtime(
                                 }
                             }
                             LiveServerEvent::InputTranscript(heard) => {
+                                // Google sends this when the sentence is over.
+                                live_turn.next_sentence();
                                 let short = glide_core::approval::visible(heard.trim());
                                 if !short.is_empty() {
                                     emit(UiEvent::Status {
@@ -1015,12 +1393,16 @@ pub fn spawn_runtime(
                                 emit(UiEvent::ReplyDelta(t));
                             }
                             LiveServerEvent::Interrupted => {
+                                live_turn.person_begins();
                                 if let Some(ref p) = active_player {
                                     p.interrupt();
                                 }
                                 emit(UiEvent::Status { text: t("Listening…", "Lyssnar…").into(), wave: WaveMode::Listening });
                             }
                             LiveServerEvent::ToolCall { id, steps } => {
+                                live_turn.ai_asks_for_steps();
+                                // What was opened early has to be there first (RUN-3).
+                                if let Some(opening) = live_opening.take() { let _ = opening.await; }
                                 let c = cfg.lock().await.clone();
                                 let result = match steps {
                                     Ok(steps) => execute_validated_batch(
@@ -1111,8 +1493,7 @@ impl Drop for RunningGuard {
 #[allow(clippy::too_many_arguments)]
 fn spawn_prompt_task(
     prompt: String,
-    // The person's own words, when this goes on with an interrupted request.
-    goes_on_with: Option<String>,
+    start: Start,
     cfg: &Arc<Mutex<AppConfig>>,
     http: &reqwest::Client,
     uia: &Arc<Mutex<UiaClient>>,
@@ -1128,7 +1509,7 @@ fn spawn_prompt_task(
     person: &Arc<Person>,
 ) -> ActiveTaskHandle {
     person.new_words.store(false, Ordering::SeqCst);
-    person.acted.store(goes_on_with.is_some(), Ordering::SeqCst);
+    person.acted.store(matches!(start, Start::GoesOn(_)), Ordering::SeqCst);
     let person = person.clone();
     let running = Arc::new(AtomicBool::new(true));
     let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<String>();
@@ -1151,10 +1532,10 @@ fn spawn_prompt_task(
     let guard = RunningGuard(running_bg, working.clone());
     let join = tokio::spawn(async move {
         let _guard = guard;
-        let (mut prompt, mut goes_on_with) = (prompt, goes_on_with);
+        let (mut prompt, mut start) = (prompt, start);
         loop {
             handle_user_prompt(
-                prompt, goes_on_with, &mut steer_rx, notify_bg.clone(), cfg_c.clone(),
+                prompt, start, &mut steer_rx, notify_bg.clone(), cfg_c.clone(),
                 http_c.clone(), uia_c.clone(), hist_c.clone(), wf_c.clone(), num_c.clone(),
                 ov_c.clone(), tgt_c.clone(), cancel_c.clone(), ui_c.clone(), rp.clone(),
                 person.clone(),
@@ -1168,7 +1549,7 @@ fn spawn_prompt_task(
                 break;
             };
             person.acted.store(false, Ordering::SeqCst);
-            (prompt, goes_on_with) = (words, None);
+            (prompt, start) = (words, Start::New);
         }
     });
     ActiveTaskHandle {
@@ -1295,7 +1676,7 @@ async fn show_numbers(
 #[allow(clippy::too_many_arguments)]
 async fn handle_user_prompt(
     prompt: String,
-    goes_on_with: Option<String>,
+    start: Start,
     steer_rx: &mut mpsc::UnboundedReceiver<String>,
     steer_notify: Arc<tokio::sync::Notify>,
     cfg_arc: Arc<Mutex<AppConfig>>,
@@ -1315,7 +1696,15 @@ async fn handle_user_prompt(
         let _ = ui_tx.send(ev);
         (repaint)();
     };
-    let request = goes_on_with.clone().unwrap_or_else(|| prompt.clone());
+    let is_early = matches!(start, Start::Early);
+    let already_done = if is_early { None } else { person.early.take() };
+    if already_done.is_some() {
+        person.acted.store(true, Ordering::SeqCst);
+    }
+    let request = match start {
+        Start::GoesOn(words) => words,
+        Start::New | Start::Early => prompt.clone(),
+    };
     // Offer to go on, or to try again when nothing has been done yet.
     let unfinished = || {
         emit(UiEvent::Unfinished {
@@ -1326,6 +1715,7 @@ async fn handle_user_prompt(
 
     let mut cfg = cfg_arc.lock().await.clone();
     emit(UiEvent::ReplyReset);
+    overlay.clear_drawing(None);
 
     // 1. Built-in self-check command (local)
     let lower = prompt.trim().to_lowercase();
@@ -1481,11 +1871,15 @@ async fn handle_user_prompt(
                     .min(mons.len().saturating_sub(1));
                 c.screen_index = idx;
                 emit(UiEvent::MonitorsUpdated(mons, idx));
+                if is_early {
+                    person.early.done(&outcome.summary);
+                }
                 emit(UiEvent::ReplyComplete(outcome.summary));
             }
             Err(e) => {
                 emit(UiEvent::Error(e));
-                if !cancel.load(Ordering::SeqCst) {
+                // The rest of an early part is on its way.
+                if !cancel.load(Ordering::SeqCst) && !is_early {
                     unfinished();
                 }
             }
@@ -1550,7 +1944,7 @@ async fn handle_user_prompt(
         let controls_block = format_control_refs_for_prompt(&bound_refs, grid);
 
         let user_msg = if turn == 1 && pending_steers.is_empty() {
-            let mut text = prompt.clone();
+            let mut text = after_early_part(&prompt, already_done.as_deref());
             if !controls_block.is_empty() {
                 text.push_str("\n\n");
                 text.push_str(&controls_block);
@@ -1575,7 +1969,12 @@ async fn handle_user_prompt(
                 image_data_url: screenshot,
             }
         } else {
-            let mut text = "Here is the updated screen after the previous desktop step. Continue if needed, or reply concisely that it is done.".to_string();
+            let mut text = if overlay.drawing_is_up(None) {
+                "Your drawing is on the person's screen, but it never shows in this picture. Continue if needed, or explain what it shows in a sentence or two."
+            } else {
+                "Here is the updated screen after the previous desktop step. Continue if needed, or reply concisely that it is done."
+            }
+            .to_string();
             if !controls_block.is_empty() {
                 text.push_str("\n\n");
                 text.push_str(&controls_block);
@@ -1677,7 +2076,9 @@ async fn handle_user_prompt(
                 emit(UiEvent::ReplyReset);
                 continue;
             }
-            overlay.clear();
+            if !overlay.drawing_is_up(None) {
+                overlay.clear();
+            }
             emit(UiEvent::ReplyComplete(out.text));
             emit(UiEvent::Status {
                 text: t("Ready", "Redo").into(),
@@ -1717,6 +2118,19 @@ async fn handle_user_prompt(
                     text: format!("[Executed desktop actions: {}]", outcome.summary),
                     image_data_url: None,
                 });
+                // A drawing with an explanation is the whole answer.
+                if outcome.only_drew && !out.text.trim().is_empty() {
+                    late_words.extend(words_on_the_way(&person, steer_rx).await);
+                    if late_words.is_empty() {
+                        emit(UiEvent::ReplyComplete(out.text));
+                        emit(UiEvent::Status {
+                            text: t("Ready", "Redo").into(),
+                            wave: WaveMode::Idle,
+                        });
+                        return;
+                    }
+                    emit(UiEvent::ReplyReset);
+                }
                 let settle_ms = if outcome.waited_for_window { 180 } else { 320 };
                 tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
             }
@@ -1754,10 +2168,19 @@ fn needs_picture(follow_up_only: bool, turn: usize) -> bool {
 
 /// How many of the AI's steps fit the picture it has seen. After an app is
 /// opened or the screen is switched, a place in that picture is a guess, and
-/// can't be checked before the click. Those steps wait for a new look.
+/// can't be checked before the click. Those steps wait for a new look. A
+/// drawing waits after anything that can change what is on the screen.
 fn steps_it_has_seen(steps: &[Step]) -> usize {
     let mut moved_on = false;
+    let mut touched = false;
     for (i, s) in steps.iter().enumerate() {
+        if draws(&s.action) {
+            if touched {
+                return i;
+            }
+            continue;
+        }
+        touched |= !matches!(s.action.as_str(), "move" | "copy_region");
         match s.action.as_str() {
             "open" | "switch_screen" => moved_on = true,
             "click" | "click_control" | "double_click" | "right_click" | "drag" if moved_on => {
@@ -1919,6 +2342,10 @@ struct BatchOutcome {
     summary: String,
     active_screen: Option<usize>,
     waited_for_window: bool,
+    /// The window of the app it opened last.
+    window: Option<u64>,
+    /// All it did was draw, and all of the drawing is there.
+    only_drew: bool,
 }
 
 fn random_ref_prefix() -> String {
@@ -2022,13 +2449,15 @@ async fn execute_validated_batch(
             summary: heard_you().to_string(),
             active_screen: None,
             waited_for_window: false,
+            window: None,
+            only_drew: false,
         });
     }
 
     // Restore focus to user's target window before probing UIA & taking baseline screenshot
     let needs_target_focus = steps
         .iter()
-        .any(|s| !matches!(s.action.as_str(), "open" | "switch_screen" | "wait"));
+        .any(|s| !matches!(s.action.as_str(), "open" | "switch_screen" | "wait") && !draws(&s.action));
     if needs_target_focus {
         restore_target_focus(last_target).await;
     }
@@ -2037,6 +2466,7 @@ async fn execute_validated_batch(
     let mut active_screen_idx = cfg.screen_index.min(mons.len().saturating_sub(1));
     let mut active_screen_changed: Option<usize> = None;
     let mut waited_for_window = false;
+    let mut window = None;
     let mut mon = mons[active_screen_idx];
 
     // When opt-in `allow_all` is enabled, skip UIA probing, baseline capture, and approval prompts completely.
@@ -2171,6 +2601,7 @@ async fn execute_validated_batch(
                 .map(|a| tf!("In {}", "I {}", glide_core::approval::visible(a)))
                 .unwrap_or_default();
 
+            overlay.set_asking(true);
             let (reply_tx, reply_rx) = oneshot::channel();
             let _ = ui_tx.send(UiEvent::ApprovalNeeded(ApprovalPrompt {
                 title,
@@ -2185,6 +2616,7 @@ async fn execute_validated_batch(
                 _ = tokio::time::sleep(std::time::Duration::from_secs(24)) => false,
                 _ = until_cancelled(cancel) => false,
             };
+            overlay.set_asking(false);
             if !approved || cancel.load(Ordering::SeqCst) {
                 return Err(t("Cancelled — action was not approved.", "Avbrutet. Det blev inte godkänt.").to_string());
             }
@@ -2253,7 +2685,8 @@ async fn execute_validated_batch(
             _ => None,
         };
         say(&progress_text(s, name, i + 1, count));
-        if !allow_all {
+        // A drawing touches nothing, so the person can go on as they like.
+        if !allow_all && !draws(&s.action) {
             if took_over(start_clicks, start_strokes) {
                 overlay.clear();
                 return Err(t("Paused — you took over mouse or keyboard.", "Pausad. Du tog över musen eller tangentbordet.").to_string());
@@ -2265,10 +2698,7 @@ async fn execute_validated_batch(
             if expected_hwnd != 0
                 && cur_hwnd != 0
                 && cur_hwnd != expected_hwnd
-                && !matches!(
-                    s.action.as_str(),
-                    "open" | "switch_screen" | "label" | "box" | "line"
-                )
+                && !matches!(s.action.as_str(), "open" | "switch_screen")
                 && !done_summaries.is_empty()
             {
                 overlay.clear();
@@ -2329,12 +2759,13 @@ async fn execute_validated_batch(
                 let mut opened: Option<(u64, u32)> = None;
 
                 // Focus an already-running app window instead of launching a duplicate!
-                let focused_existing = if !is_folder {
-                    if let Some(existing) = glide_core::system::find_matching_window(
-                        exe_hint.as_deref(),
-                        name,
-                        self_pid,
-                    ) {
+                let early = from_model.then(|| person.take_opened(name)).flatten().and_then(|hwnd| {
+                    glide_core::system::list_windows(self_pid).into_iter().find(|w| w.hwnd == hwnd)
+                });
+                let focused_existing = if early.is_some() || !is_folder {
+                    if let Some(existing) = early.or_else(|| {
+                        glide_core::system::find_matching_window(exe_hint.as_deref(), name, self_pid)
+                    }) {
                         let _ = glide_core::system::focus_window(existing.hwnd);
                         opened = Some((existing.hwnd, existing.pid));
                         last_target.store(existing.hwnd, Ordering::Relaxed);
@@ -2398,6 +2829,7 @@ async fn execute_validated_batch(
                     touched_ui = true;
                 }
 
+                window = opened.map(|(hwnd, _)| hwnd);
                 if i + 1 < count && !allow_all {
                     // The rest is meant for this app, so that is where it may go.
                     let Some((hwnd, pid)) = opened else {
@@ -2582,34 +3014,15 @@ async fn execute_validated_batch(
                     .map_err(|e| e.to_string())?;
                 done_summaries.push(t("Copied screen region to clipboard", "Kopierade bilden till urklipp").into());
             }
-            "label" => {
-                visual_annotations.push(OverlayAnnotation::Label {
-                    x: s.x.unwrap_or(500.0),
-                    y: s.y.unwrap_or(400.0),
-                    text: s.text.clone().unwrap_or_default(),
-                });
+            action if draws(action) => {
+                visual_annotations.extend(annotation(s));
                 overlay.show(mon, Vec::new(), visual_annotations.clone(), from_model);
-                done_summaries.push(t("Placed screen label", "Satte en etikett").into());
-            }
-            "box" => {
-                visual_annotations.push(OverlayAnnotation::Box {
-                    x: s.x.unwrap_or(0.0),
-                    y: s.y.unwrap_or(0.0),
-                    w: s.w.unwrap_or(100.0),
-                    h: s.h.unwrap_or(100.0),
-                });
-                overlay.show(mon, Vec::new(), visual_annotations.clone(), from_model);
-                done_summaries.push(t("Highlighted screen box", "Markerade en ruta").into());
-            }
-            "line" => {
-                visual_annotations.push(OverlayAnnotation::Line {
-                    x: s.x.unwrap_or(0.0),
-                    y: s.y.unwrap_or(0.0),
-                    w: s.w.unwrap_or(100.0),
-                    h: s.h.unwrap_or(100.0),
-                });
-                overlay.show(mon, Vec::new(), visual_annotations.clone(), from_model);
-                done_summaries.push(t("Drew screen pointer line", "Drog en linje").into());
+                done_summaries.push(match action {
+                    "label" => t("Placed a label", "Satte en etikett"),
+                    "arrow" => t("Drew an arrow", "Ritade en pil"),
+                    "circle" => t("Drew a circle", "Ritade en ring"),
+                    _ => t("Drew a box", "Ritade en ruta"),
+                }.into());
             }
             "switch_screen" => {
                 let target = if let Some(n) = s.screen {
@@ -2654,13 +3067,10 @@ async fn execute_validated_batch(
         ));
     }
 
-    // If visual annotations were shown, auto-clear them after 4 seconds (unless cancelled sooner)
+    let only_drew = left_out == 0 && !heard && steps.iter().all(|s| draws(&s.action));
     if !visual_annotations.is_empty() {
-        let ov_clear = overlay.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-            ov_clear.clear();
-        });
+        let number = overlay.show_drawing(mon, visual_annotations);
+        watch_drawing(overlay, number, last_target);
     } else if from_model {
         overlay.clear();
     }
@@ -2669,6 +3079,8 @@ async fn execute_validated_batch(
         summary: done_summaries.join(" → "),
         active_screen: active_screen_changed,
         waited_for_window,
+        window,
+        only_drew,
     })
 }
 
@@ -2792,12 +3204,13 @@ fn describe_step_sanitized(s: &Step) -> String {
         "scroll" => tf!("Scroll ({:.0})", "Bläddra ({:.0})", s.dy.unwrap_or(0.0)),
         "copy_region" => t("Copy screen region to clipboard", "Kopiera en bild av skärmen till urklipp").to_string(),
         "switch_screen" => tf!("Switch screen ({})", "Byt skärm ({})", s.screen.unwrap_or(1)),
+        "circle" => t("Circle something on the screen", "Ringa in något på skärmen").to_string(),
+        "arrow" => t("Point with an arrow", "Peka med en pil").to_string(),
         "label" => tf!(
             "Label: {}", "Etikett: {}",
             glide_core::approval::visible(s.text.as_deref().unwrap_or(""))
         ),
-        "box" => t("Highlight region on screen", "Markera en ruta på skärmen").to_string(),
-        "line" => t("Point on screen", "Peka på skärmen").to_string(),
+        "box" => t("Draw a box on the screen", "Rita en ruta på skärmen").to_string(),
         other => tf!("Action: {}", "Steg: {}", glide_core::approval::visible(other)),
     }
 }
@@ -3028,6 +3441,113 @@ mod tests {
         assert_eq!(seen(&["switch_screen", "drag"]), 1);
         assert_eq!(seen(&["click", "type", "press"]), 3);
         assert_eq!(seen(&["open", "type"]), 2);
+        // A drawing also waits when something may have moved.
+        assert_eq!(seen(&["circle", "arrow", "label"]), 3);
+        assert_eq!(seen(&["click", "circle"]), 1);
+        assert_eq!(seen(&["scroll", "label"]), 1);
+        assert_eq!(seen(&["circle", "click"]), 2);
+    }
+
+    #[test]
+    fn a_drawing_step_becomes_its_shape() {
+        let mut arrow = step("arrow");
+        assert!(annotation(&arrow).is_none(), "it has nowhere to point");
+        (arrow.to_x, arrow.to_y) = (Some(3.0), Some(4.0));
+        assert!(matches!(
+            annotation(&arrow),
+            Some(OverlayAnnotation::Arrow { x: 1.0, y: 1.0, to_x: 3.0, to_y: 4.0 })
+        ));
+        assert!(annotation(&step("click")).is_none());
+        assert_eq!(progress_text(&arrow, None, 1, 1), "Drawing");
+    }
+
+    #[test]
+    fn the_first_part_starts_before_the_sentence_ends() {
+        let early = |words: &str, paused: bool| early_words(words, paused, "sv", false);
+        assert_eq!(early("Öppna Chrome och sök", false).as_deref(), Some("Öppna Chrome"));
+        // In the middle of a word it could still become something else.
+        assert_eq!(early("Öppna Chro", false), None);
+        assert_eq!(early("Öppna Chrome.", true).as_deref(), Some("Öppna Chrome."));
+        assert_eq!(early("Kopiera", true), None, "this may need a question");
+        assert!(can_open("notepad", false));
+        assert!(can_open("anteckningar", false) && can_open("Utforskaren", false));
+        assert!(!can_open("ett program som inte finns", false));
+        assert!(!can_open("notepaf", false), "misheard");
+    }
+
+    #[test]
+    fn a_live_ai_gets_help_with_opening_only() {
+        let app = |words: &str| app_for_live(words, "sv", false);
+        assert_eq!(app("Öppna Notepad och skriv").as_deref(), Some("notepad"));
+        assert_eq!(app("Öppna Anteknningar och skönt").as_deref(), Some("notepad"));
+        for wait in [
+            // The live AI does this too, and twice would be wrong.
+            "Skrolla ner och klicka",
+            "Byt skärm och öppna Notepad",
+            "Öppna en ny flik och gå till",
+            // Not finished, or not something Glide knows.
+            "Öppna Notepad",
+            "Öppna dörren och gå ut",
+            "Öppna powershell och",
+            "Berätta hur man öppnar Notepad och",
+        ] {
+            assert_eq!(app(wait), None, "{wait}");
+        }
+    }
+
+    #[test]
+    fn nothing_opens_while_a_live_ai_has_the_turn() {
+        let mut turn = LiveTurn::default();
+        let said = turn.sentence;
+        assert!(turn.may_open(said));
+        turn.acted = true;
+        assert!(!turn.may_open(said), "one for each sentence");
+        turn.next_sentence();
+        assert!(!turn.may_open(said), "that sentence is over");
+        assert!(turn.may_open(turn.sentence));
+        let said = turn.sentence;
+        // The order Google sends: steps, over, voice, over.
+        turn.ai_asks_for_steps();
+        turn.ai_pauses();
+        assert!(!turn.may_listen(), "it goes on when the steps are done");
+        turn.ai_talks();
+        assert!(!turn.may_listen());
+        turn.ai_pauses();
+        assert!(turn.may_listen());
+        assert!(!turn.may_open(said), "the AI took care of it");
+        // Someone who talks over it has the turn at once.
+        turn.ai_asks_for_steps();
+        turn.person_begins();
+        assert!(turn.may_listen());
+    }
+
+    #[test]
+    fn a_window_opened_early_is_used_once() {
+        let person = Person::default();
+        person.opened("anteckningar", 7);
+        assert_eq!(person.take_opened("chrome"), None);
+        assert_eq!(person.take_opened("notepad"), Some(7), "the same app in English");
+        assert_eq!(person.take_opened("notepad"), None);
+    }
+
+    #[test]
+    fn an_early_part_is_told_once() {
+        let early = EarlyPart::default();
+        early.done("Opened Chrome");
+        assert_eq!(early.take(), None, "no sentence is open");
+        early.begin();
+        early.done("Opened Chrome");
+        let done = early.take();
+        assert_eq!(done.as_deref(), Some("Opened Chrome"));
+        assert_eq!(early.take(), None);
+        // The sentence ended with the first part, which finished later.
+        early.begin();
+        early.take();
+        early.done("Opened Chrome");
+        assert_eq!(early.take(), None);
+        let asked = after_early_part("öppna Chrome och sök efter väder", done.as_deref());
+        assert!(asked.starts_with("öppna Chrome och sök") && asked.contains("Opened Chrome"));
+        assert_eq!(after_early_part("hej", None), "hej");
     }
 
     #[test]

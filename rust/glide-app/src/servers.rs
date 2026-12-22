@@ -249,6 +249,8 @@ impl WhisperManager {
         wav_bytes: Vec<u8>,
         language: &str,
         model_id: &str,
+        // Words that are likely to come. Empty for none.
+        hint: &str,
     ) -> Result<String, String> {
         let base = self.ensure_started_for(model_id).await?;
         let url = format!("{base}/inference");
@@ -264,11 +266,14 @@ impl WhisperManager {
             .mime_str("audio/wav")
             .map_err(|e| e.to_string())?;
 
-        let form = reqwest::multipart::Form::new()
+        let mut form = reqwest::multipart::Form::new()
             .part("file", file_part)
             .text("response_format", "json")
             .text("language", lang_param.to_string())
             .text("temperature", "0.0");
+        if !hint.is_empty() {
+            form = form.text("prompt", hint.to_string());
+        }
 
         let resp = self
             .http

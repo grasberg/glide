@@ -10,6 +10,8 @@ use crate::commands::{
 use serde::{Deserialize, Serialize};
 
 pub const MAX_STEPS: usize = 8;
+/// The longest label Glide draws on the screen.
+pub const MAX_LABEL: usize = 200;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Step {
@@ -68,8 +70,13 @@ impl std::fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
+/// Steps that only draw on the screen. They never touch an app.
+pub fn draws(action: &str) -> bool {
+    matches!(action, "circle" | "box" | "arrow" | "label")
+}
+
 fn is_valid_action(a: &str) -> bool {
-    matches!(
+    draws(a) || matches!(
         a,
         "open"
             | "switch_screen"
@@ -81,9 +88,6 @@ fn is_valid_action(a: &str) -> bool {
             | "scroll"
             | "press"
             | "type"
-            | "label"
-            | "box"
-            | "line"
             | "copy_region"
             | "record"
             | "wait"
@@ -179,6 +183,9 @@ pub fn validate_steps_with_refs(
             if utf16_len == 0 || utf16_len > 5000 {
                 return Err(ValidationError::InvalidField(t("Invalid text", "Texten är ogiltig")));
             }
+            if s.action == "label" && (utf16_len > MAX_LABEL || text.trim().is_empty()) {
+                return Err(ValidationError::InvalidField(t("The label is too long", "Etiketten är för lång")));
+            }
             if s.action == "open" {
                 let name = map_app_name_pub(text);
                 let ok = is_known_app(&name)
@@ -237,10 +244,9 @@ pub fn validate_steps_with_refs(
         let y_present = s.y.is_some();
         let mut x_num = 0.0;
         let mut y_num = 0.0;
-        if matches!(
-            s.action.as_str(),
-            "move" | "drag" | "label" | "line" | "box" | "copy_region"
-        ) || x_present
+        if draws(&s.action)
+            || matches!(s.action.as_str(), "move" | "drag" | "copy_region")
+            || x_present
             || y_present
         {
             let x_ok = s.x.is_some_and(|n| {
@@ -256,15 +262,15 @@ pub fn validate_steps_with_refs(
             }
         }
 
-        if s.action == "drag" {
+        if matches!(s.action.as_str(), "drag" | "arrow") {
             let tx_ok = s.to_x.is_some_and(|n| n.is_finite() && (0.0..=1000.0).contains(&n));
             let ty_ok = s.to_y.is_some_and(|n| n.is_finite() && (0.0..=1000.0).contains(&n));
             if !tx_ok || !ty_ok {
-                return Err(ValidationError::InvalidPosition(t("Invalid drag destination", "Ogiltigt mål att dra till")));
+                return Err(ValidationError::InvalidPosition(t("Invalid destination", "Ogiltigt mål")));
             }
         }
 
-        if matches!(s.action.as_str(), "box" | "line" | "copy_region") {
+        if matches!(s.action.as_str(), "circle" | "box" | "copy_region") {
             let w_missing = s.w.is_none();
             let h_missing = s.h.is_none();
             let mut w_num = 0.0;
@@ -324,7 +330,8 @@ fn is_scoped_press(text: &str) -> bool {
 
 pub fn scoped_batch_ok(steps: &[Step]) -> bool {
     steps.iter().all(|s| match s.action.as_str() {
-        "label" | "line" | "box" | "wait" => true,
+        a if draws(a) => true,
+        "wait" => true,
         "click" => {
             s.x.is_some_and(|n| n.is_finite()) && s.y.is_some_and(|n| n.is_finite())
         }
@@ -449,5 +456,46 @@ mod tests {
             ..Default::default()
         }];
         assert!(validate_steps(&mut drag_bad, true).is_err());
+    }
+
+    #[test]
+    fn drawings_stay_on_the_screen() {
+        let ok = |step: Step| validate_steps(&mut [Step { effect: Some("none".into()), ..step }], true).is_ok();
+        let area = |action: &str, x: f64, w: f64| Step {
+            action: action.into(),
+            x: Some(x),
+            y: Some(10.0),
+            w: Some(w),
+            h: Some(20.0),
+            ..Default::default()
+        };
+        for action in ["circle", "box"] {
+            assert!(ok(area(action, 900.0, 100.0)));
+            assert!(!ok(area(action, 900.0, 101.0)));
+            assert!(!ok(area(action, 900.0, 0.0)));
+            assert!(!ok(Step { w: None, ..area(action, 1.0, 1.0) }));
+        }
+        let arrow = |to_x: Option<f64>| Step {
+            action: "arrow".into(),
+            x: Some(500.0),
+            y: Some(500.0),
+            to_x,
+            to_y: Some(0.0),
+            ..Default::default()
+        };
+        assert!(ok(arrow(Some(20.0))), "an arrow can point up and to the left");
+        assert!(!ok(arrow(Some(-1.0))));
+        assert!(!ok(arrow(None)));
+        let label = |text: &str| Step {
+            action: "label".into(),
+            x: Some(5.0),
+            y: Some(5.0),
+            text: Some(text.into()),
+            ..Default::default()
+        };
+        assert!(ok(label("Här")));
+        assert!(!ok(label("  ")));
+        assert!(!ok(label(&"x".repeat(MAX_LABEL + 1))));
+        assert!(!ok(Step { x: None, ..label("Här") }));
     }
 }

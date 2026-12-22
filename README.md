@@ -17,7 +17,8 @@
 - **Selectable AI Providers:** OpenRouter (default), Google Gemini, OpenAI or Claude, each with your own API key. The model lists only show models that can see the screen and control the computer.
 - **Transparent Click-Through Win32 Overlays:**
   - Numbered UI Automation controls (`"Visa nummer"` / `"Show numbers"` → `"Klicka 7"` / `"Click 7"`) powered by `glide-uia.exe` (pure-Rust COM `IUIAutomation`).
-  - Visual screen annotations (`label`, `box`, `line`) and active-monitor border.
+  - Drawings: ask where something is and Glide circles it, points with an arrow and writes a label.
+- **Starts before you finish:** say “Open Chrome and look for…” and Chrome opens while you're still talking (local Whisper and Gemini Live).
 - **Instant Swedish & English Local Commands (zero AI latency):**
   - Open apps & folders: `"Öppna anteckningar"`, `"Öppna miniräknaren"`, `"Open Calculator"`, `"Open Downloads"`
   - Scroll & shortcuts: `"Skrolla ner"`, `"Kopiera"`, `"Klistra in"`, `"Ny flik"`, `"Scroll down"`

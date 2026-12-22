@@ -475,7 +475,7 @@ pub fn classify_cost(
 }
 
 /// Mirrors `needsReview(step)` in original `app/controls/guard.js`:
-/// `open`, `scroll`, `move`, `wait`, `switch_screen`, overlays (`label`, `box`, `line`),
+/// `open`, `scroll`, `move`, `wait`, `switch_screen`, drawings (`circle`, `box`, `arrow`, `label`),
 /// and safe navigation shortcuts never enter the approval gate.
 pub fn needs_review(action: &str, text: Option<&str>) -> bool {
     if action.contains("click") {
@@ -730,7 +730,8 @@ mod tests {
         assert!(!needs_review("switch_screen", Some("next")));
         assert!(!needs_review("label", Some("Here")));
         assert!(!needs_review("box", None));
-        assert!(!needs_review("line", None));
+        assert!(!needs_review("circle", None));
+        assert!(!needs_review("arrow", None));
 
         // Safe navigation shortcuts
         for k in [

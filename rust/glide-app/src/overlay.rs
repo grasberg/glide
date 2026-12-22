@@ -2,13 +2,14 @@
 //!
 //! Renders:
 //! - Numbered UI Automation control badges (`1..48`) for `"visa nummer"` / `"show numbers"`
-//! - Visual pointer annotations (`box`, `line`, `label`)
+//! - What the AI draws to show something (`circle`, `box`, `arrow`, `label`)
 //! - Subtle beacon-teal border around the active monitor while Glide is acting
 //!
 //! Always excludes itself from screenshots (`WDA_EXCLUDEFROMCAPTURE`) and never steals focus
 //! (`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`).
 
 use glide_core::system::MonitorRect;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -19,10 +20,14 @@ pub struct NumberBadge {
     pub py: i32,      // monitor-local pixel Y
 }
 
+/// Something to draw. Places are thousandths of the screen.
 #[derive(Debug, Clone)]
 pub enum OverlayAnnotation {
+    Circle { x: f64, y: f64, w: f64, h: f64 },
     Box { x: f64, y: f64, w: f64, h: f64 },
-    Line { x: f64, y: f64, w: f64, h: f64 },
+    /// The head is at `to_x`, `to_y`.
+    Arrow { x: f64, y: f64, to_x: f64, to_y: f64 },
+    /// The middle of the label is at `x`, `y`, unless that covers a mark.
     Label { x: f64, y: f64, text: String },
 }
 
@@ -69,28 +74,79 @@ pub struct OverlayHandle {
     tx: mpsc::Sender<OverlayCmd>,
     hwnd_raw: Arc<Mutex<isize>>,
     theme: Arc<Mutex<OverlayTheme>>,
+    shown: Arc<Mutex<Shown>>,
+    asking: Arc<AtomicBool>,
+}
+
+/// What is on the overlay. Every change gets a new number, so an old drawing
+/// can never take away something newer.
+#[derive(Default)]
+struct Shown {
+    number: u64,
+    drawing: bool,
 }
 
 impl OverlayHandle {
-    pub fn spawn() -> Self {
+    pub fn spawn(allow_capture: bool) -> Self {
         let (tx, rx) = mpsc::channel::<OverlayCmd>();
         let hwnd_raw = Arc::new(Mutex::new(0isize));
-        let theme = Arc::new(Mutex::new(OverlayTheme::default()));
         let hwnd_bg = hwnd_raw.clone();
 
         #[cfg(windows)]
         std::thread::Builder::new()
             .name("glide-overlay".into())
             .spawn(move || {
-                win_impl::run_overlay_thread(rx, hwnd_bg);
+                win_impl::run_overlay_thread(rx, hwnd_bg, allow_capture);
             })
             .ok();
 
+        Self::new(tx, hwnd_raw)
+    }
+
+    fn new(tx: mpsc::Sender<OverlayCmd>, hwnd_raw: Arc<Mutex<isize>>) -> Self {
         Self {
             tx,
             hwnd_raw,
-            theme,
+            theme: Arc::default(),
+            shown: Arc::default(),
+            asking: Arc::default(),
         }
+    }
+
+    /// Nothing may be drawn while a question is up: an AI's label could cover
+    /// it or look like part of it (ASK-4).
+    pub fn set_asking(&self, asking: bool) {
+        self.asking.store(asking, Ordering::SeqCst);
+        if asking {
+            self.clear();
+        }
+    }
+
+    /// Show a drawing that stays. Returns its number.
+    pub fn show_drawing(&self, mon: MonitorRect, annotations: Vec<OverlayAnnotation>) -> u64 {
+        self.show(mon, Vec::new(), annotations, false);
+        let mut shown = self.shown.lock().unwrap();
+        shown.drawing = !self.asking.load(Ordering::SeqCst);
+        shown.number
+    }
+
+    /// Is there a drawing on the screen? With a number: is it still that one?
+    pub fn drawing_is_up(&self, number: Option<u64>) -> bool {
+        let shown = self.shown.lock().unwrap();
+        shown.drawing && number.is_none_or(|n| n == shown.number)
+    }
+
+    /// Take away a drawing, but nothing else.
+    pub fn clear_drawing(&self, number: Option<u64>) {
+        if self.drawing_is_up(number) {
+            self.clear();
+        }
+    }
+
+    fn changed(&self) {
+        let mut shown = self.shown.lock().unwrap();
+        shown.number += 1;
+        shown.drawing = false;
     }
 
     pub fn set_theme(&self, accent: (u8, u8, u8), bg: (u8, u8, u8), text: (u8, u8, u8)) {
@@ -118,6 +174,8 @@ impl OverlayHandle {
         cursor: Option<AiCursor>,
     ) {
         let theme = self.theme.lock().map(|t| *t).unwrap_or_default();
+        let annotations = if self.asking.load(Ordering::SeqCst) { Vec::new() } else { annotations };
+        self.changed();
         let _ = self.tx.send(OverlayCmd::Render {
             mon,
             badges,
@@ -130,6 +188,7 @@ impl OverlayHandle {
     }
 
     pub fn clear(&self) {
+        self.changed();
         let _ = self.tx.send(OverlayCmd::Clear);
         self.wake();
     }
@@ -160,14 +219,16 @@ impl OverlayHandle {
 #[cfg(windows)]
 mod win_impl {
     use super::*;
+    use crate::draw::{place_label, Area, Canvas};
     use std::mem::{size_of, zeroed};
     use std::ptr;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-        GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_CENTER,
-        DT_NOCLIP, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
+        SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, GdiFlush, DT_CALCRECT,
+        DT_CENTER, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC, HGDIOBJ,
+        TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -193,7 +254,11 @@ mod win_impl {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    pub fn run_overlay_thread(rx: mpsc::Receiver<OverlayCmd>, hwnd_out: Arc<Mutex<isize>>) {
+    pub fn run_overlay_thread(
+        rx: mpsc::Receiver<OverlayCmd>,
+        hwnd_out: Arc<Mutex<isize>>,
+        allow_capture: bool,
+    ) {
         glide_core::system::set_dpi_aware();
 
         let class_name: Vec<u16> = "GlideOverlayWindowClass\0".encode_utf16().collect();
@@ -233,7 +298,9 @@ mod win_impl {
             }
 
             // Exclude our overlay from screen captures so the AI never sees Glide's own badges/boxes
-            glide_core::system::exclude_window_from_capture(hwnd as isize);
+            if !allow_capture {
+                glide_core::system::exclude_window_from_capture(hwnd as isize);
+            }
             *hwnd_out.lock().unwrap() = hwnd as isize;
 
             let mut msg: MSG = zeroed();
@@ -353,31 +420,6 @@ mod win_impl {
         fill_rect(buf, w, h, x0 + rw - thick, y0, thick, rh, r, g, b, a);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_line(
-        buf: &mut [u8],
-        w: usize,
-        h: usize,
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
-        r: u8,
-        g: u8,
-        b: u8,
-        a: u8,
-    ) {
-        let dx = (x1 - x0).abs();
-        let dy = (y1 - y0).abs();
-        let steps = dx.max(dy).max(1);
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let cx = x0 + ((x1 - x0) as f32 * t).round() as i32;
-            let cy = y0 + ((y1 - y0) as f32 * t).round() as i32;
-            fill_rect(buf, w, h, cx - 1, cy - 1, 3, 3, r, g, b, a);
-        }
-    }
-
     /// Fix up GDI text alpha: GDI DrawTextW clears alpha channel on touched pixels;
     /// restore full alpha wherever RGB > 0 inside the bounding box.
     fn restore_text_alpha(buf: &mut [u8], w: usize, h: usize, x0: i32, y0: i32, rw: i32, rh: i32) {
@@ -472,6 +514,145 @@ mod win_impl {
         (rgb.0 as u32) | ((rgb.1 as u32) << 8) | ((rgb.2 as u32) << 16)
     }
 
+    /// Pixels that both Glide and GDI can paint in.
+    struct Surface {
+        dc: HDC,
+        bitmap: HGDIOBJ,
+        before: HGDIOBJ,
+        bits: *mut u8,
+        w: usize,
+        h: usize,
+    }
+
+    impl Surface {
+        unsafe fn new(w: usize, h: usize) -> Option<Self> {
+            let dc = CreateCompatibleDC(ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut bi: BITMAPINFO = zeroed();
+            bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w as i32;
+            bi.bmiHeader.biHeight = -(h as i32); // top-down
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let before = SelectObject(dc, bitmap);
+            let bits = bits as *mut u8;
+            ptr::write_bytes(bits, 0, w * h * 4);
+            Some(Self { dc, bitmap, before, bits, w, h })
+        }
+
+        fn pixels(&mut self) -> &mut [u8] {
+            unsafe { std::slice::from_raw_parts_mut(self.bits, self.w * self.h * 4) }
+        }
+    }
+
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            unsafe {
+                SelectObject(self.dc, self.before);
+                DeleteObject(self.bitmap);
+                DeleteDC(self.dc);
+            }
+        }
+    }
+
+    unsafe fn segoe(height: i32) -> HGDIOBJ {
+        let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        // ANTIALIASED_QUALITY (4) keeps the alpha clean.
+        CreateFontW(height, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 4, 0, face.as_ptr())
+    }
+
+    /// Paint what the AI draws: the marks first, then labels that keep off them.
+    unsafe fn paint_drawing(
+        surface: &mut Surface,
+        annotations: &[OverlayAnnotation],
+        theme: OverlayTheme,
+        scale: f32,
+    ) {
+        let (dc, w, h) = (surface.dc, surface.w, surface.h);
+        let screen = (w as f32, h as f32);
+        let at = |x: f64, y: f64| {
+            ((x / 1000.0 * w as f64) as f32, (y / 1000.0 * h as f64) as f32)
+        };
+        let mut canvas = Canvas {
+            pixels: surface.pixels(),
+            width: w,
+            height: h,
+            scale,
+            ink: theme.accent,
+            edge: theme.bg,
+        };
+        let mut taken: Vec<Area> = Vec::new();
+        for ann in annotations {
+            match *ann {
+                OverlayAnnotation::Circle { x, y, w, h } | OverlayAnnotation::Box { x, y, w, h } => {
+                    let ((left, top), (width, height)) = (at(x, y), at(w, h));
+                    let area = Area::new(left, top, width, height);
+                    if matches!(ann, OverlayAnnotation::Circle { .. }) {
+                        canvas.circle(area);
+                    } else {
+                        canvas.boxed(area);
+                    }
+                    taken.push(area.grow(canvas.room() * 2.0));
+                }
+                OverlayAnnotation::Arrow { x, y, to_x, to_y } => {
+                    let (from, to) = (at(x, y), at(to_x, to_y));
+                    canvas.arrow(from, to);
+                    taken.push(Area::new(to.0, to.1, 0.0, 0.0).grow(18.0 * scale));
+                }
+                OverlayAnnotation::Label { .. } => {}
+            }
+        }
+
+        let font = segoe((18.0 * scale).round() as i32);
+        let old_font = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, rgb_to_colorref(theme.text));
+        let layout = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+        for ann in annotations {
+            let OverlayAnnotation::Label { x, y, text } = ann else {
+                continue;
+            };
+            let shown = glide_core::approval::visible(text.trim());
+            let wide: Vec<u16> = shown.encode_utf16().collect();
+            let mut needs = RECT { left: 0, top: 0, right: (320.0 * scale) as i32, bottom: 0 };
+            DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut needs, layout | DT_CALCRECT);
+            let (pad_x, pad_y) = (12.0 * scale, 6.0 * scale);
+            let size = (needs.right as f32 + pad_x * 2.0, needs.bottom as f32 + pad_y * 2.0);
+            let area = place_label(at(*x, *y), size, &taken, screen, 8.0 * scale);
+            canvas.plate(area);
+            taken.push(area);
+            let mut inside = RECT {
+                left: (area.left + pad_x) as i32,
+                top: (area.top + pad_y) as i32,
+                right: (area.right - pad_x).ceil() as i32,
+                bottom: (area.bottom - pad_y).ceil() as i32,
+            };
+            DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut inside, layout);
+            // GDI can wait with the painting, and the pixels are read next.
+            GdiFlush();
+            restore_text_alpha(
+                canvas.pixels,
+                w,
+                h,
+                area.left as i32,
+                area.top as i32,
+                size.0 as i32,
+                size.1 as i32,
+            );
+        }
+        SelectObject(dc, old_font);
+        DeleteObject(font);
+    }
+
     unsafe fn render_layered(
         hwnd: HWND,
         mon: MonitorRect,
@@ -483,40 +664,18 @@ mod win_impl {
     ) {
         let w = mon.width.max(1) as usize;
         let h = mon.height.max(1) as usize;
-
-        let screen_dc = GetDC(ptr::null_mut());
-        if screen_dc.is_null() {
+        let Some(mut surface) = Surface::new(w, h) else {
             return;
+        };
+        if !annotations.is_empty() {
+            let scale = glide_core::system::monitor_scale(mon);
+            paint_drawing(&mut surface, annotations, theme, scale);
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_null() {
-            ReleaseDC(ptr::null_mut(), screen_dc);
-            return;
-        }
-
-        let mut bi: BITMAPINFO = zeroed();
-        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = w as i32;
-        bi.bmiHeader.biHeight = -(h as i32); // top-down
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-
-        let mut bits: *mut core::ffi::c_void = ptr::null_mut();
-        let dib = CreateDIBSection(mem_dc, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-        if dib.is_null() || bits.is_null() {
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
-            return;
-        }
-
-        let old_bmp = SelectObject(mem_dc, dib);
-        let buf = std::slice::from_raw_parts_mut(bits as *mut u8, w * h * 4);
-        buf.fill(0);
+        let mem_dc = surface.dc;
+        let buf = surface.pixels();
 
         let (ar, ag, ab) = theme.accent;
         let (br, bg, bb) = theme.bg;
-        let text_cref = rgb_to_colorref(theme.text);
         let accent_cref = rgb_to_colorref(theme.accent);
 
         // 1. Active monitor border (beacon teal on Fairway, theme accent otherwise)
@@ -529,86 +688,11 @@ mod win_impl {
             stroke_rect(buf, w, h, 0, 0, w as i32, h as i32, 4, er, eg, eb, 215);
         }
 
-        // Prepare font for badges & labels
-        let font_face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
-        let font = CreateFontW(
-            18,
-            0,
-            0,
-            0,
-            700,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            4, // ANTIALIASED_QUALITY (clean alpha)
-            0,
-            font_face.as_ptr(),
-        );
+        let font = segoe(18);
         let old_font = SelectObject(mem_dc, font);
         SetBkMode(mem_dc, TRANSPARENT as i32);
 
-        // 2. Pointer annotations (box / line / label)
-        for ann in annotations {
-            match ann {
-                OverlayAnnotation::Box {
-                    x,
-                    y,
-                    w: rw,
-                    h: rh,
-                } => {
-                    let px = ((*x / 1000.0) * (w as f64)).round() as i32;
-                    let py = ((*y / 1000.0) * (h as f64)).round() as i32;
-                    let pw = ((*rw / 1000.0) * (w as f64)).round().max(12.0) as i32;
-                    let ph = ((*rh / 1000.0) * (h as f64)).round().max(12.0) as i32;
-                    fill_rect(buf, w, h, px, py, pw, ph, ar, ag, ab, 34);
-                    stroke_rect(buf, w, h, px, py, pw, ph, 3, ar, ag, ab, 240);
-                }
-                OverlayAnnotation::Line {
-                    x,
-                    y,
-                    w: rw,
-                    h: rh,
-                } => {
-                    let x0 = ((*x / 1000.0) * (w as f64)).round() as i32;
-                    let y0 = ((*y / 1000.0) * (h as f64)).round() as i32;
-                    let x1 = (((*x + *rw) / 1000.0) * (w as f64)).round() as i32;
-                    let y1 = (((*y + *rh) / 1000.0) * (h as f64)).round() as i32;
-                    draw_line(buf, w, h, x0, y0, x1, y1, 95, 211, 194, 240);
-                }
-                OverlayAnnotation::Label { x, y, text } => {
-                    let clean = glide_core::approval::visible(text);
-                    let px = ((*x / 1000.0) * (w as f64)).round() as i32;
-                    let py = ((*y / 1000.0) * (h as f64)).round() as i32;
-                    let pw = ((clean.chars().count() as i32) * 9 + 24).clamp(72, 360);
-                    let ph = 30;
-                    let lx = (px - pw / 2).clamp(6, (w as i32 - pw - 6).max(6));
-                    let ly = (py - ph / 2).clamp(6, (h as i32 - ph - 6).max(6));
-                    fill_rect(buf, w, h, lx, ly, pw, ph, br, bg, bb, 242);
-                    stroke_rect(buf, w, h, lx, ly, pw, ph, 2, ar, ag, ab, 245);
-                    SetTextColor(mem_dc, text_cref);
-                    let wide: Vec<u16> = clean.encode_utf16().collect();
-                    let mut r = RECT {
-                        left: lx,
-                        top: ly,
-                        right: lx + pw,
-                        bottom: ly + ph,
-                    };
-                    DrawTextW(
-                        mem_dc,
-                        wide.as_ptr(),
-                        wide.len() as i32,
-                        &mut r,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
-                    );
-                    restore_text_alpha(buf, w, h, lx, ly, pw, ph);
-                }
-            }
-        }
-
-        // 3. Numbered UIA badges (`1..=48`) in sea-ink + signal-yellow
+        // 2. Numbered UIA badges (`1..=48`) in sea-ink + signal-yellow
         for b in badges {
             let bw = if b.index >= 10 { 30 } else { 26 };
             let bh = 24;
@@ -635,7 +719,7 @@ mod win_impl {
             restore_text_alpha(buf, w, h, lx, ly, bw, bh);
         }
 
-        // 4. Dedicated Glide AI pointer overlay
+        // 3. Dedicated Glide AI pointer overlay
         if let Some(cur) = cursor {
             draw_ai_cursor(buf, w, h, cur, theme);
         }
@@ -653,10 +737,12 @@ mod win_impl {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
 
+        SelectObject(mem_dc, old_font);
+        DeleteObject(font);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         UpdateLayeredWindow(
             hwnd,
-            screen_dc,
+            ptr::null_mut(),
             &dst_pt,
             &size,
             mem_dc,
@@ -665,12 +751,84 @@ mod win_impl {
             &blend,
             ULW_ALPHA,
         );
+    }
 
-        SelectObject(mem_dc, old_font);
-        DeleteObject(font);
-        SelectObject(mem_dc, old_bmp);
-        DeleteObject(dib);
-        DeleteDC(mem_dc);
-        ReleaseDC(ptr::null_mut(), screen_dc);
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// To look at it: set GLIDE_DRAWING to a file name ending in .png.
+        #[test]
+        fn a_drawing_with_words_in_it() {
+            use OverlayAnnotation::*;
+            let words = glide_core::lang::t("Turn on dark mode here", "Slå på mörkt läge här");
+            let drawing = [
+                Circle { x: 300.0, y: 300.0, w: 120.0, h: 50.0 },
+                Label { x: 360.0, y: 325.0, text: words.into() },
+                Box { x: 600.0, y: 600.0, w: 200.0, h: 120.0 },
+                Arrow { x: 500.0, y: 900.0, to_x: 595.0, to_y: 740.0 },
+                Label { x: 420.0, y: 920.0, text: format!("{words}\u{202E} & {}", "word ".repeat(12)) },
+            ];
+            let (w, h) = (900, 560);
+            let mut surface = unsafe { Surface::new(w, h) }.unwrap();
+            unsafe { paint_drawing(&mut surface, &drawing, OverlayTheme::default(), 1.25) };
+            let pixels = surface.pixels().to_vec();
+            let filled = |x: usize, y: usize| pixels[(y * w + x) * 4 + 3];
+            assert_eq!(filled(324, 182), 0, "the label moved off the middle of the circle");
+            assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[..3].iter().all(|c| *c <= p[3])), "premultiplied");
+            // White text is somewhere on a label.
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[..3].iter().all(|c| *c > 235)));
+            if let Ok(file) = std::env::var("GLIDE_DRAWING") {
+                // Half of it on a light window and half on a dark one.
+                let rgb: Vec<u8> = pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, p)| {
+                        let under = if i % w < w / 2 { 245u32 } else { 32 };
+                        [2, 1, 0].map(|c| (p[c] as u32 + under * (255 - p[3] as u32) / 255) as u8)
+                    })
+                    .collect();
+                let out = std::fs::File::create(file).unwrap();
+                let mut png = png::Encoder::new(out, w as u32, h as u32);
+                png.set_color(png::ColorType::Rgb);
+                png.write_header().unwrap().write_image_data(&rgb).unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drawing_goes_away_without_taking_anything_else() {
+        let (tx, rx) = mpsc::channel();
+        let overlay = OverlayHandle::new(tx, Arc::default());
+        let mon = glide_core::system::enum_monitors()[0];
+        let mark = || vec![OverlayAnnotation::Label { x: 1.0, y: 1.0, text: "Here".into() }];
+        let first = overlay.show_drawing(mon, mark());
+        assert!(overlay.drawing_is_up(Some(first)));
+        let second = overlay.show_drawing(mon, mark());
+        overlay.clear_drawing(Some(first));
+        assert!(overlay.drawing_is_up(Some(second)), "the old one doesn't clear the new one");
+        // Numbers came up instead.
+        overlay.show(mon, Vec::new(), Vec::new(), true);
+        while rx.try_recv().is_ok() {}
+        overlay.clear_drawing(None);
+        assert!(rx.try_recv().is_err(), "nothing was cleared");
+        // Nothing is drawn over a question.
+        overlay.show_drawing(mon, mark());
+        overlay.set_asking(true);
+        assert!(!overlay.drawing_is_up(None));
+        while rx.try_recv().is_ok() {}
+        overlay.show_drawing(mon, mark());
+        assert!(!overlay.drawing_is_up(None));
+        assert!(rx.try_iter().all(|cmd| match cmd {
+            OverlayCmd::Render { annotations, .. } => annotations.is_empty(),
+            _ => true,
+        }));
     }
 }

@@ -259,6 +259,16 @@ pub fn find_app(query: &str, allow_all: bool) -> Option<AppEntry> {
     idx.find_best(query, allow_all).cloned()
 }
 
+/// True when an app has exactly this name. Never waits for the list of apps.
+pub fn is_installed(name: &str) -> bool {
+    let compact = norm_alnum(name);
+    index_cache().read().is_ok_and(|cache| {
+        cache
+            .as_ref()
+            .is_some_and(|(_, index)| index.entries.iter().any(|e| e.compact == compact))
+    })
+}
+
 #[cfg(windows)]
 pub fn suggest_apps(query: &str, allow_all: bool, limit: usize) -> Vec<String> {
     let need_build = match index_cache().read() {

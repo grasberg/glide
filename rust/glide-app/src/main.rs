@@ -2,6 +2,7 @@
 
 mod audio_io;
 mod config;
+mod draw;
 mod executor;
 mod live_duplex;
 mod models;
@@ -289,7 +290,7 @@ impl GlideApp {
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             ctx_repaint.request_repaint();
         });
-        let runtime = executor::spawn_runtime(cfg.clone(), ui_tx, repaint);
+        let runtime = executor::spawn_runtime(cfg.clone(), ui_tx, repaint, allow_capture);
 
         // System tray
         let mut tray = None;
@@ -1914,7 +1915,7 @@ impl GlideApp {
                         if settings_toggle_row(
                             ui,
                             t("Act while speaking", "Agera medan du pratar"),
-                            Some(t("Run safe local commands mid-sentence", "Kör ofarliga kommandon mitt i meningen")),
+                            Some(t("Start with the first step, such as opening an app", "Börja med första steget, som att öppna ett program")),
                             &mut act_early,
                         ) {
                             self.draft_cfg.act_while_speaking = act_early;
@@ -2249,6 +2250,19 @@ impl GlideApp {
                                         }
                                     });
                             });
+
+                        if !live_duplex::is_duplex(&self.draft_cfg.gemini_live_model) {
+                            let mut act_early = self.draft_cfg.act_while_speaking;
+                            if settings_toggle_row(
+                                ui,
+                                t("Act while speaking", "Agera medan du pratar"),
+                                Some(t("Open an app before you finish the sentence", "Öppna ett program innan du har pratat klart")),
+                                &mut act_early,
+                            ) {
+                                self.draft_cfg.act_while_speaking = act_early;
+                                self.save_config_now();
+                            }
+                        }
 
                         let reply_idx = if self.draft_cfg.gemini_live_reply_audio {
                             0
@@ -3345,7 +3359,7 @@ impl eframe::App for GlideApp {
 /// The page to show with `--preview=<name>`.
 fn preview_view(name: &str) -> Option<ActiveView> {
     Some(match name {
-        "working" => ActiveView::Bar,
+        "working" | "drawing" => ActiveView::Bar,
         "unfinished" => ActiveView::Reply,
         "question" => ActiveView::Approval,
         "settings" => ActiveView::SettingsRoot,
@@ -3371,6 +3385,10 @@ impl GlideApp {
             "working" => {
                 self.status_text = tf!("Clicking “{}” · 2 of 4", "Klickar på ”{}” · 2 av 4", "Save the document");
                 self.wave_mode = WaveMode::Acting;
+            }
+            "drawing" => {
+                let words = t("Turn on dark mode here", "Slå på mörkt läge här");
+                let _ = self.runtime.cmd_tx.send(AppCommand::SendPrompt(format!("label {words}")));
             }
             "unfinished" => {
                 self.error_text = Some(

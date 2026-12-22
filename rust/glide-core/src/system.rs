@@ -27,9 +27,10 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EnumDisplayMonitors, GetDC, GetDIBits, GetDeviceCaps, GetMonitorInfoW, MonitorFromWindow,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR,
-    LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONULL, SRCCOPY,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint,
+    MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR,
+    LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, SRCCOPY,
 };
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -48,7 +49,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    MDT_EFFECTIVE_DPI,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     mouse_event, GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
@@ -223,6 +225,19 @@ pub fn enum_monitors() -> Vec<MonitorRect> {
         });
     }
     list
+}
+
+/// How much larger than 96 DPI things are on this screen.
+pub fn monitor_scale(mon: MonitorRect) -> f32 {
+    let (mut x, mut y) = (0u32, 0u32);
+    unsafe {
+        let middle = POINT { x: mon.x + mon.width / 2, y: mon.y + mon.height / 2 };
+        let monitor = MonitorFromPoint(middle, MONITOR_DEFAULTTONEAREST);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) != 0 {
+            return 1.0;
+        }
+    }
+    (x as f32 / 96.0).clamp(1.0, 4.0)
 }
 
 pub fn monitor_for_window(hwnd: u64) -> Option<MonitorRect> {
