@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 glide-core = { path = "../glide-core" }
-eframe = { version = "0.31", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "default_fonts",
     "accesskit",
