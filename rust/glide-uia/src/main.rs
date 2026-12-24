@@ -4,14 +4,20 @@
 // while preserving the exact stdin/stdout JSON-lines protocol and security invariants.
 #![cfg(windows)]
 
+mod find;
+#[cfg(test)]
+mod made_up_tree;
+mod names;
+mod read;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, Write};
 use std::mem::size_of;
 use std::time::Instant;
 
-use windows::core::{Interface, BSTR, VARIANT};
-use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HWND, LPARAM, POINT, RECT};
+use windows::core::{Interface, VARIANT};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -25,30 +31,24 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::{VT_BOOL, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
-    PropertyConditionFlags, PropertyConditionFlags_IgnoreCase, PropertyConditionFlags_MatchSubstring,
-    TreeScope_Descendants,
-    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HeaderItemControlTypeId,
-    UIA_ListItemControlTypeId, UIA_NamePropertyId, UIA_SplitButtonControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_IsTogglePatternAvailablePropertyId,
-    UIA_MenuItemControlTypeId, UIA_ProcessIdPropertyId, UIA_RadioButtonControlTypeId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SpinnerControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
-    UIA_ToggleToggleStatePropertyId, UIA_WindowControlTypeId,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTogglePattern, IUIAutomationTreeWalker, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsTextPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
+    UIA_LegacyIAccessibleStatePropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_ProcessIdPropertyId,
+    UIA_RadioButtonControlTypeId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
+    UIA_SpinnerControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ValueIsReadOnlyPropertyId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::HiDpi::{
-    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, WindowFromPoint, GA_ROOT,
 };
 
@@ -82,15 +82,12 @@ struct Request {
     invoke: bool,
     #[serde(default)]
     target_id: Option<String>,
-    /// Look for the thing with these words on it, near (x, y).
+    /// Something to find (see find.rs).
     #[serde(default)]
-    find: Option<String>,
-    /// How many pixels away it may be.
+    wanted: Option<find::Wanted>,
+    /// Get the window in front to tell what is in it.
     #[serde(default)]
-    reach: f64,
-    /// Nobody said where it is. Then it's found only if there is one of it.
-    #[serde(default)]
-    anywhere: bool,
+    wake: bool,
 }
 
 #[derive(Serialize, Clone, PartialEq)]
@@ -147,6 +144,14 @@ struct FocusInfo {
     window: String,
     frame: Option<Place>,
     field: Option<Place>,
+    /// Whether what has the keyboard can be written in. Missing when the app doesn't tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    writes: Option<bool>,
+    /// It's a box with one line, such as one to search in.
+    #[serde(rename = "oneLine")]
+    one_line: bool,
+    /// It's in a menu.
+    menu: bool,
     outer: Option<Place>,
     visible: Option<Place>,
 }
@@ -169,272 +174,13 @@ struct FollowReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     invoked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    found: Option<Found>,
-}
-
-/// Where to click, and the thing itself, in pixels.
-#[derive(Serialize)]
-struct Found {
-    name: String,
-    x: i32,
-    y: i32,
-    left: i32,
-    top: i32,
-    width: i32,
-    height: i32,
-}
-
-/// Something on the screen with the words in its name.
-struct Named {
-    name: String,
-    clickable: bool,
-    rect: RECT,
-}
-
-/// The same words, however they are spaced, and without the dots after them.
-fn plain(name: &str) -> String {
-    let name = name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    name.trim_end_matches(['…', '.', ':']).trim_end().to_string()
-}
-
-fn holds(r: &RECT, x: i32, y: i32) -> bool {
-    x >= r.left && x < r.right && y >= r.top && y < r.bottom
-}
-
-/// Which of them someone means by `words` when they point at (x, y). The best
-/// comes first. The words count more than a small miss, but nothing further
-/// away than `reach` counts at all.
-fn meant(found: &[Named], words: &str, x: i32, y: i32, reach: f64) -> Vec<usize> {
-    let words = plain(words);
-    let mut ranked: Vec<(f64, i64, usize)> = found
-        .iter()
-        .enumerate()
-        .filter_map(|(i, thing)| {
-            let (r, name) = (&thing.rect, plain(&thing.name));
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            if w < 1 || h < 1 || words.is_empty() {
-                return None;
-            }
-            let dx = (r.left - x).max(x - r.right + 1).max(0) as f64;
-            let dy = (r.top - y).max(y - r.bottom + 1).max(0) as f64;
-            let away = dx.hypot(dy);
-            let unlike = if name == words {
-                0.0
-            } else if !thing.clickable {
-                // Such as a whole paragraph with the words somewhere in it.
-                return None;
-            } else if name.starts_with(&words) {
-                reach * 0.25
-            } else if name.contains(&words) {
-                reach * 0.5
-            } else {
-                return None;
-            };
-            let kind = if thing.clickable { 0.0 } else { reach * 0.25 };
-            (away <= reach).then_some((away + unlike + kind, w as i64 * h as i64, i))
-        })
-        .collect();
-    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    ranked.into_iter().map(|(.., i)| i).collect()
-}
-
-/// The only one that `words` can mean when nobody has said where it is. With
-/// two equally good ones it could be the wrong one, so then it's none of them.
-fn the_only_one(found: &[Named], words: &str) -> Option<usize> {
-    let words = plain(words);
-    let fits = |level: usize, thing: &Named| {
-        let name = plain(&thing.name);
-        let visible = thing.rect.right > thing.rect.left && thing.rect.bottom > thing.rect.top;
-        visible
-            && !words.is_empty()
-            && match level {
-                0 => thing.clickable && name == words,
-                1 => name == words,
-                2 => thing.clickable && name.starts_with(&words),
-                _ => thing.clickable && name.contains(&words),
-            }
-    };
-    let level = (0..4).find(|level| found.iter().any(|thing| fits(*level, thing)))?;
-    let mut fitting = (0..found.len()).filter(|i| fits(level, &found[*i]));
-    let first = fitting.next();
-    if fitting.next().is_some() { None } else { first }
-}
-
-fn is_clickable(ct: UIA_CONTROLTYPE_ID) -> bool {
-    [
-        UIA_ButtonControlTypeId,
-        UIA_HyperlinkControlTypeId,
-        UIA_CheckBoxControlTypeId,
-        UIA_TabItemControlTypeId,
-        UIA_RadioButtonControlTypeId,
-        UIA_MenuItemControlTypeId,
-        UIA_EditControlTypeId,
-        UIA_ComboBoxControlTypeId,
-        UIA_ListItemControlTypeId,
-        UIA_TreeItemControlTypeId,
-        UIA_DataItemControlTypeId,
-        UIA_HeaderItemControlTypeId,
-        UIA_SplitButtonControlTypeId,
-    ]
-    .contains(&ct)
+    answer: Option<find::Answer>,
 }
 
 fn owner_of(window: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
     pid
-}
-
-/// The windows to look in: the one pointed at, then the other windows of the app
-/// in front, such as an open menu, and the app itself.
-fn windows_to_search(self_pid: u32, at: Option<POINT>) -> Vec<HWND> {
-    unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> BOOL {
-        let list = &mut *(list.0 as *mut Vec<HWND>);
-        if IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() {
-            list.push(window);
-        }
-        true.into()
-    }
-    let mut out: Vec<HWND> = Vec::new();
-    unsafe {
-        let pointed = at.map(|at| GetAncestor(WindowFromPoint(at), GA_ROOT));
-        let front = GetForegroundWindow();
-        let app = owner_of(front);
-        let mut all: Vec<HWND> = Vec::new();
-        let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut Vec<HWND> as isize));
-        let same_app = all.into_iter().filter(|w| app != 0 && owner_of(*w) == app).take(4);
-        for window in pointed.into_iter().chain(same_app).chain([front]) {
-            let pid = owner_of(window);
-            if !window.0.is_null() && pid != 0 && pid != self_pid && !out.contains(&window) {
-                out.push(window);
-            }
-        }
-    }
-    out
-}
-
-/// Find the thing with `words` on it near (x, y), so a click lands on it and not
-/// beside it. A field for a password is never looked at.
-fn find_named(uia: &IUIAutomation, self_pid: u32, words: &str, at: Option<POINT>, reach: f64) -> Option<Found> {
-    let words = words.trim();
-    if self_pid == 0 || words.is_empty() {
-        return None;
-    }
-    let began = Instant::now();
-    unsafe {
-        if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).0.is_null() {
-            return None;
-        }
-        let like = PropertyConditionFlags(
-            PropertyConditionFlags_IgnoreCase.0 | PropertyConditionFlags_MatchSubstring.0,
-        );
-        let named = uia
-            .CreatePropertyConditionEx(UIA_NamePropertyId, &VARIANT::from(BSTR::from(words)), like)
-            .ok()?;
-        let shown = uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false)).ok()?;
-        let open = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(false)).ok()?;
-        let wanted = uia.CreateAndCondition(&named, &uia.CreateAndCondition(&shown, &open).ok()?).ok()?;
-        let cache = uia.CreateCacheRequest().ok()?;
-        for property in [UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId] {
-            cache.AddProperty(property).ok()?;
-        }
-        let walker = uia.ControlViewWalker().ok()?;
-        // Someone who points at a text box and says what stands beside it means the box.
-        let in_a_field = at
-            .and_then(|at| uia.ElementFromPoint(at).and_then(|el| el.CurrentControlType()).ok())
-            .is_some_and(|ct| ct == UIA_EditControlTypeId || ct == UIA_ComboBoxControlTypeId);
-
-        for window in windows_to_search(self_pid, at) {
-            if began.elapsed().as_millis() > 800 {
-                return None;
-            }
-            let Ok(list) = uia
-                .ElementFromHandle(window)
-                .and_then(|root| root.FindAllBuildCache(TreeScope_Descendants, &wanted, &cache))
-            else {
-                continue;
-            };
-            let mut elements = Vec::new();
-            let mut things = Vec::new();
-            for i in 0..list.Length().unwrap_or(0).min(300) {
-                let Ok(el) = list.GetElement(i) else { continue };
-                let (Ok(name), Ok(ct), Ok(rect)) =
-                    (el.CachedName(), el.CachedControlType(), el.CachedBoundingRectangle())
-                else {
-                    continue;
-                };
-                let clickable = is_clickable(ct);
-                if ct == UIA_DocumentControlTypeId || ct == UIA_WindowControlTypeId || (in_a_field && !clickable) {
-                    continue;
-                }
-                things.push(Named { name: name.to_string(), clickable, rect });
-                elements.push(el);
-            }
-            let ranked = match at {
-                Some(at) => meant(&things, words, at.x, at.y, reach),
-                None => the_only_one(&things, words).into_iter().collect(),
-            };
-            for i in ranked.into_iter().take(4) {
-                let (thing, el) = (&things[i], &elements[i]);
-                let r = thing.rect;
-                let found = |p: POINT| {
-                    let (width, height) = (r.right - r.left, r.bottom - r.top);
-                    Some(Found { name: thing.name.clone(), x: p.x, y: p.y, left: r.left, top: r.top, width, height })
-                };
-                if let Some(at) = at.filter(|at| holds(&r, at.x, at.y)) {
-                    return found(at);
-                }
-                let mut place = POINT::default();
-                // A link that goes on over two lines has nothing in its middle.
-                if !el.GetClickablePoint(&mut place).is_ok_and(|ok| ok.as_bool())
-                    || !holds(&thing.rect, place.x, place.y)
-                {
-                    place = POINT {
-                        x: (thing.rect.left + thing.rect.right) / 2,
-                        y: (thing.rect.top + thing.rect.bottom) / 2,
-                    };
-                }
-                if can_be_reached(uia, &walker, el, window, place, self_pid) {
-                    return found(place);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Nothing covers it there. Glide's own windows let its clicks through.
-unsafe fn can_be_reached(
-    uia: &IUIAutomation,
-    walker: &IUIAutomationTreeWalker,
-    el: &IUIAutomationElement,
-    window: HWND,
-    at: POINT,
-    self_pid: u32,
-) -> bool {
-    let top = GetAncestor(WindowFromPoint(at), GA_ROOT);
-    if owner_of(top) == self_pid {
-        return true;
-    }
-    if top != window {
-        return false;
-    }
-    let Ok(hit) = uia.ElementFromPoint(at) else {
-        return false;
-    };
-    let above = |from: &IUIAutomationElement, wanted: &IUIAutomationElement| {
-        let mut cur = Some(from.clone());
-        for _ in 0..8 {
-            let Some(node) = cur else { return false };
-            if compare_elements(uia, &node, wanted) {
-                return true;
-            }
-            cur = walker.GetParentElement(&node).ok();
-        }
-        false
-    };
-    // The text on a button, or the button around a text.
-    above(&hit, el) || above(el, &hit)
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -521,6 +267,31 @@ fn variant_bool(v: &VARIANT) -> Option<bool> {
         } else {
             None
         }
+    }
+}
+
+/// Whether someone can write in it. Only what kind of thing it is gets read, and
+/// never what stands in it.
+fn takes_text(element: &IUIAutomationElement) -> Option<bool> {
+    unsafe {
+        let kind = element.CurrentControlType().ok()?;
+        let has = |property| element.GetCurrentPropertyValue(property).ok().and_then(|v| variant_bool(&v));
+        if element.CurrentIsPassword().is_ok_and(|p| p.as_bool()) {
+            return Some(true);
+        }
+        // A file in a list has a value too, since its name can be changed.
+        if find::is_pressed(kind) {
+            return Some(false);
+        }
+        if has(UIA_IsValuePatternAvailablePropertyId) == Some(true) {
+            return has(UIA_ValueIsReadOnlyPropertyId).map(|only_read| !only_read);
+        }
+        // Word tells about its text but has no value. Others, such as a terminal, call
+        // themselves plain text, which says nothing about whether one can write there.
+        const READ_ONLY: i32 = 0x40;
+        let is_document = kind == UIA_DocumentControlTypeId || kind == UIA_EditControlTypeId;
+        let state = element.GetCurrentPropertyValue(UIA_LegacyIAccessibleStatePropertyId).ok().and_then(|v| variant_i32(&v));
+        (is_document && has(UIA_IsTextPatternAvailablePropertyId) == Some(true)).then(|| state.is_none_or(|state| state & READ_ONLY == 0))
     }
 }
 
@@ -681,6 +452,9 @@ impl<'a> ActiveWindow<'a> {
                 window: view.window.clone(),
                 frame: Place::from_rect(root_rect),
                 field: None,
+                writes: None,
+                one_line: false,
+                menu: false,
                 outer: None,
                 visible: None,
             };
@@ -714,7 +488,12 @@ impl<'a> ActiveWindow<'a> {
                     .map(|b| b.as_bool())
                     .unwrap_or(false);
                 if pid_ok && has_focus && !compare_elements(uia, &element, &view.root) {
+                    info.writes = takes_text(&element);
+                    info.menu = element.CurrentControlType().is_ok_and(|kind| kind == UIA_MenuItemControlTypeId || kind == UIA_MenuControlTypeId);
                     if let Ok(mut rect) = element.CurrentBoundingRectangle() {
+                        let is_box = |kind| kind == UIA_EditControlTypeId || kind == UIA_ComboBoxControlTypeId;
+                        let high = (rect.bottom - rect.top) * 96 / GetDpiForWindow(view.handle).max(96) as i32;
+                        info.one_line = info.writes == Some(true) && high <= 56 && element.CurrentControlType().is_ok_and(is_box);
                         if rect.right - rect.left >= 1 && rect.bottom - rect.top >= 1 {
                             if let Some(vr) = vis_rect {
                                 if (rect.left < vr.left
@@ -1102,14 +881,25 @@ fn run() -> i32 {
 }
 
 fn run_inner() -> i32 {
+    // Places are in real pixels on every screen, whatever its scale.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let uia: IUIAutomation =
-        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
+        match unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) } {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("CoCreateInstance failed: {e:?}");
                 return 1;
             }
         };
+    // An app that doesn't answer mustn't keep Glide waiting.
+    if let Ok(patient) = uia.cast::<IUIAutomation2>() {
+        unsafe {
+            let _ = patient.SetConnectionTimeout(700);
+            let _ = patient.SetTransactionTimeout(900);
+        }
+    }
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1130,6 +920,7 @@ fn run_inner() -> i32 {
     };
 
     if req.follow {
+        let finder = find::Finder::new(uia.clone());
         let mut current = Some(req);
         while let Some(r) = current {
             let mut reply = FollowReply {
@@ -1137,11 +928,12 @@ fn run_inner() -> i32 {
                 focus: None,
                 view: None,
                 invoked: None,
-                found: None,
+                answer: None,
             };
-            if let Some(ref words) = r.find {
-                let at = (!r.anywhere).then_some(POINT { x: r.x, y: r.y });
-                reply.found = find_named(&uia, r.self_pid, words, at, r.reach);
+            if let Some(ref wanted) = r.wanted {
+                reply.answer = Some(finder.find(r.self_pid, wanted));
+            } else if r.wake {
+                finder.wake(r.self_pid);
             } else if r.invoke && r.self_pid > 0 {
                 let mut did_invoke = false;
                 if let Some(ref win) = r.window {
@@ -1166,7 +958,8 @@ fn run_inner() -> i32 {
                 }
                 reply.invoked = Some(did_invoke);
             } else if r.named && r.self_pid > 0 {
-                if let Some(mut view) = ActiveWindow::new(&uia, r.self_pid, None) {
+                let there = r.at.as_ref().map(|at| POINT { x: at.x, y: at.y });
+                if let Some(mut view) = ActiveWindow::new(&uia, r.self_pid, there) {
                     view.walk(true);
                     if view.active() {
                         reply.view = Some(view.into_output());
@@ -1255,73 +1048,4 @@ fn run_inner() -> i32 {
 
 fn main() {
     std::process::exit(run());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn thing(name: &str, clickable: bool, left: i32, top: i32, w: i32, h: i32) -> Named {
-        Named { name: name.into(), clickable, rect: RECT { left, top, right: left + w, bottom: top + h } }
-    }
-
-    fn first(found: &[Named], words: &str, x: i32, y: i32) -> Option<usize> {
-        meant(found, words, x, y, 300.0).first().copied()
-    }
-
-    #[test]
-    fn the_words_count_more_than_a_small_miss() {
-        let bar = [
-            thing("Bokmärken", true, 100, 100, 80, 30),
-            thing("Hämtade filer", true, 100, 140, 80, 30),
-            thing("Hämtade filer – hjälp", true, 100, 105, 80, 30),
-        ];
-        // It points at the wrong button, and the right one is just below.
-        assert_eq!(first(&bar, "Hämtade filer", 120, 112), Some(1));
-        assert_eq!(first(&bar, " hämtade  FILER… ", 120, 112), Some(1));
-        assert_eq!(first(&bar, "Inställningar", 120, 112), None);
-        assert_eq!(first(&bar, "  ", 120, 112), None);
-    }
-
-    #[test]
-    fn of_two_with_the_same_words_the_nearest_is_meant() {
-        let rows = [
-            thing("Ta bort", true, 800, 100, 60, 30),
-            thing("Ta bort", true, 800, 200, 60, 30),
-            thing("Ta bort", true, 800, 900, 60, 30),
-        ];
-        assert_eq!(first(&rows, "Ta bort", 790, 190), Some(1));
-        // Too far away to be what someone points at.
-        assert_eq!(first(&rows, "Ta bort", 100, 560), None);
-    }
-
-    #[test]
-    fn without_a_place_only_a_single_one_is_found() {
-        let page = [
-            thing("Skicka", false, 510, 505, 40, 15),
-            thing("Skicka", true, 500, 500, 60, 25),
-            thing("Skicka senare", true, 600, 500, 60, 25),
-            thing("Ta bort", true, 800, 100, 60, 30),
-            thing("Ta bort", true, 800, 200, 60, 30),
-            thing("Spara som", true, 10, 10, 60, 30),
-        ];
-        assert_eq!(the_only_one(&page, "skicka"), Some(1), "the button and not its text");
-        assert_eq!(the_only_one(&page, "Ta bort"), None, "it could be either of them");
-        assert_eq!(the_only_one(&page, "Spara"), Some(5));
-        assert_eq!(the_only_one(&page, "Avbryt"), None);
-        assert_eq!(the_only_one(&page, " "), None);
-    }
-
-    #[test]
-    fn a_button_comes_before_the_text_on_it_and_before_other_text() {
-        let page = [
-            thing("Skicka", false, 510, 505, 40, 15),
-            thing("Skicka", true, 500, 500, 60, 25),
-            thing("Tryck på Skicka när du är klar", false, 300, 540, 400, 20),
-        ];
-        assert_eq!(first(&page, "Skicka", 470, 545), Some(1));
-        // Text is fine when nothing else has the words.
-        assert_eq!(first(&page[..1], "Skicka", 505, 510), Some(0));
-        assert_eq!(first(&page[2..], "Skicka", 470, 545), None);
-    }
 }

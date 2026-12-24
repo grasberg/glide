@@ -96,7 +96,11 @@ impl OverlayHandle {
         std::thread::Builder::new()
             .name("glide-overlay".into())
             .spawn(move || {
+                #[cfg(not(test))]
                 win_impl::run_overlay_thread(rx, hwnd_bg, allow_capture);
+                // Nothing of a test shows on the screen.
+                #[cfg(test)]
+                let _ = (&hwnd_bg, allow_capture, rx.iter().count());
             })
             .ok();
 
@@ -217,6 +221,7 @@ impl OverlayHandle {
 }
 
 #[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
 mod win_impl {
     use super::*;
     use crate::draw::{place_label, Area, Canvas};

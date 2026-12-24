@@ -1,5 +1,8 @@
 // Part 12: Security-critical approval text visibility (hidden/BiDi/control char
 // revelation), key chord formatting, and voice approval answer matching.
+use crate::commands::FOR_SOUND;
+use crate::lang::Said;
+use crate::said;
 use regex::Regex;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -8,7 +11,6 @@ use unicode_normalization::UnicodeNormalization;
 struct ApprovalRegexes {
     hidden: Regex,
     ext_picto_end: Regex,
-    non_word: Regex,
 }
 
 fn approval_regexes() -> &'static ApprovalRegexes {
@@ -17,7 +19,6 @@ fn approval_regexes() -> &'static ApprovalRegexes {
         // Matches [\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u{115F}\u{1160}\u{3164}\u{FFA0}]
         hidden: Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u{115F}\u{1160}\u{3164}\u{FFA0}]").unwrap(),
         ext_picto_end: Regex::new(r"\p{Extended_Pictographic}\u{FE0F}?$").unwrap(),
-        non_word: Regex::new(r"[^\p{L}\p{M}\p{N}]+").unwrap(),
     })
 }
 
@@ -75,7 +76,11 @@ pub fn visible(text: &str) -> String {
     out
 }
 
-pub fn key_names(chord: &str) -> String {
+/// What the keys are called, for a person. Those for sound only have a picture on them.
+pub fn key_names(chord: &str) -> Said {
+    if let Some((.., english, swedish)) = FOR_SOUND.iter().find(|(key, ..)| *key == chord) {
+        return said!("{english}", "{swedish}");
+    }
     let mut out = String::with_capacity(chord.len() + 16);
     for (i, key) in chord.split('+').enumerate() {
         if i > 0 {
@@ -98,43 +103,52 @@ pub fn key_names(chord: &str) -> String {
             }
         }
     }
-    out
+    said!("{out}", "{out}")
 }
 
-fn bare_answer(text: &str) -> String {
-    let nfkc: String = text.nfkc().collect();
-    let lower = nfkc.to_lowercase();
-    let stripped: String = lower
-        .chars()
-        .filter(|&c| c != '\'' && c != '\u{2019}')
-        .collect();
-    approval_regexes()
-        .non_word
-        .replace_all(&stripped, " ")
-        .trim()
-        .to_string()
-}
-
-/// Returns Some(true) for allow, Some(false) for refusal, None for unrecognized.
-pub fn spoken_answer(text: &str, yes: &str, no: &str) -> Option<bool> {
-    let said = bare_answer(text);
-    if said.is_empty() {
+/// What someone answers aloud to a question: a plain yes or no. `None` when they say more
+/// than that. No voice can approve anything (ASK-1).
+pub fn spoken_answer(text: &str) -> Option<bool> {
+    let lower = text.nfkc().collect::<String>().to_lowercase().replace(['’', '\''], "");
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let has = |some: &[&str]| words.iter().any(|w| some.contains(w));
+    const NO: [&str; 11] = ["nej", "nä", "nix", "inte", "no", "nope", "not", "dont", "cancel", "avbryt", "aldrig"];
+    const YES: [&str; 18] = [
+        "ja", "japp", "jo", "jodå", "javisst", "visst", "absolut", "ok", "okej", "okay", "yes", "yeah", "yep", "sure", "allow", "tillåt",
+        "godkänn", "approve",
+    ];
+    // What the question may be about, and small words around it.
+    const DO: [&str; 22] = [
+        "gör", "do", "go", "skicka", "send", "sänd", "ta", "bort", "radera", "delete", "remove", "kör", "run", "betala", "pay", "flytta",
+        "move", "installera", "install", "acceptera", "accept", "ahead",
+    ];
+    const SMALL: [&str; 16] = [
+        "det", "den", "de", "it", "that", "this", "them", "nu", "now", "tack", "thanks", "please", "snälla", "du", "bara", "då",
+    ];
+    // “Ja, skicka mejlet.” It allows nothing, so little is lost if they meant more by it. But
+    // “ja, stoppa det” is no yes.
+    const SURELY: [&str; 13] =
+        ["ja", "japp", "jo", "jodå", "javisst", "absolut", "yes", "yeah", "yep", "allow", "tillåt", "godkänn", "approve"];
+    const BUT: [&str; 25] = [
+        "men", "but", "fast", "först", "first", "vänta", "wait", "istället", "stället", "instead", "stopp", "stop", "stoppa", "stanna",
+        "sluta", "strunta", "glöm", "låt", "hoppa", "never", "forget", "skip", "ändra", "byt", "change",
+    ];
+    let begins_with_yes = match words.first() {
+        Some(first) if SURELY.contains(first) => true,
+        // “Okej, skicka mejlet.” Without what to do it says nothing: “okej, strunta i det”.
+        Some(first) => YES.contains(first) && words.get(1).is_some_and(|w| DO.contains(w)),
+        None => false,
+    };
+    if begins_with_yes && !has(&NO) && !has(&BUT) {
+        return Some(true);
+    }
+    if !words.iter().all(|w| NO.contains(w) || YES.contains(w) || DO.contains(w) || SMALL.contains(w)) {
         return None;
     }
-    let no_bare = bare_answer(no);
-    if said == no_bare
-        || matches!(
-            said.as_str(),
-            "no" | "cancel" | "stop" | "dont" | "no thanks" | "dont do it"
-        )
-    {
+    if has(&NO) {
         return Some(false);
     }
-    if said == bare_answer(yes) || said == "allow" {
-        Some(true)
-    } else {
-        None
-    }
+    (has(&YES) || has(&DO)).then_some(true)
 }
 
 #[cfg(test)]
@@ -150,9 +164,26 @@ mod tests {
     }
 
     #[test]
+    fn keys_have_names_that_a_person_knows() {
+        assert_eq!(key_names("primary+shift+t"), said!("Ctrl + Shift + T", "Ctrl + Shift + T"));
+        assert_eq!(key_names("pagedown"), said!("Page Down", "Page Down"));
+        assert_eq!(key_names("volumeup"), said!("Volume Up", "Volym upp"));
+    }
+
+    #[test]
     fn spoken_answer_whole_word_matching() {
-        assert_eq!(spoken_answer("Allow!", "Allow", "Cancel"), Some(true));
-        assert_eq!(spoken_answer("Don’t pay", "Allow", "Don’t pay"), Some(false));
-        assert_eq!(spoken_answer("please allow now", "Allow", "Cancel"), None);
+        for yes in ["Ja, skicka mejlet", "Ja, det är rätt", "Okej, gör så", "Okay, send the email", "Allow!", "Ja, skicka", "Ja!", "Ja, gör det.", "okej", "Yes, please do it", "Tillåt", "Skicka den nu, tack"] {
+            assert_eq!(spoken_answer(yes), Some(true), "{yes}");
+        }
+        for no in ["Ja, nej, gör det inte", "Don’t pay", "Nej", "Nej tack", "Gör det inte", "No, don't send it", "Avbryt"] {
+            assert_eq!(spoken_answer(no), Some(false), "{no}");
+        }
+        // Something new, and not an answer.
+        for else_ in ["Okej, vad är klockan?", "Okej, stopp", "Okay, stop", "Ja, stoppa det", "Okej, strunta i det", "Okay, never mind", "Ok, glöm det", "Ja, ändra rubriken"] {
+            assert_eq!(spoken_answer(else_), None, "{else_}");
+        }
+        for else_ in ["Ok, skicka inte mejlet", "Nej, skicka den till Karin", "Ja, men ändra rubriken först", "Okej, ta Karin i stället", "Skicka mejlet", "Vad är klockan?", "det", ""] {
+            assert_eq!(spoken_answer(else_), None, "{else_}");
+        }
     }
 }

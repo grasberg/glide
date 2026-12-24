@@ -1582,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "glide-app"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "base64 0.22.1",
  "cpal",
@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "glide-core"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "base64 0.22.1",
  "jpeg-encoder",
@@ -1617,18 +1617,20 @@ dependencies = [
  "sha2",
  "unicode-normalization",
  "url",
+ "windows 0.58.0",
  "windows-sys 0.59.0",
  "zune-jpeg",
 ]
 
 [[package]]
 name = "glide-uia"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "serde",
  "serde_json",
  "sha2",
  "windows 0.58.0",
+ "windows-core 0.58.0",
 ]
 
 [[package]]

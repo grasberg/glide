@@ -15,6 +15,34 @@ pub const KEY_PAGE: (&str, &str) = ("https://aistudio.google.com/api-keys", "Goo
 const KEY_ID: &str = "gemini";
 const KEY_ENV: &str = "GEMINI_API_KEY";
 
+/// What the AI gets to see of a PC with several screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToShow {
+    All,
+    /// The one with the window in use.
+    InUse,
+    One(usize),
+}
+
+/// The key in the environment. It's taken out of there when Glide starts, or every
+/// app that Glide opens would get it too.
+static ENV_KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn key_from_environment() -> Option<String> {
+    ENV_KEY.get().cloned().flatten()
+}
+
+/// Take the key out of the environment. Call it before anything else is started,
+/// while there is only one thread.
+pub fn take_key_from_environment() {
+    ENV_KEY.get_or_init(|| {
+        let key = std::env::var(KEY_ENV).ok();
+        // Nothing else runs yet that could be reading the environment.
+        unsafe { std::env::remove_var(KEY_ENV) };
+        key
+    });
+}
+
 /// Whose key this looks like, when that clearly isn't Google. A key may only be
 /// sent to the company it belongs to (AI-3). Unknown shapes pass.
 fn foreign_key_owner(key: &str) -> Option<&'static str> {
@@ -139,6 +167,27 @@ impl CursorSpeed {
             Self::Instant => 0,
         }
     }
+
+    /// How long the pointer rests on something before it's clicked. What only shows
+    /// up under a pointer needs a moment.
+    pub fn rest(self) -> std::time::Duration {
+        std::time::Duration::from_millis(match self {
+            Self::Slow => 260,
+            Self::Normal => 110,
+            Self::Fast => 70,
+            Self::Instant => 40,
+        })
+    }
+
+    /// The pause after each key when Glide writes.
+    pub fn between_keys(self) -> std::time::Duration {
+        std::time::Duration::from_millis(match self {
+            Self::Slow => 30,
+            Self::Normal => 6,
+            Self::Fast => 4,
+            Self::Instant => 2,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -206,6 +255,13 @@ pub struct AppConfig {
     pub mic_device: String,
     pub open_at_login: bool,
     pub screen_index: usize,
+    /// Look at the screen with the window the person works in.
+    #[serde(default = "default_true")]
+    pub follow_screen: bool,
+    /// Show the AI all screens, and not only that one. Nobody has been told that Google gets to see
+    /// them as long as this is `None`, and then it doesn't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_screens: Option<bool>,
     pub instructions: String,
     /// The key for Gemini, encrypted with DPAPI. Never stored in plaintext.
     pub encrypted_keys: BTreeMap<String, String>,
@@ -237,6 +293,8 @@ impl Default for AppConfig {
             mic_device: String::new(),
             open_at_login: false,
             screen_index: 0,
+            follow_screen: true,
+            all_screens: None,
             instructions: String::new(),
             encrypted_keys: BTreeMap::new(),
         }
@@ -253,7 +311,29 @@ impl AppConfig {
         }
     }
 
+    /// What the person has chosen to show the AI, on a PC with so many screens.
+    pub fn choose(&mut self, to_show: ToShow, screens: usize) {
+        self.follow_screen = !matches!(to_show, ToShow::One(_));
+        match to_show {
+            ToShow::One(index) => self.screen_index = index.min(screens.saturating_sub(1)),
+            // With only one, they haven't said anything about others.
+            _ if screens < 2 => {}
+            all_or_one => self.all_screens = Some(all_or_one == ToShow::All),
+        }
+    }
+
+    /// Whether the AI gets to see all screens. Not when someone has chosen one.
+    pub fn shows_all_screens(&self) -> bool {
+        self.follow_screen && self.all_screens == Some(true)
+    }
+
     pub fn data_dir() -> PathBuf {
+        // A test never reads or writes what belongs to the person.
+        if cfg!(test) {
+            let p = std::env::temp_dir().join(format!("glide-test-{}", std::process::id()));
+            let _ = fs::create_dir_all(&p);
+            return p;
+        }
         if let Ok(appdata) = std::env::var("APPDATA") {
             let p = PathBuf::from(appdata).join("Glide");
             let _ = fs::create_dir_all(&p);
@@ -392,7 +472,7 @@ impl AppConfig {
     /// belongs to another company is never returned, so it can't be sent.
     pub fn api_key(&self) -> Option<String> {
         let saved = self.encrypted_keys.get(KEY_ID).and_then(|c| glide_core::system::dpapi_decrypt(c).ok());
-        [saved, std::env::var(KEY_ENV).ok()]
+        [saved, key_from_environment()]
             .into_iter()
             .flatten()
             .map(|key| key.trim().to_string())
@@ -429,10 +509,30 @@ pub struct WorkflowStore {
 
 impl WorkflowStore {
     pub fn load() -> Self {
-        let Ok(raw) = fs::read_to_string(AppConfig::workflows_path()) else {
-            return Self::default();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
+        Self::load_from(&AppConfig::workflows_path())
+    }
+
+    /// One that can't be read never takes the others with it. The file is kept as it was,
+    /// since the next save writes over it.
+    fn load_from(path: &PathBuf) -> Self {
+        #[derive(Deserialize)]
+        struct Unread {
+            items: BTreeMap<String, serde_json::Value>,
+        }
+        let Ok(raw) = fs::read_to_string(path) else { return Self::default() };
+        let all = serde_json::from_str::<Unread>(&raw).map(|all| all.items);
+        let mut lost = all.is_err();
+        let mut items = BTreeMap::new();
+        for (name, steps) in all.unwrap_or_default() {
+            match serde_json::from_value(steps) {
+                Ok(steps) => drop(items.insert(name, steps)),
+                Err(_) => lost = true,
+            }
+        }
+        if lost {
+            let _ = fs::copy(path, path.with_extension("unread.json"));
+        }
+        Self { items }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -451,6 +551,17 @@ impl WorkflowStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_workflow_that_cant_be_read_doesnt_take_the_others() {
+        let whole = r#"{"items": {"good": [{"action": "press", "text": "enter"}], "bad": [{"action": 7}]}}"#;
+        let file = File::new("workflows", whole);
+        let read = WorkflowStore::load_from(&file.0);
+        assert_eq!(read.items.keys().collect::<Vec<_>>(), ["good"]);
+        let copy = file.0.with_extension("unread.json");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), whole, "and the file is kept");
+        let _ = fs::remove_file(copy);
+    }
 
     /// A settings file of its own for each test.
     struct File(PathBuf);

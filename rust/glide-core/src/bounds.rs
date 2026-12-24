@@ -19,6 +19,12 @@ pub struct FocusSnapshot {
     pub window: Option<String>,
     pub frame: Option<BoxRect>,
     pub field: Option<FocusField>,
+    /// Whether what has the keyboard can be written in, if the app tells.
+    pub writes: Option<bool>,
+    /// It's a box with one line, such as one to search in.
+    pub one_line: bool,
+    /// It's in a menu.
+    pub menu: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

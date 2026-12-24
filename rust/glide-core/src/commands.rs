@@ -1,5 +1,6 @@
 // Part 5: Command normalization, shortcut parsing (English & Swedish),
 // spoken stop detection, and local command parsing.
+use crate::lang::t;
 use regex::Regex;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
@@ -32,15 +33,15 @@ fn cmd_regexes() -> &'static CommandRegexes {
         prefix_please: Regex::new(r"(?i)^(?:please|snälla),?\s+").unwrap(),
         suffix_please: Regex::new(r",? (?:please|tack|snälla)$").unwrap(),
         chord_only: Regex::new(
-            r"(?i)^(?:(?:primary|ctrl|alt|shift|meta)\s*\+\s*){0,4}(?:[a-z0-9,./=\[\]-]|space|enter|tab|escape|backspace|delete|home|end|left|right|up|down|pageup|pagedown)$",
+            r"(?i)^(?:meta|(?:(?:primary|ctrl|alt|shift|meta)\s*\+\s*){0,4}(?:[a-z0-9,./=\[\]-]|plus|f[1-9]|f1[0-2]|space|enter|tab|escape|backspace|delete|home|end|left|right|up|down|pageup|pagedown))$",
         )
         .unwrap(),
         open_cmd: Regex::new(
-            r"^(?:open (?:up )?(?:(?:my|the) )?|öppna (?:upp )?(?:(?:min|mitt|mina) )?)([a-z0-9åäö\-+_. ]+?)(?: (app|folder|appen|mappen))?$",
+            r"^(?:(?:open|start|launch) (?:up )?(?:(?:my|the) )?|(?:öppna|starta) (?:upp )?(?:(?:min|mitt|mina) )?)([a-z0-9åäö\-+_. ]+?)(?: (app|folder|appen|mappen))?$",
         )
         .unwrap(),
         sv_scroll: Regex::new(
-            r"^(?:skrolla|rulla) (upp|ner|uppåt|nedåt)(?: (lite(?: till| mer)?|mer|igen|\d+))?$",
+            r"^(?:skrolla|scrolla|rulla) (?:längre )?(upp|ner|ned|uppåt|nedåt|neråt|ner åt)(?: (lite(?: till| mer)?|mer|igen|\d+))?$",
         )
         .unwrap(),
         en_scroll: Regex::new(
@@ -95,7 +96,7 @@ fn alias_key(part: &str) -> &str {
         "arrowleft" | "arrow_left" | "arrow left" => "left",
         "arrowright" | "arrow_right" | "arrow right" => "right",
         "pgup" | "page_up" | "page up" | "prior" => "pageup",
-        "pgdn" | "page_down" | "page down" | "next" => "pagedown",
+        "pgdn" | "page_down" | "page down" => "pagedown",
         "equal" | "equals" => "=",
         "minus" | "dash" | "hyphen" => "-",
         "comma" => ",",
@@ -103,16 +104,55 @@ fn alias_key(part: &str) -> &str {
         "slash" | "forwardslash" => "/",
         "bracketleft" | "leftbracket" => "[",
         "bracketright" | "rightbracket" => "]",
-        other => other,
+        other => sound_key(other).unwrap_or(other),
     }
+}
+
+/// The keys for sound and for what plays: their code in Windows, and what they are called.
+/// Windows takes them itself, whatever is in front.
+pub const FOR_SOUND: [(&str, i32, &str, &str); 7] = [
+    ("mute", 173, "Mute", "Ljud av"),
+    ("volumedown", 174, "Volume Down", "Volym ned"),
+    ("volumeup", 175, "Volume Up", "Volym upp"),
+    ("nexttrack", 176, "Next Track", "Nästa låt"),
+    ("prevtrack", 177, "Previous Track", "Förra låten"),
+    ("mediastop", 178, "Stop Playing", "Stoppa det som spelas"),
+    ("playpause", 179, "Play/Pause", "Spela/Pausa"),
+];
+
+pub fn is_for_sound(keys: &str) -> bool {
+    FOR_SOUND.iter().any(|(key, ..)| *key == keys)
+}
+
+/// An AI has many names for them: `Volume Up`, `volume_up` and `AudioVolumeUp`. Not `next` or
+/// `play`, which are words on buttons.
+fn sound_key(part: &str) -> Option<&'static str> {
+    // “Volume down 20%” asks for more than one press.
+    if part.contains(|c: char| !c.is_ascii_alphabetic() && !matches!(c, ' ' | '_' | '-' | '/')) {
+        return None;
+    }
+    let bare: String = part.chars().filter(char::is_ascii_alphabetic).collect();
+    Some(match bare.as_str() {
+        "mute" | "unmute" | "volumemute" | "volmute" | "audiovolumemute" => "mute",
+        "volumedown" | "voldown" | "audiovolumedown" => "volumedown",
+        "volumeup" | "volup" | "audiovolumeup" => "volumeup",
+        "nexttrack" | "medianext" | "medianexttrack" | "mediatracknext" => "nexttrack",
+        "prevtrack" | "previoustrack" | "mediaprev" | "mediaprevious" | "mediaprevtrack" | "mediaprevioustrack" | "mediatrackprevious" => "prevtrack",
+        "mediastop" => "mediastop",
+        "playpause" | "mediaplaypause" | "mediaplay" | "mediapause" => "playpause",
+        _ => return None,
+    })
 }
 
 pub fn normalize_shortcut(value: &str) -> String {
     let lowered = value.to_lowercase();
     let collapsed = collapse_ws(&lowered);
     let trimmed = collapsed.trim();
-    let mut out = String::with_capacity(trimmed.len());
-    for (i, raw_part) in trimmed.split('+').enumerate() {
+    // Plus is a key of its own, too: “ctrl++” makes things larger.
+    let plus = trimmed.strip_suffix('+').filter(|rest| rest.is_empty() || rest.trim_end().ends_with('+'));
+    let keys = plus.map_or_else(|| trimmed.to_string(), |rest| format!("{rest}plus"));
+    let mut out = String::with_capacity(keys.len());
+    for (i, raw_part) in keys.split('+').enumerate() {
         if i > 0 {
             out.push('+');
         }
@@ -174,50 +214,79 @@ pub fn spoken(input: &str) -> String {
     }
 }
 
+/// Someone says stop, in their own way: “stopp”, “nej, stopp stopp!” or “Glide,
+/// sluta nu”. With any other word in it, it's a request: “stoppa musiken”.
 pub fn spoken_stop(text: &str) -> bool {
-    let nfc: String = text.nfc().collect();
-    let lower = nfc.to_lowercase();
-    let collapsed = collapse_ws(&lower);
-    let trimmed = without_trailing_punct(collapsed.trim_end()).trim();
-    matches!(
-        trimmed,
-        "stop" | "stop listening" | "stopp" | "sluta" | "sluta lyssna" | "avbryt"
-    )
+    let lower = text.nfc().collect::<String>().to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let stops = |w: &str| matches!(w, "stop" | "stopp" | "stoppa" | "stanna" | "sluta" | "avbryt" | "cancel");
+    let small = |w: &str| {
+        matches!(
+            w,
+            "nej" | "no" | "hey" | "hej" | "glide" | "nu" | "now" | "genast" | "direkt" | "snälla" | "please" | "tack" | "lyssna" | "listening"
+        )
+    };
+    words.iter().any(|w| stops(w)) && words.iter().all(|w| stops(w) || small(w))
+}
+
+/// “Sluta lyssna”: a stop that is about the microphone too, and not only about what is being done.
+/// “Stopp, lyssna!” asks for the opposite.
+pub fn stops_listening(text: &str) -> bool {
+    let lower = text.nfc().collect::<String>().to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    spoken_stop(text) && words.windows(2).any(|pair| matches!(pair, ["sluta", "lyssna"] | ["stop", "listening"]))
+}
+
+/// Glide's own name for something that people call many things, in either language.
+fn usual_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "safari" | "web browser" | "default browser" | "webbläsaren" | "webbläsare" => "browser",
+        "google chrome" => "chrome",
+        "microsoft edge" => "edge",
+        "microsoft word" => "word",
+        "microsoft excel" => "excel",
+        "microsoft teams" => "teams",
+        "visual studio code" | "vs code" => "vscode",
+        "finder" | "file explorer" | "file manager" | "utforskaren" | "utforskare" | "filer" | "filutforskaren" | "filhanteraren" => {
+            "files"
+        }
+        "system settings" | "system preferences" | "inställningar" | "inställningarna" => "settings",
+        "photo booth" | "kamera" | "kameran" => "camera",
+        "musik" | "musiken" => "music",
+        "miniräknaren" | "miniräknare" | "kalkylatorn" | "kalkylator" => "calculator",
+        "anteckningar" | "anteckningsblock" => "notepad",
+        "kalender" | "kalendern" => "calendar",
+        "mejl" | "mejlen" | "mailen" | "epost" | "e-post" | "eposten" | "e-posten" => "mail",
+        "skrivbordet" | "skrivbord" => "desktop",
+        "hämtade filer" | "nedladdade filer" | "nedladdningar" | "nedladdningarna" | "hämtningar" => "downloads",
+        "dokument" | "dokumenten" => "documents",
+        "bilder" | "bilderna" | "bildmappen" => "pictures",
+        "videor" | "videorna" | "filmer" | "filmerna" | "videoklipp" => "videos",
+        "musikmappen" => "music folder",
+        "papperskorgen" | "papperskorg" => "recycle bin",
+        "terminalen" => "terminal",
+        _ => return None,
+    })
 }
 
 fn map_app_name(text: &str) -> String {
     let lowered = text.trim().to_lowercase();
     let collapsed = collapse_ws(&lowered);
-    let stripped = collapsed.strip_suffix(".app").unwrap_or(&collapsed);
-    match stripped {
-        "safari" | "web browser" | "default browser" | "webbläsaren" | "webbläsare" => {
-            "browser".into()
-        }
-        "google chrome" => "chrome".into(),
-        "microsoft edge" => "edge".into(),
-        "microsoft word" => "word".into(),
-        "microsoft excel" => "excel".into(),
-        "microsoft teams" => "teams".into(),
-        "visual studio code" | "vs code" => "vscode".into(),
-        "finder" | "file explorer" | "utforskaren" | "utforskare" | "filer" | "filutforskaren" => {
-            "files".into()
-        }
-        "system settings" | "system preferences" | "inställningar" | "inställningarna" => {
-            "settings".into()
-        }
-        "photo booth" | "kamera" | "kameran" => "camera".into(),
-        "apple music" | "musik" => "music".into(),
-        "miniräknaren" | "miniräknare" | "kalkylatorn" | "kalkylator" => "calculator".into(),
-        "anteckningar" | "anteckningsblock" => "notepad".into(),
-        "kalender" | "kalendern" => "calendar".into(),
-        "mejl" | "epost" | "e-post" => "mail".into(),
-        "skrivbordet" | "skrivbord" => "desktop".into(),
-        "hämtade filer" | "nedladdningar" => "downloads".into(),
-        "dokument" => "documents".into(),
-        "bilder" => "pictures".into(),
-        "videor" | "filmer" => "videos".into(),
-        "terminalen" => "terminal".into(),
-        other => other.into(),
+    let name = collapsed.strip_suffix(".app").or_else(|| collapsed.strip_suffix(".exe")).unwrap_or(&collapsed);
+    if let Some(usual) = usual_name(name) {
+        return usual.into();
+    }
+    // “My files”, “the calculator app” and “mappen Bilder” say no more than one word does.
+    let says_folder = name.split(' ').any(|w| matches!(w, "folder" | "mappen"));
+    const NOTHING: [&str; 11] = ["my", "the", "min", "mitt", "mina", "app", "appen", "program", "programmet", "folder", "mappen"];
+    let rest = name.split(' ').filter(|w| !NOTHING.contains(w)).collect::<Vec<_>>().join(" ");
+    // “Kameraappen” is one word in Swedish.
+    let rest = rest.strip_suffix("appen").unwrap_or(&rest);
+    match usual_name(rest).unwrap_or(rest) {
+        // Music is an app, unless someone says that it isn't.
+        "music" if says_folder => "music folder".into(),
+        usual if is_folder(usual) || (!says_folder && is_program_or_win_app(usual)) => usual.into(),
+        _ => name.into(),
     }
 }
 
@@ -225,18 +294,46 @@ pub fn map_app_name_pub(text: &str) -> String {
     map_app_name(text)
 }
 
+/// What a person sees instead of one of Glide's own names (`usual_name`).
+pub fn shown_name(name: &str) -> &str {
+    let (english, swedish) = match name {
+        "files" => ("File Explorer", "Utforskaren"),
+        "browser" => ("the browser", "webbläsaren"),
+        "settings" => ("Settings", "Inställningar"),
+        "camera" => ("Camera", "Kamera"),
+        "music" => ("music", "musik"),
+        "calculator" => ("Calculator", "Kalkylatorn"),
+        "notes" | "notepad" => ("Notepad", "Anteckningar"),
+        "calendar" => ("the calendar", "kalendern"),
+        "mail" => ("mail", "mejlen"),
+        "desktop" => ("the desktop", "skrivbordet"),
+        "downloads" => ("Downloads", "Hämtade filer"),
+        "documents" => ("Documents", "Dokument"),
+        "pictures" => ("Pictures", "Bilder"),
+        "videos" => ("Videos", "Videor"),
+        "music folder" => ("the music folder", "musikmappen"),
+        "recycle bin" => ("the recycle bin", "papperskorgen"),
+        _ => return name,
+    };
+    t(english, swedish)
+}
+
 /// Long names that speech-to-text often gets a letter or two wrong in.
-const OFTEN_MISHEARD: [&str; 7] = [
+const OFTEN_MISHEARD: [&str; 13] = [
     "anteckningar", "anteckningsblock", "utforskaren", "inställningar", "miniräknaren",
-    "kalkylatorn", "nedladdningar",
+    "kalkylatorn", "nedladdningar", "hämtade filer", "papperskorgen", "aktivitetshanteraren",
+    "kontrollpanelen", "ljudinspelaren", "skärmklippverktyget",
 ];
 
 /// The name someone meant, when a long one was heard almost right, such as
 /// “antekningar”. Short names are too alike to guess.
 pub fn heard_app(name: &str) -> String {
     let lower = collapse_ws(&name.trim().to_lowercase());
+    // “Anteckningen” is a note, and not a misheard “Anteckningar”. And someone may well mean
+    // “ljudspelaren”, which is only two letters from “Ljudinspelaren”.
+    let another = lower.ends_with("ning") || lower.ends_with("ningen") || lower == "ljudspelaren";
     let near = |known: &&&str| {
-        lower.chars().count() >= 10
+        !another && lower.chars().count() >= 10
             && crate::app_index::bounded_edit_distance(&lower, known, 2).is_some()
     };
     match OFTEN_MISHEARD.iter().find(near) {
@@ -249,19 +346,17 @@ pub fn is_known_app(name: &str) -> bool {
     is_folder(name) || is_program_or_win_app(name)
 }
 
-/// True when `name` is a clean application display name that can be resolved safely
-/// against installed Windows Start Menu shortcuts or App Paths (no paths, URLs, or shells).
-pub fn is_safe_app_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 80 {
-        return false;
-    }
-    let lower = trimmed.to_lowercase();
+/// Programs where any command can be written, or that change Windows itself.
+pub fn is_shell(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-    if matches!(
+    matches!(
         stem,
         "cmd"
             | "powershell"
+            | "powershell_ise"
+            | "git-bash"
+            | "git-cmd"
             | "pwsh"
             | "wscript"
             | "cscript"
@@ -273,7 +368,11 @@ pub fn is_safe_app_name(name: &str) -> bool {
             | "bash"
             | "sh"
             | "wsl"
+            | "conhost"
+            | "openconsole"
+            | "mintty"
             | "regedit"
+            | "regedt32"
             | "reg"
             | "schtasks"
             | "net"
@@ -281,13 +380,25 @@ pub fn is_safe_app_name(name: &str) -> bool {
             | "sc"
             | "diskpart"
             | "format"
-    ) {
-        return false;
-    }
-    // Reject paths, schemes, shell metacharacters, and control characters
-    trimmed.chars().all(|c| {
-        c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '+')
-    })
+            | "terminal"
+            | "windows terminal"
+            | "windowsterminal"
+            | "wt"
+    )
+}
+
+/// True when `name` can be the name of an app. Never a path, an address or a
+/// shell. It's only looked up among what is installed, so what someone may call
+/// an app matters more than what a shell makes of it.
+pub fn is_safe_app_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= 80
+        && !is_shell(trimmed)
+        // “The Witcher 3: Wild Hunt”. In an address and a path, no space comes after it.
+        && trimmed.replace(": ", " ").chars().all(|c| {
+            c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '+' | '(' | ')' | '&' | ',' | '!' | '#' | '\'' | '’' | '–' | '®' | '™')
+        })
 }
 
 /// Permissive app/target name check used ONLY when the user explicitly enabled
@@ -301,12 +412,17 @@ pub fn is_valid_unrestricted_app_name(name: &str) -> bool {
 }
 
 pub fn is_chord_only(s: &str) -> bool {
-    cmd_regexes().chord_only.is_match(s)
+    is_for_sound(s) || cmd_regexes().chord_only.is_match(s)
 }
 
 fn is_folder(name: &str) -> bool {
-    matches!(name, "desktop" | "downloads" | "documents" | "pictures" | "videos")
+    matches!(name, "desktop" | "downloads" | "documents" | "pictures" | "videos" | "music folder" | "recycle bin")
 }
+
+/// “Starta musiken” and “start the timer” aren't about opening the app that has it.
+const STARTS_ITSELF: [&str; 11] = [
+    "music", "clock", "klocka", "klockan", "timer", "timern", "alarm", "alarmet", "stopwatch", "tidtagarur", "tidtagaruret",
+];
 
 fn is_program_or_win_app(name: &str) -> bool {
     matches!(
@@ -432,7 +548,7 @@ pub fn shortcut_lookup(text: &str, swedish: bool) -> Option<StepOut> {
         if let Some(k) = sv_key {
             return Some(StepOut::Press(k.into()));
         }
-        if text.starts_with("skrolla ") || text.starts_with("rulla ") {
+        if ["skrolla ", "scrolla ", "rulla "].iter().any(|word| text.starts_with(word)) {
             if let Some(cap) = re.sv_scroll.captures(text) {
                 let dir = cap.get(1).unwrap().as_str();
                 let amount = cap.get(2).map(|m| m.as_str());
@@ -515,8 +631,8 @@ fn quick_command(input: &str, language: &str) -> Option<StepOut> {
         "scroll up" => ("up", true),
         "open calculator" => ("calculator", true),
         "open browser" => ("browser", true),
-        "rulla nedåt" | "skrolla ner" => ("down", false),
-        "rulla uppåt" | "skrolla upp" => ("up", false),
+        "rulla nedåt" | "skrolla ner" | "scrolla ner" => ("down", false),
+        "rulla uppåt" | "skrolla upp" | "scrolla upp" => ("up", false),
         "öppna miniräknaren" => ("calculator", false),
         "öppna webbläsaren" => ("browser", false),
         _ => return None,
@@ -574,24 +690,23 @@ pub fn parse_local_with_options(input: &str, language: &str, allow_all: bool) ->
     if let Some(step) = shortcut_lookup(&text, swedish) {
         return Some(step);
     }
-    if text.starts_with("open ") || (swedish && text.starts_with("öppna ")) {
-        if let Some(cap) = re.open_cmd.captures(&text) {
-            let m0 = cap.get(0).unwrap().as_str();
-            if m0.starts_with("open ") || swedish {
-                let name = map_app_name(&cap[1]);
-                let kind = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-                let is_app = kind == "app" || kind == "appen";
-                let is_fld = kind == "folder" || kind == "mappen";
-                let app_allowed = is_program_or_win_app(&name)
-                    || is_safe_app_name(&name)
-                    || (allow_all && is_valid_unrestricted_app_name(&name));
-                // “Open Chrome and look for…” is a longer request, not one app.
-                let one_app = !name.split(' ').any(begins_next_part)
-                    || crate::app_index::is_installed(&name);
-                if one_app && ((!is_app && is_folder(&name)) || (!is_fld && app_allowed)) {
-                    return Some(StepOut::Open(name));
-                }
-            }
+    let begins = |words: &[&str]| words.iter().any(|word| text.starts_with(word));
+    // “Starta Spotify” means the same.
+    let starts = begins(&["start ", "launch "]) || (swedish && begins(&["starta "]));
+    let opens = starts || begins(&["open "]) || (swedish && begins(&["öppna "]));
+    if let Some(cap) = re.open_cmd.captures(&text).filter(|_| opens) {
+        let kind = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let is_app = kind == "app" || kind == "appen";
+        let is_fld = kind == "folder" || kind == "mappen";
+        let name = map_app_name(&if is_fld { format!("{} {kind}", &cap[1]) } else { cap[1].to_string() });
+        let app_allowed = is_program_or_win_app(&name)
+            || is_safe_app_name(&name)
+            || (allow_all && is_valid_unrestricted_app_name(&name));
+        // “Open Chrome and look for…” is a longer request, not one app.
+        let one_app = !name.split(' ').any(begins_next_part) || crate::app_index::is_installed(&name);
+        let can_start = !is_folder(&name) && !is_fld && !STARTS_ITSELF.contains(&name.as_str());
+        if one_app && (!starts || can_start) && ((!is_app && is_folder(&name)) || (!is_fld && app_allowed)) {
+            return Some(StepOut::Open(name));
         }
     }
 
@@ -629,7 +744,8 @@ pub fn parse_local_with_options(input: &str, language: &str, allow_all: bool) ->
                         press = mods.join("+");
                     }
                 }
-                if re.chord_only.is_match(&press) {
+                // In a call, “press mute” is about the button there.
+                if press != "mute" && is_chord_only(&press) {
                     return Some(StepOut::Press(press));
                 }
             }
@@ -714,18 +830,73 @@ fn begins_next_part(word: &str) -> bool {
 /// Chrome” in “open Chrome and look for…”. Only a built-in command that never
 /// needs a question, and only when what follows shows that it's complete.
 pub fn first_part(text: &str, language: &str, allow_all: bool) -> Option<String> {
+    in_two_parts(text, language, allow_all).map(|(part, _)| part)
+}
+
+/// What is to be done after the first part, such as “klicka på Spara” in “skrolla ner och klicka på Spara”. Not
+/// when it may be something to answer: “och läs upp det”.
+pub fn rest_to_do(text: &str, language: &str, allow_all: bool) -> Option<String> {
+    let after_a_click = || {
+        click_so_far(text, false)?;
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let next = |word: &&str| begins_next_part(&word.trim_matches(|c: char| c.is_ascii_punctuation()).to_lowercase());
+        let rest = words.into_iter().skip_while(|word| !next(word)).skip_while(next).collect::<Vec<_>>().join(" ");
+        Some((String::new(), rest))
+    };
+    let (_, rest) = in_two_parts(text, language, allow_all).or_else(after_a_click)?;
+    let first = rest.split_whitespace().next()?.to_lowercase();
+    let does = matches!(
+        first.trim_matches(|c: char| !c.is_alphanumeric()),
+        "klicka" | "dubbelklicka" | "högerklicka" | "tryck" | "skriv" | "välj" | "markera" | "öppna" | "stäng" | "sök" | "fyll" | "dra"
+            | "click" | "press" | "type" | "write" | "select" | "choose" | "open" | "close" | "search" | "fill" | "drag"
+    );
+    does.then_some(rest)
+}
+
+/// Comes first in the hint with the names on the screen, so that a hint that is given back is about nothing.
+pub fn no_name(swedish: bool) -> &'static str {
+    if swedish { "rutan" } else { "the box" }
+}
+
+/// What someone wants clicked, in a sentence that is still being said. `paused` when they have just stopped, so the words
+/// may be all of it. Otherwise something has to come after them that shows it. Only the name on it: which one
+/// of several it is, or where, is something for the AI, which sees them.
+pub fn click_so_far(text: &str, paused: bool) -> Option<String> {
+    let said = spoken(text);
+    // Whisper often leaves out a letter.
+    let name = ["klicka på ", "klika på ", "klikar på ", "click on ", "click "].iter().find_map(|begins| said.strip_prefix(begins))?;
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let plain = |word: &str| word.trim_matches(|c: char| c.is_ascii_punctuation()).to_lowercase();
+    let end = words.iter().position(|word| begins_next_part(&plain(word)));
+    let part = &words[..end.or_else(|| paused.then_some(words.len()))?];
+    // Whisper may go on with the names that it got as a hint, and puts commas between them.
+    let in_one = part.iter().all(|word| !word.contains([',', '.', '?', '!', ';', ':']) || word.ends_with('.'));
+    let says_no = part.iter().any(|word| matches!(plain(word).as_str(), "inte" | "aldrig" | "not" | "never"));
+    let name = part.join(" ").trim_end_matches('.').to_string();
+    let is_a_name = (1..=6).contains(&part.len()) && name.chars().filter(|c| c.is_alphabetic()).count() >= 2 && name.chars().count() <= 60;
+    let is_the_hint = [true, false].iter().any(|swedish| name == no_name(*swedish));
+    (in_one && !says_no && is_a_name && !is_the_hint).then_some(name)
+}
+
+/// Whether all of it is to scroll down or up, and nothing more.
+pub fn only_scrolls(text: &str, language: &str) -> bool {
+    matches!(parse_local(text, language), Some(StepOut::Scroll(_)))
+}
+
+/// The first part, and what comes after it.
+fn in_two_parts(text: &str, language: &str, allow_all: bool) -> Option<(String, String)> {
     let words: Vec<&str> = text.split_whitespace().collect();
     let plain = |word: &str| {
         word.trim_matches(|c: char| c.is_ascii_punctuation()).to_lowercase()
     };
     for (i, word) in words.iter().enumerate().skip(1) {
-        let ends_before = words[i - 1].ends_with([',', '.', ';']);
-        if !ends_before && !begins_next_part(&plain(word)) {
+        // A comma says nothing. Speech-to-text puts them anywhere, and makes “Öppna Chrome,
+        // klick, verktyget” of “öppna Skärmklippverktyget”.
+        if !begins_next_part(&plain(word)) {
             continue;
         }
         let part = words[..i].join(" ");
         let part = part.trim_end_matches([',', '.', ';']);
-        // “Hey Glide,” is no command, so the next pause is tried too.
         let Some(step) = parse_local_with_options(part, language, allow_all) else {
             continue;
         };
@@ -745,14 +916,65 @@ pub fn first_part(text: &str, language: &str, allow_all: bool) -> Option<String>
             .iter()
             .any(|w| matches!(plain(w).as_str(), "inte" | "aldrig" | "not" | "never"));
         let harmless = !says_no && !crate::controls::needs_review(action, keys);
-        return harmless.then(|| part.to_string());
+        let rest = words[i..].iter().skip_while(|word| begins_next_part(&plain(word))).copied().collect::<Vec<_>>().join(" ");
+        return harmless.then(|| (part.to_string(), rest));
     }
     None
+}
+
+/// How far to scroll for a sentence that is still being said, down or up (less than zero). `paused` when they
+/// have just stopped, so the words may be all of it. Otherwise something has to come after them that shows it: “skrolla
+/// ner i listan” is about a list. A number may be a part of “tre gånger”.
+pub fn scroll_so_far(text: &str, language: &str, paused: bool) -> Option<i32> {
+    let far = |part: &str| match parse_local(part, language)? {
+        StepOut::Scroll(dy) if !part.contains(|c: char| c.is_ascii_digit()) => Some(dy),
+        _ => None,
+    };
+    first_part(text, language, false).and_then(|part| far(&part)).or_else(|| paused.then(|| far(text)).flatten())
+}
+
+/// What someone asks to have opened, by the name they gave it: “ljudspelaren” in “okej, kan du öppna
+/// ljudspelaren åt mig och spela in något”.
+pub fn asked_to_open(text: &str, language: &str, allow_all: bool) -> Option<String> {
+    const SMALL: [&str; 7] = [" åt mig", " för mig", " for me", " nu", " now", " igen", " again"];
+    let opens = |text: &str| match parse_local_with_options(text, language, allow_all)? {
+        StepOut::Open(name) => Some(SMALL.iter().find_map(|end| name.strip_suffix(end)).map_or(name.clone(), map_app_name)),
+        _ => None,
+    };
+    let part = |text: &str| opens(text).or_else(|| opens(&first_part(text, language, allow_all)?));
+    let goes_on = |name: &String| [". ", "! ", "? "].iter().any(|end| name.contains(end));
+    let piece = || text.split([',', '.', '!', '?', ';']).find_map(|piece| part(piece.trim()));
+    // All of it first, since “svt.se” and “paint.net” have a full stop in them. But another sentence
+    // is no part of a name.
+    let all = part(text);
+    all.clone().filter(|name| !goes_on(name)).or_else(piece).or(all)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_someone_asks_to_have_opened_is_known_by_the_name_they_gave() {
+        for (said, name) in [
+            ("Öppna ljudspelaren.", Some("ljudspelaren")),
+            ("Kan du öppna ljudspelaren åt mig?", Some("ljudspelaren")),
+            ("öppna ljudspelaren och spela in något", Some("ljudspelaren")),
+            ("Okej, öppna ljudspelaren nu. Spela in något.", Some("ljudspelaren")),
+            ("Öppna ljudspelaren. Spela in något.", Some("ljudspelaren")),
+            ("Öppna ljudspelaren! Kan du spela in något?", Some("ljudspelaren")),
+            ("Nej, öppna ljudspelaren, tack.", Some("ljudspelaren")),
+            ("Öppna svt.se", Some("svt.se")),
+            ("Starta Spotify", Some("spotify")),
+            ("Open the sound recorder for me, please", Some("sound recorder")),
+            ("Öppna kalkylatorn åt mig", Some("calculator")),
+            ("Spela något lugnt", None),
+            ("Klicka på Öppna", None),
+            ("Skriv öppna ljudspelaren", None),
+        ] {
+            assert_eq!(asked_to_open(said, "auto", true).as_deref(), name, "{said}");
+        }
+    }
 
     fn shown(text: &str) -> String {
         match parse_local(text, "sv") {
@@ -772,13 +994,180 @@ mod tests {
     }
 
     #[test]
+    fn an_app_can_be_started_too() {
+        for (said, does) in [
+            ("starta Spotify", "open spotify"),
+            ("Kan du starta kalkylatorn?", "open calculator"),
+            ("start Chrome", "open chrome"),
+            ("Launch the calculator app", "open calculator"),
+            // Not to open the app or the folder with it.
+            ("starta musiken", "ask the AI"),
+            ("start my music", "ask the AI"),
+            ("Start the timer", "ask the AI"),
+            ("starta klockan", "ask the AI"),
+            ("starta bilderna", "ask the AI"),
+            ("starta mappen Bilder", "ask the AI"),
+        ] {
+            assert_eq!(shown(said), does, "{said}");
+        }
+        assert!(parse_local("starta Spotify", "en").is_none(), "that is Swedish");
+    }
+
+    /// “Press Next” is about the button, and so may “press mute” be, in a call.
+    #[test]
+    fn what_may_be_a_button_goes_to_the_ai() {
+        for button in ["press next", "Press Next.", "press mute", "press play", "press stop"] {
+            assert_eq!(shown(button), "ask the AI", "{button}");
+        }
+        assert_eq!(shown("press page down"), "press pagedown");
+        assert_eq!(shown("press volume up"), "press volumeup");
+        // One press is 2 percent.
+        for more in ["press volume down 20%", "press volume up 5", "press volume up 5 times"] {
+            assert_eq!(shown(more), "ask the AI", "{more}");
+        }
+    }
+
+    #[test]
+    fn stop_is_heard_however_someone_says_it() {
+        for stop in [
+            "stop", "Stopp!", "stop listening", "Sluta.", "sluta lyssna", "avbryt", "stopp, stopp!", "Nej, stopp!", "Stoppa!",
+            "Glide, stanna nu", "please stop now", "STOPP",
+        ] {
+            assert!(spoken_stop(stop), "{stop}");
+        }
+        for not in ["klicka på Avbryt", "stoppa musiken", "stop the timer", "nej", "Glide", "", "nonstop", "vänta", "tack"] {
+            assert!(!spoken_stop(not), "{not}");
+        }
+        for all in ["Sluta lyssna", "stop listening, please", "Glide, sluta lyssna nu!"] {
+            assert!(stops_listening(all), "{all}");
+        }
+        for only_the_job in ["stopp", "Nej, sluta!", "Stopp, lyssna!", "Nej, stopp! Lyssna nu!", "Lyssna! Stopp!", "sluta lyssna på musiken", "lyssna"] {
+            assert!(!stops_listening(only_the_job), "{only_the_job}");
+        }
+    }
+
+    #[test]
     fn a_long_name_heard_almost_right_is_put_right() {
         for heard in ["antekningar", "Anteknningar", "antäckningar", "Anteckningar"] {
             assert_eq!(heard_app(heard), "notepad", "{heard}");
         }
+        // This is what Whisper really makes of them.
+        for (heard, meant) in [
+            ("hemtade filer", "downloads"), ("Papperskornien", "recycle bin"), ("aktivitetshandelaren", "aktivitetshanteraren"),
+            ("ljudinspillaren", "ljudinspelaren"), ("skärmflipverktyget", "skärmklippverktyget"), ("kalkilatorn", "calculator"),
+        ] {
+            assert_eq!(heard_app(heard), meant, "{heard}");
+        }
         for other in ["Chrome", "kronor", "notepaf", "Visual Studio Code", "antagningar"] {
             assert_eq!(heard_app(other), other);
         }
+    }
+
+    /// “Öppna anteckningen och läs upp den” is about a note on the screen, and not Notepad.
+    #[test]
+    fn one_of_them_is_not_a_misheard_name_for_all_of_them() {
+        for one in ["anteckningen", "nedladdningen", "nedladdning", "inställningen", "ljudspelaren"] {
+            assert_eq!(heard_app(one), one);
+        }
+    }
+
+    #[test]
+    fn a_name_is_the_same_with_words_that_say_nothing() {
+        for (said, name) in [
+            ("My files", "files"),
+            ("mina filer", "files"),
+            ("Files app", "files"),
+            ("the Documents folder", "documents"),
+            ("mappen Hämtade filer", "downloads"),
+            ("Kameraappen", "camera"),
+            ("explorer.exe", "explorer"),
+            ("Musik", "music"),
+            ("the music app", "music"),
+            ("Music folder", "music folder"),
+            ("musikmappen", "music folder"),
+            ("Papperskorgen", "recycle bin"),
+            // Not something Glide knows, so it's left as it is.
+            ("My Little Pony", "my little pony"),
+            ("projects folder", "projects folder"),
+            ("the app", "the app"),
+        ] {
+            assert_eq!(map_app_name(said), name, "{said}");
+        }
+        assert_eq!(shown("öppna papperskorgen"), "open recycle bin");
+        assert_eq!((shown_name("recycle bin"), shown_name("Spotify")), ("the recycle bin", "Spotify"));
+        assert_eq!(shown("open my music folder"), "open music folder");
+        assert_eq!(shown("open the projects folder"), "ask the AI");
+    }
+
+    #[test]
+    fn the_rest_is_known_when_it_is_something_to_do() {
+        let rest = |text: &str| rest_to_do(text, "sv", false);
+        for (said, then) in [
+            ("Scrolla ner och klicka på skriv ut rapporten.", "klicka på skriv ut rapporten."),
+            ("Öppna Chrome och sen sök efter väder", "sök efter väder"),
+            ("Scroll down and then click Save", "click Save"),
+            ("Klicka på Nästa och skriv hej.", "skriv hej."),
+        ] {
+            assert_eq!(rest(said).as_deref(), Some(then), "{said}");
+        }
+        for not in ["Skrolla ner.", "Skrolla ner och läs upp det.", "Skrolla ner och", "Klicka på Spara", "Klicka på Spara och läs upp det", "Skrolla ner och berätta vad du ser"] {
+            assert_eq!(rest(not), None, "{not}");
+        }
+    }
+
+    /// This is what Whisper really makes of them.
+    #[test]
+    fn a_click_is_known_before_the_sentence_ends() {
+        for (said, name) in [
+            ("Klicka på Nästa.", "nästa"), ("Klika på Läs mer.", "läs mer"), ("Klikar på Kunder.", "kunder"), ("Kan du klicka på Rapporter?", "rapporter"),
+            ("Klicka på fliken infoga.", "fliken infoga"), ("Click Next.", "next"), ("Click on Reports.", "reports"),
+        ] {
+            assert_eq!(click_so_far(said, true).as_deref(), Some(name), "{said}");
+            assert_eq!(click_so_far(said, false), None, "{said}: they still talk");
+        }
+        for paused in [false, true] {
+            assert_eq!(click_so_far("Klicka på Arkiv och välj Spara som.", paused).as_deref(), Some("arkiv"));
+            for not in [
+                // It gives back the hint.
+                "Klicka på Hem, Produkter,", "Klicka på rutan, Översikt.", "Klicka på rutan.", "Click the box.", "Klicka på.", "Klicka.",
+                "Klicka på 3", "Klicka inte på Nästa och", "Klicka på Nästa. Nej, Avbryt.", "Klicka på nästa, inte avbryt.", "Tryck på Nästa", "Berätta hur man klickar på Nästa och",
+                "Skrolla ner och klicka på Nästa.", "Klicka på den lilla blå knappen längst ner i hörnet.", "",
+            ] {
+                assert_eq!(click_so_far(not, paused), None, "{not}");
+            }
+        }
+    }
+
+    /// This is what Whisper really makes of them.
+    #[test]
+    fn a_scroll_is_known_before_the_sentence_ends() {
+        for (said, dy) in [
+            ("Skrolla ner.", 600), ("Scrolla ner.", 600), ("Skrolla upp.", -600), ("Skrolla ner lite.", 200), ("Skrolla ner åt.", 600), ("Skrolla neråt.", 600),
+            ("Skrolla längre ner.", 600), ("Skrolla ner lite till.", 200), ("Kan du scrolla ner?", 600), ("Scroll down.", 600),
+        ] {
+            assert_eq!(scroll_so_far(said, "sv", true), Some(dy), "{said}");
+            assert_eq!(scroll_so_far(said, "sv", false), None, "{said}: they still talk");
+        }
+        for paused in [false, true] {
+            assert_eq!(scroll_so_far("Skrolla ner och klicka på Spara.", "sv", paused), Some(600));
+            assert_eq!(scroll_so_far("Skrolla upp lite och", "sv", paused), Some(-200));
+            for not in [
+                "Skrolla ner i listan.", "Skrolla ner till Karen Eek.", "Skrolla längs ner.", "Skrolla ner 3.", "Skrolla ner 3 och", "Skrolla inte ner och",
+                "Berätta hur man skrollar ner.", "Öppna Chrome och skrolla ner.", "www.skrolla.com", "Skrolla.", "Skriv skrolla ner.", "Vad står det här?", "",
+            ] {
+                assert_eq!(scroll_so_far(not, "sv", paused), None, "{not}");
+            }
+        }
+        assert_eq!(scroll_so_far("Skrolla ner.", "en", true), None);
+    }
+
+    /// Any command can be written there.
+    #[test]
+    fn a_terminal_is_a_shell_whatever_it_is_called() {
+        for shell in ["terminal", "Windows Terminal", "wt", "wt.exe", "WindowsTerminal.exe", "cmd", "PowerShell", "conhost", "mintty.exe"] {
+            assert!(is_shell(shell) && !is_safe_app_name(shell), "{shell}");
+        }
+        assert!(!is_shell("Terminalia") && !is_shell("wtf"));
     }
 
     #[test]
@@ -796,6 +1185,7 @@ mod tests {
             ("Öppna Chrome och sök efter väd", "Öppna Chrome"),
             ("Hej Glide, öppna anteckningar, och skriv", "Hej Glide, öppna anteckningar"),
             ("Open notepad. Then write", "Open notepad"),
+            ("Starta Spotify och spela", "Starta Spotify"),
             ("Skrolla ner och klicka på", "Skrolla ner"),
             ("Byt skärm och sen", "Byt skärm"),
             ("Öppna en ny flik och gå till", "Öppna en ny flik"),
@@ -806,6 +1196,9 @@ mod tests {
             // Nothing after it shows that it's complete.
             "Öppna Chrome",
             "Öppna Chro",
+            // What Whisper heard of “öppna Skärmklippverktyget” and “öppna Visual Studio Code”.
+            "Öppna Chrome, klick, verktiget.",
+            "Öppna visual, studio.",
             // These can need a question, or write what someone says.
             "Tryck enter och öppna Chrome",
             "press enter and open Chrome",

@@ -1,6 +1,7 @@
 //! Pure-Rust WASAPI microphone capture, voice activity detection (`SpeechVad`),
 //! linear resampler, and streaming PCM16 audio output with 5 ms anti-pop fade.
 
+use crate::person::Person;
 use glide_core::lang::t;
 use glide_core::tf;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -212,6 +213,8 @@ pub enum MicEvent {
     UtteranceWav(Vec<u8>),
     /// The words so far, to start with the first part.
     PartialWav(Vec<u8>),
+    /// The same when they have just paused, so it may be all that they say.
+    PausedWav(Vec<u8>),
     LivePcm16(Vec<u8>),
     /// Someone stopped talking to a live AI, which has heard it all already.
     LiveSentenceEnd,
@@ -222,8 +225,38 @@ pub enum MicEvent {
 fn beside_live(vad: &mut SpeechVad, block: &[u8]) -> Option<MicEvent> {
     match vad.push_block_streaming(block, true) {
         (_, Some(_), _) => Some(MicEvent::LiveSentenceEnd),
+        (_, _, Some(wav)) if vad.quiet_streak > 0 => Some(MicEvent::PausedWav(wav)),
         (_, _, Some(wav)) => Some(MicEvent::PartialWav(wav)),
         _ => None,
+    }
+}
+
+/// Tells when someone begins and stops talking. A sentence only counts as over after
+/// almost a second, and Glide has to hold still long before that.
+#[derive(Default)]
+struct Talking {
+    /// The last blocks, one bit each: loud or not.
+    lately: u32,
+    quiet: usize,
+    on: bool,
+}
+
+impl Talking {
+    /// Loud for 160 of 240 ms. A cup on the table is over sooner.
+    const VOICE: u32 = 8;
+    const LOOK_BACK: u32 = 0xfff;
+    /// 400 ms. Google waits for twice that before it answers.
+    const PAUSE: usize = 20;
+
+    /// Take one 20 ms block. Returns what has changed.
+    fn hear(&mut self, loud: bool) -> Option<bool> {
+        self.lately = self.lately << 1 | u32::from(loud);
+        self.quiet = if loud { 0 } else { self.quiet + 1 };
+        let now = match self.on {
+            true => self.quiet < Self::PAUSE,
+            false => (self.lately & Self::LOOK_BACK).count_ones() >= Self::VOICE,
+        };
+        (std::mem::replace(&mut self.on, now) != now).then_some(now)
     }
 }
 
@@ -242,6 +275,9 @@ struct EchoGate {
     held: VecDeque<Vec<u8>>,
     /// Microphone level per unit of playback level, following the peaks.
     coupling: f32,
+    /// How many blocks of playback the echo has been measured in, and the loudest.
+    measured: usize,
+    loudest: f32,
     loud: usize,
     quiet: usize,
     open: bool,
@@ -259,13 +295,19 @@ impl EchoGate {
     const SILENT_PLAYBACK: f32 = 0.002;
     const QUIETEST_VOICE: f32 = 380.0 / 32768.0;
     const VOICE_OVER_ECHO: f32 = 2.0;
+    /// The echo is there within 0.3 seconds, so after 0.8 it's known how loud it is.
+    const TO_MEASURE: usize = 40;
+    /// Quieter playback than this says too little about the echo.
+    const TELLS: f32 = 0.02;
 
     fn new() -> Self {
         Self {
             playback: VecDeque::with_capacity(Self::TAIL_BLOCKS),
             held: VecDeque::with_capacity(Self::HELD_BLOCKS),
-            // Start by expecting a loud echo. It settles within seconds.
+            // Start by expecting a loud echo.
             coupling: 3.0,
+            measured: 0,
+            loudest: 0.0,
             loud: 0,
             quiet: 0,
             open: false,
@@ -296,6 +338,14 @@ impl EchoGate {
 
         let (power, count) = glide_core::audio::pcm16_power(&block);
         let mic = ((power as f64 / count.max(1) as f64).sqrt() / 32768.0) as f32;
+        if self.measured < Self::TO_MEASURE && playing > Self::TELLS {
+            self.measured += 1;
+            self.loudest = self.loudest.max(mic / playing);
+            if self.measured == Self::TO_MEASURE {
+                // Someone who talked during that time only makes it learn more slowly.
+                self.coupling = self.coupling.min((self.loudest * 1.5).max(0.02));
+            }
+        }
         let voice =
             mic > Self::QUIETEST_VOICE && mic > self.coupling * playing * Self::VOICE_OVER_ECHO;
         if self.open {
@@ -345,9 +395,11 @@ pub fn list_input_devices() -> Vec<String> {
 
 /// Active microphone capture session using Windows WASAPI via `cpal`.
 pub struct MicCapture {
-    _stream: Stream,
+    /// None in a test, which never listens to anyone.
+    _stream: Option<Stream>,
     active: Arc<AtomicBool>,
     vad: Arc<Mutex<SpeechVad>>,
+    lost: Arc<AtomicBool>,
 }
 
 impl MicCapture {
@@ -360,8 +412,18 @@ impl MicCapture {
         level_bits: Arc<AtomicU32>,
         // Set when a live AI answers through the speakers.
         playback: Option<PlaybackPeak>,
+        // Told at once when someone begins or stops talking to a live AI.
+        person: Option<Arc<Person>>,
         tx: tokio::sync::mpsc::UnboundedSender<MicEvent>,
     ) -> Result<Self, String> {
+        #[cfg(test)]
+        if true {
+            if preferred_device == Some("gone") {
+                return Err("No microphone".into());
+            }
+            let vad = Arc::new(Mutex::new(SpeechVad::new(target_rate)));
+            return Ok(Self { _stream: None, active: Arc::default(), vad, lost: Arc::default() });
+        }
         let host = cpal::default_host();
         let device = preferred_device
             .map(str::trim)
@@ -393,6 +455,7 @@ impl MicCapture {
         let block_bytes = (target_rate as usize / 50) * 2;
 
         let echo = Mutex::new(playback.map(|peak| (peak, EchoGate::new())));
+        let talking = Mutex::new(Talking::default());
 
         let process_mono = move |mono: &[f32]| {
             if !active_cb.load(Ordering::Relaxed) {
@@ -417,6 +480,15 @@ impl MicCapture {
                         None => vec![block],
                     };
                     for block in blocks {
+                        let changed = talking.lock().unwrap().hear(glide_core::audio::is_loud(&block));
+                        if let (Some(person), Some(on)) = (&person, changed) {
+                            let now = std::time::Instant::now();
+                            if on {
+                                person.voice.begins(now);
+                            } else {
+                                person.voice.ends(now);
+                            }
+                        }
                         let mine = emit_early
                             .then(|| beside_live(&mut vad_cb.lock().unwrap(), &block))
                             .flatten();
@@ -435,9 +507,10 @@ impl MicCapture {
             }
         };
 
-        let err_fn = |err| {
-            eprintln!("Glide mic stream error: {err}");
-        };
+        // After an error, nothing more comes from this microphone.
+        let lost = Arc::new(AtomicBool::new(false));
+        let gone = lost.clone();
+        let err_fn = move |_| gone.store(true, Ordering::Relaxed);
 
         let stream = match sample_format {
             SampleFormat::F32 => {
@@ -490,10 +563,16 @@ impl MicCapture {
             .map_err(|e| tf!("Could not start microphone: {e}", "Kunde inte starta mikrofonen: {e}"))?;
 
         Ok(Self {
-            _stream: stream,
+            _stream: Some(stream),
             active,
             vad,
+            lost,
         })
+    }
+
+    /// The microphone has disappeared, as when a headset goes back in its case.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     /// Stop and forget what was being said. For Stop, which must not start anything.
@@ -539,6 +618,7 @@ pub struct AudioPlayer {
     out_rate: u32,
     level_bits: Arc<AtomicU32>,
     peak: PlaybackPeak,
+    lost: Arc<AtomicBool>,
 }
 
 impl AudioPlayer {
@@ -578,7 +658,9 @@ impl AudioPlayer {
             q.pop_front().unwrap_or(0.0)
         };
 
-        let err_fn = |err| eprintln!("Glide speaker stream error: {err}");
+        let lost = Arc::new(AtomicBool::new(false));
+        let gone = lost.clone();
+        let err_fn = move |_| gone.store(true, Ordering::Relaxed);
 
         let stream = match sample_format {
             SampleFormat::F32 => device
@@ -646,7 +728,13 @@ impl AudioPlayer {
             out_rate,
             level_bits,
             peak,
+            lost,
         })
+    }
+
+    /// The speaker has disappeared.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     /// For the microphone, so it can tell Glide's voice from a person's.
@@ -797,6 +885,37 @@ mod tests {
     }
 
     #[test]
+    fn someone_can_talk_over_glide_after_its_first_second() {
+        for (coupling, voice) in [(0.0, 0.06), (0.1, 0.06), (0.3, 0.15)] {
+            let mut gate = EchoGate::new();
+            // It took 3.4 to 5.4 seconds before the gate measured the echo.
+            hear_echo(&mut gate, 60, coupling, 5);
+            let opened = (60..120).find(|&i| {
+                let out = gate.process(block_at(voice + voice_level(i) * coupling), voice_level(i));
+                out.iter().any(|b| b.iter().any(|&v| v != 0))
+            });
+            assert!(opened.is_some_and(|i| i < 90), "coupling {coupling}: {opened:?}");
+        }
+    }
+
+    #[test]
+    fn a_voice_is_noticed_sooner_than_a_sentence_ends() {
+        let mut talking = Talking::default();
+        // Something put down on the table.
+        for i in 0..40 {
+            assert_eq!(talking.hear(i < 4), None);
+        }
+        let began = (1..20).find(|_| talking.hear(true) == Some(true)).unwrap();
+        assert!(began <= 8, "{began} blocks");
+        // Between two words.
+        for i in 0..60 {
+            assert_eq!(talking.hear(i % 20 >= 12), None);
+        }
+        let ended = (1..60).find(|_| talking.hear(false) == Some(false)).unwrap();
+        assert!(ended <= 20, "{ended} blocks");
+    }
+
+    #[test]
     fn the_microphone_is_untouched_when_glide_is_quiet() {
         let mut gate = EchoGate::new();
         for _ in 0..100 {
@@ -815,18 +934,26 @@ mod tests {
         let mut vad = SpeechVad::new(16000);
         let mut looks = 0;
         let mut ends = 0;
+        let mut pauses = 0;
         for i in 0..400 {
             // Two sentences of three seconds, each with a second of silence after it.
             let block = block_at(if i % 200 < 150 { 0.1 } else { 0.0 });
             match beside_live(&mut vad, &block) {
-                Some(MicEvent::PartialWav(_)) => looks += 1,
+                Some(MicEvent::PartialWav(_)) => {
+                    assert!(i % 200 < 150, "they talk ({i})");
+                    looks += 1;
+                }
+                Some(MicEvent::PausedWav(_)) => {
+                    assert!(i % 200 > 150, "they have paused ({i})");
+                    pauses += 1;
+                }
                 Some(MicEvent::LiveSentenceEnd) => ends += 1,
                 Some(_) => panic!("nothing else may come from here"),
                 None => {}
             }
         }
-        assert_eq!(ends, 2);
-        assert!(looks >= 4, "{looks}");
+        assert_eq!((ends, pauses), (2, 2));
+        assert!(looks >= 2, "{looks}");
     }
 
     #[test]

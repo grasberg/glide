@@ -2,14 +2,18 @@
 //! scope validator (`scoped_batch_ok`). Always validates the entire batch
 //! (1..=8 steps) before any desktop input is allowed to run.
 
-use crate::lang::t;
+use crate::lang::Said;
+use crate::said;
 use crate::commands::{
     is_chord_only, is_known_app, is_safe_app_name, is_valid_unrestricted_app_name, map_app_name_pub,
     normalize_shortcut,
 };
+use crate::open::web_address;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_STEPS: usize = 8;
+/// The longest that one step may wait, in seconds.
+pub const LONGEST_WAIT: i32 = 30;
 /// The longest label Glide draws on the screen.
 pub const MAX_LABEL: usize = 200;
 
@@ -43,29 +47,42 @@ pub struct Step {
     /// The words on the thing to click, so Glide can find it by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// When several things have the same words: what stands beside the one that is meant,
+    /// such as the name on its row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<String>,
+    /// The words on the thing to drag something to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_target: Option<String>,
 }
 
+/// Why a group of steps can't be used. An AI hears it in English and corrects it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationError {
-    InvalidStepCount(&'static str),
-    UnsupportedAction(&'static str),
-    UnsupportedApp(&'static str),
-    UnsupportedShortcut(&'static str),
-    InvalidPosition(&'static str),
-    InvalidField(&'static str),
+    InvalidStepCount(Said),
+    UnsupportedAction(Said),
+    UnsupportedApp(Said),
+    UnsupportedShortcut(Said),
+    InvalidPosition(Said),
+    InvalidField(Said),
+}
+
+impl ValidationError {
+    pub fn said(&self) -> &Said {
+        match self {
+            Self::InvalidStepCount(said)
+            | Self::UnsupportedAction(said)
+            | Self::UnsupportedApp(said)
+            | Self::UnsupportedShortcut(said)
+            | Self::InvalidPosition(said)
+            | Self::InvalidField(said) => said,
+        }
+    }
 }
 
 impl std::fmt::Display for ValidationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let msg = match self {
-            Self::InvalidStepCount(m)
-            | Self::UnsupportedAction(m)
-            | Self::UnsupportedApp(m)
-            | Self::UnsupportedShortcut(m)
-            | Self::InvalidPosition(m)
-            | Self::InvalidField(m) => m,
-        };
-        f.write_str(msg)
+        f.write_str(self.said().shown())
     }
 }
 
@@ -108,7 +125,7 @@ fn is_safe_int(v: f64) -> bool {
 }
 
 /// Validate an entire batch of 1..=8 steps before the first action executes.
-/// Canonicalizes `open` app names, `press` chords, and `switch_screen` indices in place.
+/// Canonicalizes `press` chords and `switch_screen` indices in place.
 pub fn validate_steps(steps: &mut [Step], require_effect: bool) -> Result<(), ValidationError> {
     validate_steps_with_options(steps, require_effect, false)
 }
@@ -123,40 +140,45 @@ pub fn validate_steps_with_options(
     allow_all: bool,
 ) -> Result<(), ValidationError> {
     if steps.is_empty() || steps.len() > MAX_STEPS {
-        return Err(ValidationError::InvalidStepCount(t("Expected 1–8 actions", "1 till 8 steg behövs")));
+        return Err(ValidationError::InvalidStepCount(said!("There must be 1 to 8 steps", "Det måste vara 1 till 8 steg")));
     }
 
     for s in steps.iter_mut() {
         if !is_valid_action(&s.action) {
-            return Err(ValidationError::UnsupportedAction(t("Unsupported action", "Steget stöds inte")));
+            return Err(ValidationError::UnsupportedAction(said!("There is no such action", "Steget finns inte")));
         }
 
         if matches!(s.action.as_str(), "open" | "type" | "press" | "label") {
             let Some(ref text) = s.text else {
-                return Err(ValidationError::InvalidField(t("Invalid text", "Texten är ogiltig")));
+                return Err(ValidationError::InvalidField(said!("`text` must have 1 to 5000 characters", "Texten måste ha 1 till 5000 tecken")));
             };
             let utf16_len = text.encode_utf16().count();
             if utf16_len == 0 || utf16_len > 5000 {
-                return Err(ValidationError::InvalidField(t("Invalid text", "Texten är ogiltig")));
+                return Err(ValidationError::InvalidField(said!("`text` must have 1 to 5000 characters", "Texten måste ha 1 till 5000 tecken")));
             }
             if s.action == "label" && (utf16_len > MAX_LABEL || text.trim().is_empty()) {
-                return Err(ValidationError::InvalidField(t("The label is too long", "Etiketten är för lång")));
+                return Err(ValidationError::InvalidField(said!("A label has 1 to {MAX_LABEL} characters", "En etikett har 1 till {MAX_LABEL} tecken")));
             }
             if s.action == "open" {
-                let name = map_app_name_pub(text);
-                let ok = is_known_app(&name)
-                    || is_safe_app_name(&name)
-                    || (allow_all && is_valid_unrestricted_app_name(&name));
+                // The name stays as it was given: a web address tells large letters
+                // from small ones, and people should see the name they said.
+                let ok = is_known_app(&map_app_name_pub(text))
+                    || is_safe_app_name(text)
+                    || web_address(text).is_some()
+                    || (allow_all && is_valid_unrestricted_app_name(text));
                 if !ok {
-                    return Err(ValidationError::UnsupportedApp(t("Unsupported app", "Programmet stöds inte")));
+                    return Err(ValidationError::UnsupportedApp(said!(
+                        "`open` takes the name of an app or a folder, or a web address with https:// in front. It opens no shells and no paths",
+                        "Glide öppnar program, mappar och webbadresser, men inte kommandotolkar och sökvägar"
+                    )));
                 }
-                s.text = Some(name);
+                s.text = Some(text.trim().to_string());
             } else if s.action == "press" {
                 let norm = normalize_shortcut(text);
                 let ok = is_chord_only(&norm);
                 s.text = Some(norm);
                 if !ok {
-                    return Err(ValidationError::UnsupportedShortcut(t("Unsupported shortcut", "Kortkommandot stöds inte")));
+                    return Err(ValidationError::UnsupportedShortcut(said!("Those aren’t keys that Glide can press. Use the likes of ctrl+s, alt+f4, enter or tab, one shortcut in each step", "Glide kan inte trycka på de tangenterna")));
                 }
             }
         }
@@ -164,7 +186,7 @@ pub fn validate_steps_with_options(
         if s.action == "switch_screen" {
             if let Some(scr) = s.screen {
                 if !(1..=8).contains(&scr) {
-                    return Err(ValidationError::InvalidField(t("Invalid screen", "Skärmen finns inte")));
+                    return Err(ValidationError::InvalidField(said!("There is no such screen", "Skärmen finns inte")));
                 }
             } else if let Some(ref txt) = s.text {
                 let clean = txt.trim().to_lowercase();
@@ -177,23 +199,28 @@ pub fn validate_steps_with_options(
                 } else if matches!(clean.as_str(), "next" | "other" | "") {
                     s.text = Some("next".to_string());
                 } else {
-                    return Err(ValidationError::InvalidField(t("Invalid screen", "Skärmen finns inte")));
+                    return Err(ValidationError::InvalidField(said!("There is no such screen", "Skärmen finns inte")));
                 }
             }
         }
 
         if s.action == "scroll" {
-            let ok = s.dy.is_some_and(|n| is_safe_int(n) && n.abs() <= 3000.0);
+            let to_some_words = s.target.as_deref().is_some_and(|words| !words.trim().is_empty());
+            let ok = s.dy.map_or(to_some_words, |n| is_safe_int(n) && n.abs() <= 3000.0);
             if !ok {
-                return Err(ValidationError::InvalidField(t("Invalid scroll amount", "Ogiltig bläddring")));
+                return Err(ValidationError::InvalidField(said!("`dy` must be a whole number from -3000 to 3000. To scroll to some words, use `scroll_to` with the words in `target`", "Glide kan inte bläddra så långt")));
             }
         }
 
         if s.action == "record" {
             let ok = s.seconds.is_some_and(|n| (1..=15).contains(&n));
             if !ok {
-                return Err(ValidationError::InvalidField(t("Record 1–15 seconds", "Spela in 1–15 sekunder")));
+                return Err(ValidationError::InvalidField(said!("Record 1–15 seconds", "Spela in 1–15 sekunder")));
             }
+        }
+
+        if s.action == "wait" && s.seconds.is_some_and(|n| !(1..=LONGEST_WAIT).contains(&n)) {
+            return Err(ValidationError::InvalidField(said!("`seconds` must be 1 to {LONGEST_WAIT}", "Vänta 1–{LONGEST_WAIT} sekunder")));
         }
 
         let x_present = s.x.is_some();
@@ -214,7 +241,7 @@ pub fn validate_steps_with_options(
                 n.is_finite() && (0.0..=1000.0).contains(&n)
             });
             if !x_ok || !y_ok {
-                return Err(ValidationError::InvalidPosition(t("Invalid position", "Ogiltig plats")));
+                return Err(ValidationError::InvalidPosition(said!("`x` and `y` must both be given, from 0 to 1000", "Platsen är utanför skärmen")));
             }
         }
 
@@ -222,7 +249,7 @@ pub fn validate_steps_with_options(
             let tx_ok = s.to_x.is_some_and(|n| n.is_finite() && (0.0..=1000.0).contains(&n));
             let ty_ok = s.to_y.is_some_and(|n| n.is_finite() && (0.0..=1000.0).contains(&n));
             if !tx_ok || !ty_ok {
-                return Err(ValidationError::InvalidPosition(t("Invalid destination", "Ogiltigt mål")));
+                return Err(ValidationError::InvalidPosition(said!("`to_x` and `to_y` must both be given, from 0 to 1000", "Målet är utanför skärmen")));
             }
         }
 
@@ -241,9 +268,9 @@ pub fn validate_steps_with_options(
             });
             if !w_ok || !h_ok || x_num + w_num > 1000.0 || y_num + h_num > 1000.0 {
                 if s.action == "copy_region" && (w_missing || h_missing) {
-                    return Err(ValidationError::InvalidPosition(t("Invalid region", "Ogiltigt område")));
+                    return Err(ValidationError::InvalidPosition(said!("`w` and `h` must be more than 0, and all of it on the screen", "Området är utanför skärmen")));
                 }
-                return Err(ValidationError::InvalidField(t("Invalid region", "Ogiltigt område")));
+                return Err(ValidationError::InvalidField(said!("`w` and `h` must be more than 0, and all of it on the screen", "Området är utanför skärmen")));
             }
         }
     }
@@ -255,9 +282,10 @@ pub fn validate_steps_with_options(
             }
             let ok = s.effect.as_deref().is_some_and(is_valid_effect);
             if !ok {
-                return Err(ValidationError::InvalidField(
-                    t("The model sent an invalid response.", "AI:n skickade ett ogiltigt svar."),
-                ));
+                return Err(ValidationError::InvalidField(said!(
+                    "`effect` must be none, pay, delete, run, send, move or agree",
+                    "AI:n skickade ett ogiltigt svar"
+                )));
             }
         }
     }
@@ -394,6 +422,55 @@ mod tests {
             ..Default::default()
         }];
         assert!(validate_steps(&mut drag_bad, true).is_err());
+    }
+
+    /// How far it is to some words, only Glide knows.
+    #[test]
+    fn a_scroll_needs_a_length_or_some_words() {
+        let ok = |dy: Option<f64>, target: Option<&str>| {
+            let step = Step { action: "scroll".into(), dy, target: target.map(Into::into), effect: Some("none".into()), ..Default::default() };
+            validate_steps(&mut [step], true).is_ok()
+        };
+        assert!(ok(Some(-600.0), None) && ok(None, Some("Örebro")) && ok(Some(300.0), Some("Örebro")));
+        assert!(!ok(None, None) && !ok(None, Some(" ")) && !ok(Some(9000.0), Some("Örebro")));
+    }
+
+    /// “Stoppa musiken” and “höj volymen”. An AI has many names for those keys.
+    #[test]
+    fn the_keys_for_sound_can_be_pressed() {
+        for (name, key) in [
+            ("Volume Up", "volumeup"), ("audio_volume_down", "volumedown"), ("VolumeMute", "mute"), ("play/pause", "playpause"),
+            ("MediaTrackNext", "nexttrack"), ("previous track", "prevtrack"), ("media_stop", "mediastop"),
+        ] {
+            let mut steps = [Step { action: "press".into(), text: Some(name.into()), effect: Some("none".into()), ..Default::default() }];
+            assert!(validate_steps(&mut steps, true).is_ok(), "{name}");
+            assert_eq!(steps[0].text.as_deref(), Some(key), "{name}");
+        }
+        // These are words on buttons, and which key is meant is a guess.
+        for word in ["next", "play", "stop", "volume"] {
+            let mut steps = [Step { action: "press".into(), text: Some(word.into()), effect: Some("none".into()), ..Default::default() }];
+            assert!(validate_steps(&mut steps, true).is_err(), "{word}");
+        }
+    }
+
+    #[test]
+    fn what_is_opened_keeps_its_name() {
+        let checked = |text: &str, allow_all: bool| {
+            let mut steps = [Step { action: "open".into(), text: Some(text.into()), ..Default::default() }];
+            validate_steps_with_options(&mut steps, false, allow_all).ok()?;
+            steps[0].text.clone()
+        };
+        for kept in ["Kalkylatorn", "https://youtu.be/dQw4w9WgXcQ", "linear.app", "docs.google.com/document/d/1AbC", "Visual Studio Code"] {
+            assert_eq!(checked(kept, false).as_deref(), Some(kept));
+        }
+        assert_eq!(checked(" Spotify ", false).as_deref(), Some("Spotify"));
+        assert!(checked("youtube.com/results?search_query=don't stop me now", false).is_some());
+        for (not, unless_allowed) in [("powershell", true), ("wt", true), (r"C:\x.exe", true), ("https://a:b@c.se", true), ("  ", false)] {
+            assert_eq!(checked(not, false), None, "{not}");
+            assert_eq!(checked(not, true).is_some(), unless_allowed, "{not}");
+        }
+        let wait = |seconds| validate_steps(&mut [Step { action: "wait".into(), seconds, ..Default::default() }], false).is_ok();
+        assert!(wait(None) && wait(Some(30)) && !wait(Some(31)) && !wait(Some(0)));
     }
 
     #[test]

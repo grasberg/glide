@@ -245,7 +245,7 @@ fn cost_regexes() -> &'static CostRegexes {
                 ("agree", Regex::new(&latin_pats[4]).unwrap()),
             ],
             terminals: Regex::new(
-                r"(?i)terminal|iterm|warp|ghostty|kitty|alacritty|wezterm|hyper|tabby|rio\b|^(?:cmd|powershell|pwsh|conhost|wsl|bash|putty|mintty|openconsole)(?:\.exe)?$|vscode|^code(?: - insiders)?(?:\.exe)?$|cursor|todesktop|windsurf|vscodium|zed|jetbrains|idea64|pycharm|webstorm",
+                r"(?i)terminal|iterm|warp|ghostty|kitty|alacritty|wezterm|hyper|tabby|rio\b|^(?:cmd|powershell|pwsh|conhost|wsl|bash|putty|mintty|openconsole)(?:\.exe)?$|vscode|^code(?: - insiders)?(?:\.exe)?$|cursor|todesktop|windsurf|vscodium|zed|^(?:trae|kiro|antigravity)(?:\.exe)?$|jetbrains|idea64|pycharm|webstorm",
             )
             .unwrap(),
             messengers: Regex::new(
@@ -256,11 +256,11 @@ fn cost_regexes() -> &'static CostRegexes {
                 .unwrap(),
             files: Regex::new(r"(?i)apple\.finder|^explorer(?:\.exe)?$").unwrap(),
             editing: Regex::new(
-                r"(?i)^(?:shift\+)?(?:tab|escape|left|right|up|down|home|end|pageup|pagedown|backspace|[a-z0-9,./=\[\]-])$",
+                r"(?i)^(?:(?:shift\+)?(?:tab|escape|left|right|up|down|home|end|pageup|pagedown|backspace|plus|f[1-9]|f1[0-2]|[a-z0-9,./=\[\]-]))$",
             )
             .unwrap(),
             commands: Regex::new(
-                r"(?i)^(?:primary|ctrl|alt|shift)(?:\+(?:primary|ctrl|alt|shift))?\+(?:tab|left|right|up|down|home|end|pageup|pagedown|[a-z0-9,./=\[\]-])$",
+                r"(?i)^(?:primary|ctrl|alt|shift)(?:\+(?:primary|ctrl|alt|shift))?\+(?:tab|left|right|up|down|home|end|pageup|pagedown|plus|f[1-9]|f1[0-2]|[a-z0-9,./=\[\]-])$",
             )
             .unwrap(),
             safe_key: Regex::new(
@@ -324,6 +324,49 @@ pub fn named_cost(name: &str) -> Option<&'static str> {
     None
 }
 
+/// Whether a click on something with this name surely only shows something else, so that it can be done before the AI
+/// has heard all of what someone says. `named_cost` finds what matters most. This leaves out everything else that ends,
+/// changes, starts or answers something, too: all of the words have to be harmless.
+pub fn only_shows(name: &str) -> bool {
+    const DOES_MORE: &[&str] = &[
+        "ok", "okej", "okay", "ja", "yes", "nej", "no", "stäng", "close", "avsluta", "quit", "exit", "end", "avbryt", "cancel", "stopp", "stoppa", "stop",
+        "starta", "start", "restart", "kör", "run", "logga", "log", "logout", "signout", "sign", "återställ", "reset", "restore", "rensa", "clear", "töm", "empty",
+        "uppdatera", "update", "uppgradera", "upgrade", "ladda", "download", "upload", "fortsätt", "continue", "klar", "klart", "done", "slutför", "finish", "färdig",
+        "bekräfta", "confirm", "acceptera", "accept", "neka", "deny", "avvisa", "reject", "decline", "spara", "save", "tillämpa", "apply", "verkställ",
+        "ring", "call", "svara", "answer", "spela", "play", "pausa", "pause", "record", "anslut", "connect", "koppla", "disconnect", "lägg", "add",
+        "följ", "follow", "unfollow", "gilla", "like", "rösta", "vote", "anmäl", "join", "gå", "lämna", "leave", "ångra", "undo", "gör", "redo", "klipp", "cut",
+        "klistra", "paste", "skriv", "print", "aktivera", "enable", "inaktivera", "disable", "av", "off", "på", "on", "lås", "lock", "blockera", "block",
+    ];
+    let lower = name.to_lowercase();
+    let mut words = lower.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).peekable();
+    words.peek().is_some() && named_cost(name).is_none() && words.all(|word| !DOES_MORE.contains(&word))
+}
+
+/// Whether an app is a terminal, or an editor where code is written.
+pub fn is_a_terminal(app_id: &str) -> bool {
+    cost_regexes().terminals.is_match(app_id)
+}
+
+/// Whether an app is an editor for code. What is written there may go to its own AI, and
+/// then Enter sends it.
+pub fn is_an_editor(app_id: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let editors = || Regex::new(r"(?i)^(?:code(?: - insiders)?|vscodium|cursor|windsurf|zed|trae|kiro|antigravity)(?:\.exe)?$").unwrap();
+    RE.get_or_init(editors).is_match(app_id)
+}
+
+/// Whether an app is one where Enter sends a message.
+pub fn is_a_chat(app_id: &str) -> bool {
+    cost_regexes().messengers.is_match(app_id)
+}
+
+/// Whether an app shows another PC, which has a clipboard of its own.
+pub fn is_another_pc(app_id: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let they = || Regex::new(r"(?i)^(?:mstsc|msrdc|vmconnect|vmware|vmware-view|vmplayer|virtualboxvm|anydesk|teamviewer|rustdesk|parsecd|wfica32|cdviewer|vncviewer|tvnviewer)(?:\.exe)?$").unwrap();
+    RE.get_or_init(they).is_match(app_id)
+}
+
 fn submits(effect: Option<&str>, app_id: Option<&str>) -> Option<&'static str> {
     let Some(id) = app_id else {
         return Some("unknown");
@@ -344,6 +387,9 @@ fn submits(effect: Option<&str>, app_id: Option<&str>) -> Option<&'static str> {
 
 fn key_cost(text: &str, effect: Option<&str>, app_id: Option<&str>) -> Option<&'static str> {
     let chord = text.to_ascii_lowercase();
+    if crate::commands::is_for_sound(&chord) {
+        return None;
+    }
     if chord == "enter" || chord == "space" {
         return submits(effect, app_id);
     }
@@ -382,8 +428,12 @@ fn key_cost(text: &str, effect: Option<&str>, app_id: Option<&str>) -> Option<&'
     let shift = parts.contains(&"shift");
     let alt = parts.contains(&"alt");
 
-    if key == "d" && primary && shift && app_id.is_some_and(|id| re.mail.is_match(id)) {
+    if app_id.is_some_and(|id| re.mail.is_match(id)) && ((key == "d" && primary && shift) || (key == "s" && alt && !primary)) {
         return Some("send");
+    }
+    // The same as Delete in File Explorer.
+    if key == "d" && primary && !shift && !alt && app_id.is_some_and(|id| re.files.is_match(id)) {
+        return Some("delete");
     }
     if key == "v" && primary && alt {
         return Some("move");
@@ -448,7 +498,8 @@ pub fn classify_cost(
     }
     if action == "type" {
         if let Some(t) = text {
-            if t.contains('\r') || t.contains('\n') {
+            // In a chat, new lines are written so that they send nothing.
+            if (t.contains('\r') || t.contains('\n')) && !app_id.is_some_and(is_a_chat) {
                 if let Some(kind) = submits(effect, app_id) {
                     add(kind);
                 }
@@ -483,7 +534,7 @@ pub fn needs_review(action: &str, text: Option<&str>) -> bool {
     }
     if action == "press" {
         let chord = text.unwrap_or("").trim();
-        return !cost_regexes().safe_key.is_match(chord);
+        return !crate::commands::is_for_sound(chord) && !cost_regexes().safe_key.is_match(chord);
     }
     matches!(action, "record" | "copy_region" | "type" | "drag")
 }
@@ -664,6 +715,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_what_surely_shows_something_else_is_clicked_early() {
+        for shows in ["Nästa", "Kunder", "Inställningar", "Arkiv", "Infoga", "Läs mer", "Visa allt", "Redigera", "Rapporter", "Sök", "Next", "Settings", "Help", "Inkorg (3)", "Översikt"] {
+            assert!(only_shows(shows), "{shows}");
+        }
+        for more in [
+            "Skicka", "Ta bort", "Betala", "Köp nu", "OK", "Ja", "Stäng", "Avsluta", "Logga ut", "Sign out", "Spara", "Spara som…", "Installera", "Uppdatera nu", "Starta om", "Fortsätt",
+            "Godkänn", "Återställ", "Ring Anna", "Gå med", "Lägg till", "Skriv ut", "Stäng av", "Rensa listan", "Dela", "Publicera", "Klar", "", "×", "…",
+        ] {
+            assert!(!only_shows(more), "{more}");
+        }
+    }
+
+    #[test]
+    fn an_editor_with_an_ai_of_its_own_is_known() {
+        for app in ["Code.exe", "code - insiders.exe", "VSCodium.exe", "Cursor.exe", "Windsurf.exe", "Zed.exe", "Kiro.exe", "Antigravity.exe"] {
+            assert!(is_an_editor(app) && is_a_terminal(app), "{app}");
+        }
+        for app in ["notepad.exe", "WINWORD.EXE", "codeblocks.exe", "CursorFX.exe", "WindowsTerminal.exe", "barcode.exe", ""] {
+            assert!(!is_an_editor(app), "{app}");
+        }
+    }
+
+    #[test]
     fn clean_name_filters_secrets() {
         assert_eq!(clean_name("  Save   now "), "Save now");
         assert_eq!(clean_name("Password"), "");
@@ -751,8 +825,14 @@ mod tests {
             "primary+f",
             "ctrl+tab",
             "ctrl+shift+tab",
+            "volumeup",
+            "playpause",
         ] {
             assert!(!needs_review("press", Some(k)), "expected safe key: {k}");
+        }
+        // They go to no app, so it doesn't matter which one is in front.
+        for app in [None, Some("powershell.exe"), Some("slack.exe")] {
+            assert_eq!(classify_cost("press", Some("none"), Some("mute"), true, None, app), None, "{app:?}");
         }
 
         // Reviewable actions

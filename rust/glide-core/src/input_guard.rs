@@ -1,6 +1,6 @@
 // Part 16: Input-guard click event encoder, chord-to-VK mapper, focus-area
 // geometry (keyArea), and hardware-accelerated streaming file hasher (SHA-256 / SHA-512).
-use crate::commands::normalize_shortcut;
+use crate::commands::{normalize_shortcut, FOR_SOUND};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use sha2::{Digest, Sha256, Sha512};
@@ -39,6 +39,9 @@ pub fn build_windows_click(
 // --- Shortcut chord -> Win32 VK codes (app/input-guard.js `windowsChord`) ---
 
 fn vk_of(key: &str) -> Option<i32> {
+    if let Some((_, code, ..)) = FOR_SOUND.iter().find(|(name, ..)| *name == key) {
+        return Some(*code);
+    }
     if key.len() == 1 {
         let b = key.as_bytes()[0];
         if b.is_ascii_lowercase() {
@@ -68,13 +71,14 @@ fn vk_of(key: &str) -> Option<i32> {
         "alt" => Some(18),
         "meta" => Some(91),
         "-" => Some(189),
-        "=" => Some(187),
+        "=" | "plus" => Some(187),
         "," => Some(188),
         "." => Some(190),
         "/" => Some(191),
         "[" => Some(219),
         "]" => Some(221),
-        _ => None,
+        // F1 to F12.
+        _ => key.strip_prefix('f')?.parse().ok().filter(|n| (1..=12).contains(n)).map(|n: i32| 111 + n),
     }
 }
 
@@ -144,3 +148,25 @@ pub fn hash_file(path: &str, algorithm: &str, encoding: &str) -> Result<String, 
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_that_may_be_pressed_has_a_code() {
+        let codes = |chord: &str| windows_chord_codes(chord);
+        assert_eq!(codes("ctrl+s"), Some(vec![17, 83]));
+        assert_eq!(codes("alt+f4"), Some(vec![18, 115]));
+        assert_eq!((codes("f1"), codes("F12")), (Some(vec![112]), Some(vec![123])));
+        assert_eq!(codes("ctrl++"), Some(vec![17, 187]), "zoom in");
+        assert_eq!(codes("Ctrl + +"), codes("ctrl+plus"));
+        assert_eq!(codes("win"), Some(vec![91]));
+        assert_eq!((codes("Volume Up"), codes("playpause")), (Some(vec![0xaf]), Some(vec![0xb3])));
+        for bad in ["f0", "f13", "f1+f2", "ctrl+", "ctrl", "", "a+b", "ctrl++s"] {
+            assert_eq!(codes(bad).filter(|_| crate::commands::is_chord_only(&normalize_shortcut(bad))), None, "{bad}");
+        }
+        for key in ["f5", "alt+f4", "shift+f10", "ctrl++", "win", "meta+s", "/", "="] {
+            assert!(crate::commands::is_chord_only(&normalize_shortcut(key)), "{key}");
+        }
+    }
+}

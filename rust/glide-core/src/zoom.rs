@@ -1,5 +1,6 @@
 // Part 15: Zoom coordinate boundary math, inline data-URL validation, detail
 // rectangle calculation, and Rust BGRA -> resized JPEG encoding for detail views.
+use crate::imgcodec::DecodedRgb;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use jpeg_encoder::{ColorType, Encoder};
@@ -105,6 +106,50 @@ pub fn encode_bgra_jpeg(
     crop_h: usize,
     quality: u8,
 ) -> Option<String> {
+    encode_rgb_jpeg(&scale_bgra(bgra, sw, sh, crop_x, crop_y, crop_w, crop_h)?, quality)
+}
+
+/// A picture as a JPEG data URL.
+pub fn encode_rgb_jpeg(picture: &DecodedRgb, quality: u8) -> Option<String> {
+    Some(format!("{JPEG_PREFIX}{}", jpeg_base64(picture, quality)?))
+}
+
+/// A picture as a JPEG in base64, the way Google takes it.
+pub fn jpeg_base64(picture: &DecodedRgb, quality: u8) -> Option<String> {
+    let mut jpeg = Vec::with_capacity(picture.width * picture.height / 4);
+    Encoder::new(&mut jpeg, quality)
+        .encode(&picture.rgb, picture.width as u16, picture.height as u16, ColorType::Rgb)
+        .ok()?;
+    Some(STANDARD.encode(&jpeg))
+}
+
+/// Part of a screen, at most 1920 pixels wide or high. Google doesn't use more than that well:
+/// in a test in December 2026, an AI pointed no better in a picture of 2560 pixels.
+pub fn scale_bgra(
+    bgra: &[u8],
+    sw: usize,
+    sh: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+) -> Option<DecodedRgb> {
+    let scale = (1920.0 / crop_w.max(crop_h).max(1) as f64).min(1.0);
+    scale_bgra_by(bgra, sw, sh, crop_x, crop_y, crop_w, crop_h, scale)
+}
+
+/// Part of a screen, made smaller or larger.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_bgra_by(
+    bgra: &[u8],
+    sw: usize,
+    sh: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    scale: f64,
+) -> Option<DecodedRgb> {
     if sw == 0
         || sh == 0
         || crop_w == 0
@@ -115,8 +160,6 @@ pub fn encode_bgra_jpeg(
     {
         return None;
     }
-    let max_dim = crop_w.max(crop_h) as f64;
-    let scale = (1440.0 / max_dim).min(1.0);
     let dw = ((crop_w as f64) * scale).round().max(1.0) as usize;
     let dh = ((crop_h as f64) * scale).round().max(1.0) as usize;
 
@@ -185,13 +228,25 @@ pub fn encode_bgra_jpeg(
         }
     }
 
-    let mut jpeg = Vec::with_capacity(dw * dh / 4);
-    Encoder::new(&mut jpeg, quality)
-        .encode(&rgb, dw as u16, dh as u16, ColorType::Rgb)
-        .ok()?;
-    let mut out = String::with_capacity(JPEG_PREFIX.len() + jpeg.len().div_ceil(3) * 4);
-    out.push_str(JPEG_PREFIX);
-    STANDARD.encode_string(&jpeg, &mut out);
-    Some(out)
+    Some(DecodedRgb { width: dw, height: dh, rgb })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_of_the_screen_can_be_enlarged() {
+        // A white pixel at 5, 3 on a black screen.
+        let (w, h) = (16, 8);
+        let mut bgra = vec![0u8; w * h * 4];
+        bgra[(3 * w + 5) * 4..(3 * w + 5) * 4 + 4].fill(255);
+        let big = scale_bgra_by(&bgra, w, h, 4, 2, 4, 4, 3.0).unwrap();
+        assert_eq!((big.width, big.height), (12, 12));
+        let at = |x: usize, y: usize| big.rgb[(y * 12 + x) * 3];
+        assert_eq!(at(4, 4), 255, "the middle of the same pixel");
+        assert_eq!((at(0, 0), at(11, 11)), (0, 0));
+        assert!(scale_bgra_by(&bgra, w, h, 13, 2, 4, 4, 3.0).is_none(), "outside the screen");
+        assert!(jpeg_base64(&big, 80).is_some_and(|jpeg| jpeg.starts_with("/9j/")));
+    }
+}

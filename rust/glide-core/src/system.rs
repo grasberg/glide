@@ -4,26 +4,24 @@
 // - Direct Win32 input (click, double_click, right_click, move, scroll, type, chord)
 // - Foreground window, process name, input takeover polling
 // - Window capture exclusion (WDA_EXCLUDEFROMCAPTURE)
-// - Windows app & folder launcher (fixed paths + Store apps, no PATH search)
 // - Windows Run-at-login registry toggle
 #![cfg(windows)]
 
 use crate::lang::t;
-use crate::tf;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use jpeg_encoder::{ColorType, Encoder};
 use serde::{Deserialize, Serialize};
 use std::mem::{size_of, zeroed};
-use std::path::PathBuf;
-use std::process::Command;
 use std::ptr;
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_CLOAKED, DWM_CLOAKED_SHELL,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
@@ -35,37 +33,40 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
-use windows_sys::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
+use windows_sys::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, InitializeSecurityDescriptor, SetSecurityDescriptorDacl,
+    TokenIntegrityLevel, ACL, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS};
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    mouse_event, GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
-    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_WHEEL,
+    mouse_event, GetAsyncKeyState, GetKeyboardLayout, MapVirtualKeyW, SendInput, VkKeyScanExW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_WHEEL,
     MOUSEINPUT,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, ClipCursor, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetAncestor, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SendMessageTimeoutW,
-    SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW, ShowWindow,
-    WindowFromPoint, GA_ROOT, GUITHREADINFO,
-    GWL_EXSTYLE, GWL_STYLE, SMTO_ABORTIFHUNG, SW_RESTORE,
-    SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    AllowSetForegroundWindow, BringWindowToTop, ClipCursor, EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetAncestor, GetGUIThreadInfo, GetSystemMetrics, GetWindow, SM_SWAPBUTTON, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SendMessageTimeoutW,
+    SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    WindowFromPoint, GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_TOPMOST, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, ASFW_ANY, WDA_EXCLUDEFROMCAPTURE, WM_NULL, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -95,9 +96,31 @@ pub struct WindowInfo {
     pub hwnd: u64,
     pub pid: u32,
     pub exe_name: String,
+    /// The whole path of its program file.
+    pub path: String,
     pub title: String,
     pub minimized: bool,
     pub monitor_index: usize,
+    /// It has a title bar or edges to drag, or covers the whole screen. A splash
+    /// screen doesn't.
+    pub framed: bool,
+    /// It stays in front of the ordinary ones, whichever is used. Windows lists those first.
+    pub on_top: bool,
+}
+
+impl WindowInfo {
+    /// The id of the app it belongs to, when Windows knows.
+    pub fn app_id(&self) -> Option<String> {
+        crate::shell::window_app_id(self.hwnd)
+            .or_else(|| crate::shell::process_app_id(self.pid))
+            // Windows shows some apps from the Store inside a program of its own.
+            .or_else(|| crate::shell::process_app_id(process_inside(self.hwnd)?))
+    }
+
+    /// Maybe only a splash screen that goes away.
+    pub fn looks_unfinished(&self) -> bool {
+        !self.framed && !self.minimized
+    }
 }
 
 pub fn set_dpi_aware() {
@@ -240,6 +263,16 @@ pub fn monitor_scale(mon: MonitorRect) -> f32 {
         }
     }
     (x as f32 / 96.0).clamp(1.0, 4.0)
+}
+
+/// The screen that a place is on.
+pub fn monitor_at(x: i32, y: i32) -> Option<MonitorRect> {
+    enum_monitors().into_iter().find(|m| (m.x..m.x + m.width).contains(&x) && (m.y..m.y + m.height).contains(&y))
+}
+
+/// Windows' own desktop, with its icons. It covers all of the screens.
+pub fn is_desktop(hwnd: u64) -> bool {
+    hwnd != 0 && matches!(window_class(hwnd as usize as HWND).as_str(), "Progman" | "WorkerW")
 }
 
 pub fn monitor_for_window(hwnd: u64) -> Option<MonitorRect> {
@@ -412,12 +445,46 @@ pub fn capture_monitor_jpeg(mon: MonitorRect, quality: u8) -> Result<String, &'s
     .ok_or(t("JPEG encoding failed.", "Skärmbilden kunde inte sparas."))
 }
 
-pub fn capture_monitor_jpeg_raw_b64(mon: MonitorRect, quality: u8) -> Result<String, &'static str> {
-    let url = capture_monitor_jpeg(mon, quality)?;
-    Ok(url
-        .strip_prefix("data:image/jpeg;base64,")
-        .unwrap_or(&url)
-        .to_string())
+/// The screen as an AI gets to see it.
+pub fn see_monitor(mon: MonitorRect) -> Result<crate::look::Seen, &'static str> {
+    let bgra = capture_rect_bgra(mon.x, mon.y, mon.width, mon.height)?;
+    let (w, h) = (mon.width as usize, mon.height as usize);
+    crate::zoom::scale_bgra(&bgra, w, h, 0, 0, w, h)
+        .map(|picture| crate::look::Seen { screen: mon.index, windows: Default::default(), picture })
+        .ok_or(t("Screen capture failed.", "Skärmbilden misslyckades."))
+}
+
+/// Part of the screen, enlarged so that an AI can see what is small.
+pub fn look_closer(mon: MonitorRect, area: crate::look::Area) -> Option<crate::imgcodec::DecodedRgb> {
+    let bgra = capture_rect_bgra(mon.x, mon.y, mon.width, mon.height).ok()?;
+    let (w, h) = (mon.width as usize, mon.height as usize);
+    let part = |start: f64, whole: usize| (start * whole as f64 / 1000.0).round() as usize;
+    let (cw, ch) = (part(area.size, w), part(area.size, h));
+    let (x, y) = (part(area.x, w).min(w - cw), part(area.y, h).min(h - ch));
+    crate::zoom::scale_bgra_by(&bgra, w, h, x, y, cw, ch, 1280.0 / cw.max(ch).max(1) as f64)
+}
+
+/// A quick look, only to notice changes.
+pub fn glance_at(mon: MonitorRect) -> Option<crate::look::Glance> {
+    let bgra = capture_rect_bgra(mon.x, mon.y, mon.width, mon.height).ok()?;
+    crate::look::Glance::of(&bgra, mon.width as usize, mon.height as usize)
+}
+
+/// What is right at a place, about as large as a button.
+pub fn patch_at(x: i32, y: i32) -> Option<crate::look::Patch> {
+    capture_rect_bgra(x - 48, y - 16, 96, 32).ok().map(crate::look::Patch)
+}
+
+/// The screen from the top to the bottom, in a narrow part around a place.
+pub fn strip_at(mon: MonitorRect, x: i32) -> Option<crate::look::Strip> {
+    let wide = (crate::look::Strip::WIDTH as i32).min(mon.width);
+    let left = (x - wide / 2).clamp(mon.x, mon.x + mon.width - wide);
+    capture_rect_bgra(left, mon.y, wide, mon.height).ok().map(|bgra| crate::look::Strip::of(&bgra, wide as usize))
+}
+
+/// How many times something new has come into the clipboard. It says nothing about what that is.
+pub fn times_copied() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 /// Copy a screen region (in 0..1000 coordinates of `mon`) to the Windows clipboard as CF_DIB.
@@ -498,6 +565,8 @@ pub fn copy_region_to_clipboard(
 // --- Direct Win32 input & takeover polling ---
 
 struct PollState {
+    /// When the person last pressed something, as far as anyone has looked.
+    pressed: Option<std::time::Instant>,
     latched_hangul: bool,
     latched_media: bool,
     mouse_down: u8,
@@ -509,6 +578,7 @@ struct PollState {
 impl PollState {
     const fn new() -> Self {
         Self {
+            pressed: None,
             latched_hangul: false,
             latched_media: false,
             mouse_down: 0,
@@ -548,6 +618,7 @@ impl PollState {
         if let Some(b) = bit {
             if (state & 1) != 0 || (state < 0 && (self.mouse_down & b) == 0) {
                 self.click_count += 1;
+                self.pressed = Some(std::time::Instant::now());
             }
             if state < 0 {
                 self.mouse_down |= b;
@@ -556,6 +627,36 @@ impl PollState {
             }
         }
         state
+    }
+}
+
+impl PollState {
+    /// The keys that write something and are down now, as one bit each.
+    fn keys_now(&mut self) -> [u64; 4] {
+        let mut now = [0u64; 4];
+        for vk in keys_that_write() {
+            if self.held(vk) < 0 {
+                now[(vk as usize) >> 6] |= 1u64 << ((vk as usize) & 63);
+            }
+        }
+        now
+    }
+
+    /// Count those that weren't down the last time.
+    fn count_strokes(&mut self, now: [u64; 4]) {
+        let new: u32 = now.iter().zip(self.keys_down).map(|(now, before)| (now & !before).count_ones()).sum();
+        if new > 0 {
+            self.stroke_count += u64::from(new);
+            self.pressed = Some(std::time::Instant::now());
+        }
+        self.keys_down = now;
+    }
+
+    /// Those that are down now are for Glide, so take them back if they were counted.
+    fn take_back(&mut self, now: [u64; 4]) {
+        let counted: u32 = now.iter().zip(self.keys_down).map(|(now, before)| (now & before).count_ones()).sum();
+        self.stroke_count = self.stroke_count.saturating_sub(u64::from(counted));
+        (self.keys_down, self.pressed) = (now, None);
     }
 }
 
@@ -582,50 +683,123 @@ pub fn clicks_count() -> u64 {
 pub fn strokes_count() -> u64 {
     POLL.lock()
         .map(|mut s| {
-            let mut now = [0u64; 4];
-            for vk in 8..223 {
-                if (0xc3..=0xda).contains(&vk) {
-                    continue;
-                }
-                if s.held(vk) < 0 {
-                    let idx = (vk as usize) >> 6;
-                    let bit = 1u64 << ((vk as usize) & 63);
-                    now[idx] |= bit;
-                    let is_mod = matches!(
-                        vk,
-                        16 | 17 | 18 | 91 | 92 | 0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 | 0xa5
-                    );
-                    if (s.keys_down[idx] & bit) == 0 && !is_mod {
-                        s.stroke_count += 1;
-                    }
-                }
-            }
-            s.keys_down = now;
+            let now = s.keys_now();
+            s.count_strokes(now);
             s.stroke_count
         })
         .unwrap_or(0)
 }
 
 pub fn is_user_typing() -> bool {
-    POLL.lock()
-        .map(|mut s| {
-            for vk in 8..223 {
-                if (0xc3..=0xda).contains(&vk) {
-                    continue;
-                }
-                if s.held(vk) < 0 {
-                    return true;
-                }
-            }
-            false
-        })
-        .unwrap_or(false)
+    POLL.lock().is_ok_and(|mut s| keys_that_write().any(|vk| s.held(vk) < 0))
+}
+
+/// The keys that do something in an app when someone presses them. Ctrl, Shift, Alt
+/// and Windows do nothing by themselves, and may be the beginning of Glide's own
+/// shortcut. The keys for sound are for Windows.
+fn keys_that_write() -> impl Iterator<Item = i32> {
+    (8..223).filter(|vk| !matches!(vk, 0xc3..=0xda | 16..=18 | 91 | 92 | 0xa0..=0xa5 | 0xad..=0xb7))
+}
+
+/// Notice what the person presses, also between the times that someone needs to
+/// know. Call it often while Glide works. What they press in Glide is meant for it.
+pub fn notice_presses() {
+    clicks_count();
+    strokes_count();
+    if active_window_pid() == std::process::id() {
+        forget_presses();
+    }
+}
+
+/// The person has just pressed Glide's own shortcut. That is no sign that they work
+/// somewhere else.
+pub fn pressed_for_glide() {
+    if let Ok(mut s) = POLL.lock() {
+        let now = s.keys_now();
+        s.take_back(now);
+    }
+}
+
+fn forget_presses() {
+    if let Ok(mut s) = POLL.lock() {
+        s.pressed = None;
+    }
+}
+
+/// Whether the person pressed something a moment ago.
+pub fn just_pressed() -> bool {
+    let at = POLL.lock().ok().and_then(|s| s.pressed);
+    at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
 }
 
 pub fn is_user_pressing() -> bool {
     POLL.lock()
         .map(|mut s| [1, 2, 4].iter().any(|&b| s.held(b) < 0))
         .unwrap_or(false)
+}
+
+/// Whether the person holds down a key or a mouse button that would change what
+/// Glide's own input means.
+pub fn holds_something() -> bool {
+    const SHIFT_CTRL_ALT_WIN_ENTER_SPACE_AND_MOUSE: [i32; 10] = [16, 17, 18, 91, 92, 13, 32, 1, 2, 4];
+    SHIFT_CTRL_ALT_WIN_ENTER_SPACE_AND_MOUSE.iter().any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+}
+
+/// Wait until the person has let go of Ctrl, Shift, Alt, Windows, what they may have
+/// answered Glide with, and the mouse buttons: a click with Ctrl held is another kind
+/// of click. Blocks.
+pub fn wait_for_free_keys(patience: std::time::Duration, stop: &dyn Fn() -> bool) {
+    let began = std::time::Instant::now();
+    while holds_something() && began.elapsed() < patience && !stop() {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+/// Notices when the person uses the mouse or the keyboard, while Glide uses them too.
+pub struct Hands {
+    clicks: u64,
+    strokes: u64,
+    pointer: Option<(i32, i32)>,
+}
+
+/// What the person has done themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Used {
+    Nothing,
+    /// Only moved the mouse.
+    Moved,
+    /// Clicked or pressed a key.
+    Pressed,
+}
+
+impl Hands {
+    /// A hand that rests on a mouse moves it a little.
+    const RESTS: i32 = 8;
+
+    pub fn watch() -> Self {
+        begin_input();
+        Self { clicks: clicks_count(), strokes: strokes_count(), pointer: cursor_pixels().ok() }
+    }
+
+    /// All of it up to now was Glide itself, or has been dealt with.
+    pub fn forget(&mut self) {
+        *self = Self { clicks: clicks_count(), strokes: strokes_count(), pointer: cursor_pixels().ok() };
+        forget_presses();
+    }
+
+    /// What has happened since then. A movement is only told once.
+    pub fn used(&mut self) -> Used {
+        if clicks_count() > self.clicks || strokes_count() > self.strokes || is_user_typing() {
+            return Used::Pressed;
+        }
+        let now = cursor_pixels().ok();
+        let far = |(a, b): ((i32, i32), (i32, i32))| (a.0 - b.0).abs().max((a.1 - b.1).abs()) > Self::RESTS;
+        if self.pointer.zip(now).is_some_and(far) {
+            self.pointer = now;
+            return Used::Moved;
+        }
+        Used::Nothing
+    }
 }
 
 pub fn active_window() -> u64 {
@@ -664,6 +838,116 @@ pub fn escape_pressed() -> bool {
         })
 }
 
+/// Whether a window is there to be seen. The Start menu and some closed apps keep
+/// theirs, and Windows only stops showing it.
+pub fn is_shown(hwnd: u64) -> bool {
+    let hwnd = hwnd as usize as HWND;
+    unsafe { IsWindowVisible(hwnd) != 0 && hidden_by_windows(hwnd) == 0 }
+}
+
+/// Take one of Glide's own windows away, or bring it back without giving it the
+/// keyboard. Call it from the window's own thread.
+///
+/// It's cloaked: nobody sees it and clicks go through it, but for Windows it's still
+/// there. A window that is really hidden is never asked to draw itself, so Glide's
+/// would hear of nothing, and eframe 0.31 would go round and round waiting for it.
+pub fn conceal(hwnd: u64, on: bool) {
+    let hwnd = hwnd as usize as HWND;
+    let cloak = || {
+        let on = BOOL::from(on);
+        unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK as u32, &on as *const BOOL as *const _, size_of::<BOOL>() as u32) };
+    };
+    if on {
+        cloak();
+    }
+    unsafe {
+        // The taskbar and Alt+Tab only look at what kind of window it is when it
+        // comes up, so it's hidden for a moment. The keyboard then goes to the window
+        // that had it before, as when any window closes.
+        ShowWindow(hwnd, SW_HIDE);
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let aside = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let style = if on { style & !WS_EX_APPWINDOW | aside } else { style & !aside | WS_EX_APPWINDOW };
+        SetWindowLongW(hwnd, GWL_EXSTYLE, style as i32);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    if !on {
+        cloak();
+    }
+}
+
+/// Windows lets the program that had the last input choose the window in front.
+/// A mouse event that does nothing counts, and nobody notices it.
+unsafe fn may_choose_front() {
+    let nothing = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: zeroed() } };
+    SendInput(1, &nothing, size_of::<INPUT>() as i32);
+}
+
+/// Let whatever is started now come to the front.
+pub fn pass_on_front() {
+    unsafe {
+        may_choose_front();
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+/// Wait until a window has handled what it was sent, but not for an app that hangs.
+unsafe fn answers(hwnd: HWND) -> bool {
+    let mut answer = 0;
+    SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 250, &mut answer) != 0
+}
+
+/// Whether this is the only Glide that runs. Two of them would fight over the shortcut, the
+/// microphone and the settings. When there is one already, it's asked to come up instead.
+pub fn is_the_only_one(name: &str) -> bool {
+    let (runs, comes_up) = (to_wide(&format!("Local\\{name} runs")), to_wide(&format!("Local\\{name} comes up")));
+    unsafe {
+        // Kept for as long as this one runs. One that runs as administrator lets nobody else
+        // touch it.
+        CreateMutexW(ptr::null(), 0, runs.as_ptr());
+        if !matches!(GetLastError(), ERROR_ALREADY_EXISTS | ERROR_ACCESS_DENIED) {
+            return true;
+        }
+        AllowSetForegroundWindow(ASFW_ANY);
+        // It may only just have started itself.
+        for _ in 0..30 {
+            let event = OpenEventW(EVENT_MODIFY_STATE, 0, comes_up.as_ptr());
+            if !event.is_null() {
+                SetEvent(event);
+                CloseHandle(event);
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    // It doesn't answer, so it's no help to anyone.
+    true
+}
+
+/// Make something that those in `list` may use, or anyone when it's null.
+unsafe fn with_access<T>(list: *const ACL, make: impl FnOnce(*const SECURITY_ATTRIBUTES) -> T) -> T {
+    /// The only one there is.
+    const REVISION: u32 = 1;
+    let mut access: SECURITY_DESCRIPTOR = zeroed();
+    let access = (&raw mut access).cast();
+    InitializeSecurityDescriptor(access, REVISION);
+    SetSecurityDescriptorDacl(access, 1, list, 0);
+    make(&SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: access, bInheritHandle: 0 })
+}
+
+/// Call `come_up` each time someone starts Glide although this one runs. They may do that also
+/// when this one runs as administrator, so anyone may ask for it.
+pub fn when_started_again(name: &str, come_up: impl Fn() + Send + 'static) {
+    let comes_up = to_wide(&format!("Local\\{name} comes up"));
+    std::thread::spawn(move || unsafe {
+        let event = with_access(ptr::null(), |access| CreateEventW(access, 0, 0, comes_up.as_ptr()));
+        while !event.is_null() && WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 {
+            come_up();
+        }
+    });
+}
+
+/// Try once to put a window in front.
 pub fn focus_window(hwnd: u64) -> bool {
     if hwnd == 0 {
         return false;
@@ -674,13 +958,23 @@ pub fn focus_window(hwnd: u64) -> bool {
             return false;
         }
         if IsIconic(h) != 0 {
-            ShowWindow(h, SW_RESTORE);
+            // Doesn't wait for an app that hangs.
+            ShowWindowAsync(h, SW_RESTORE);
         }
-        if SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
+        if GetForegroundWindow() == h {
             return true;
         }
-        // Bypass Windows foreground lock cleanly by briefly attaching thread input to the active window.
+        may_choose_front();
+        // The window comes forward a moment later, when its app gets to it.
+        if SetForegroundWindow(h) != 0 && answers(h) && GetForegroundWindow() == h {
+            return true;
+        }
+        // Windows said no. Sharing input with the window in front for a moment gets
+        // past that, but an app that hangs would take Glide with it.
         let fg = GetForegroundWindow();
+        if fg == h || !answers(h) || (!fg.is_null() && !answers(fg)) {
+            return fg == h;
+        }
         let fg_tid = if !fg.is_null() {
             GetWindowThreadProcessId(fg, ptr::null_mut())
         } else {
@@ -701,11 +995,118 @@ pub fn focus_window(hwnd: u64) -> bool {
         if attached_fg {
             AttachThreadInput(cur_tid, fg_tid, 0);
         }
-        GetForegroundWindow() == h
+        answers(h) && GetForegroundWindow() == h
     }
 }
 
-fn process_exe_name(pid: u32) -> Option<String> {
+/// Put a window in front and make sure that it stays there. An app that has just
+/// started may take a moment, and a dialog of its own may come first. Blocks.
+pub fn bring_forward(hwnd: u64, stop: &dyn Fn() -> bool) -> bool {
+    let began = std::time::Instant::now();
+    let mut since: Option<std::time::Instant> = None;
+    while began.elapsed() < std::time::Duration::from_millis(1500) && !stop() {
+        if in_front(hwnd) {
+            if since.get_or_insert_with(std::time::Instant::now).elapsed().as_millis() >= 120 {
+                return true;
+            }
+        } else {
+            since = None;
+            focus_window(hwnd);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    in_front(hwnd)
+}
+
+/// Whether Windows shows its own question about permission, on a screen of its own
+/// that no app may look at.
+pub fn is_asking_permission() -> bool {
+    unsafe {
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desktop.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        CloseDesktop(desktop);
+    }
+    false
+}
+
+/// Wait until the window in front can take keys: its app answers, and something in
+/// it has the keyboard. Some apps never say, so this gives up. Blocks.
+pub fn wait_for_keys(patience: std::time::Duration, stop: &dyn Fn() -> bool) {
+    let ready = || unsafe {
+        let front = GetForegroundWindow();
+        let thread = GetWindowThreadProcessId(front, ptr::null_mut());
+        let mut info: GUITHREADINFO = zeroed();
+        info.cbSize = size_of::<GUITHREADINFO>() as u32;
+        thread != 0 && GetGUIThreadInfo(thread, &mut info) != 0 && !info.hwndFocus.is_null() && answers(front)
+    };
+    let began = std::time::Instant::now();
+    while !ready() && began.elapsed() < patience && !stop() {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
+/// The window, or a dialog that belongs to it, is in front.
+pub fn in_front(hwnd: u64) -> bool {
+    let mut front = unsafe { GetForegroundWindow() };
+    for _ in 0..4 {
+        if front.is_null() {
+            return false;
+        }
+        if front as usize as u64 == hwnd {
+            return true;
+        }
+        front = unsafe { GetWindow(front, GW_OWNER) };
+    }
+    false
+}
+
+/// Whether a good part of a window is on a screen, also when most of it is on another one.
+pub fn lies_on(window: u64, screen: usize) -> bool {
+    let mut r: RECT = unsafe { zeroed() };
+    let read = unsafe { GetWindowRect(window as usize as HWND, &mut r) } != 0;
+    let size = |w: i32, h: i32| i64::from(w.max(0)) * i64::from(h.max(0));
+    let Some(m) = enum_monitors().get(screen).copied().filter(|_| read) else { return false };
+    let there = size(r.right.min(m.x + m.width) - r.left.max(m.x), r.bottom.min(m.y + m.height) - r.top.max(m.y));
+    there * 4 >= size(r.right - r.left, r.bottom - r.top).max(1)
+}
+
+/// Whether some of Windows' own desktop can be seen on a screen.
+pub fn shows_desktop(screen: usize) -> bool {
+    /// So many places are looked at across, and down.
+    const MANY: i32 = 12;
+    let Some(m) = enum_monitors().get(screen).copied() else { return false };
+    (0..MANY * MANY).any(|i| {
+        let x = m.work_x + m.work_width * (2 * (i % MANY) + 1) / (2 * MANY);
+        let y = m.work_y + m.work_height * (2 * (i / MANY) + 1) / (2 * MANY);
+        is_desktop(window_at(x, y))
+    })
+}
+
+/// The window that a dialog or the like belongs to in the end. Alt+Tab shows them as one.
+pub fn root_owner(window: u64) -> u64 {
+    match unsafe { GetAncestor(window as usize as HWND, GA_ROOTOWNER) } as usize as u64 {
+        0 => window,
+        root => root,
+    }
+}
+
+/// Which program a window belongs to. The Start menu and the search count as one,
+/// since they take over from each other. Empty when nobody can tell.
+pub fn program_of(window: u64) -> String {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window as usize as HWND, &mut pid) };
+    let path = process_path(pid).unwrap_or_default().to_lowercase();
+    let of_windows = ["searchhost.exe", "searchapp.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe"];
+    match of_windows.contains(&path.rsplit('\\').next().unwrap_or("")) {
+        true => "windows".into(),
+        false => path,
+    }
+}
+
+/// The whole path of a process's program file.
+fn process_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
@@ -718,13 +1119,38 @@ fn process_exe_name(pid: u32) -> Option<String> {
         let mut sz = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(proc_h, 0, buf.as_mut_ptr(), &mut sz);
         CloseHandle(proc_h);
-        if ok == 0 || sz == 0 {
-            return None;
-        }
-        let full = String::from_utf16_lossy(&buf[..sz as usize]);
-        let id = full.rsplit('\\').next()?.to_string();
-        (!id.is_empty()).then_some(id)
+        (ok != 0 && sz > 0).then(|| String::from_utf16_lossy(&buf[..sz as usize]))
     }
+}
+
+/// The process of an app that is shown inside another program's window.
+fn process_inside(hwnd: u64) -> Option<u32> {
+    unsafe extern "system" fn other_process(child: HWND, found: LPARAM) -> BOOL {
+        let (outside, inside) = &mut *(found as *mut (u32, u32));
+        GetWindowThreadProcessId(child, inside);
+        i32::from(*inside == *outside)
+    }
+    let hwnd = hwnd as usize as HWND;
+    if window_class(hwnd) != "ApplicationFrameWindow" {
+        return None;
+    }
+    let mut found = (0u32, 0u32);
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut found.0);
+        found.1 = found.0;
+        EnumChildWindows(hwnd, Some(other_process), &mut found as *mut (u32, u32) as LPARAM);
+    }
+    (found.1 != found.0).then_some(found.1)
+}
+
+/// Windows keeps the windows of some closed apps and of other virtual desktops,
+/// without showing them. Then this isn't 0.
+fn hidden_by_windows(hwnd: HWND) -> u32 {
+    let mut hidden = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut hidden as *mut u32 as *mut _, size_of::<u32>() as u32);
+    }
+    hidden
 }
 
 fn window_title(hwnd: HWND) -> String {
@@ -751,10 +1177,28 @@ fn window_class(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
-/// Enumerate top-level visible application windows (excluding Glide itself, taskbar, and tool overlays).
+/// The windows of apps that someone can see, the one in front first. Not Glide's
+/// own, the taskbar or small tool windows.
 pub fn list_windows(exclude_pid: u32) -> Vec<WindowInfo> {
+    windows_of_apps(exclude_pid, 0)
+}
+
+/// The same on the person's other virtual desktops. Windows goes there when one of
+/// them is brought forward.
+pub fn list_windows_elsewhere(exclude_pid: u32) -> Vec<WindowInfo> {
+    let hidden = windows_of_apps(exclude_pid, DWM_CLOAKED_SHELL);
+    if hidden.is_empty() {
+        return hidden;
+    }
+    // It hides apps that are only resting in the same way.
+    let elsewhere = crate::shell::on_another_desktop(hidden.iter().map(|w| w.hwnd).collect());
+    hidden.into_iter().filter(|w| elsewhere.contains(&w.hwnd)).collect()
+}
+
+fn windows_of_apps(exclude_pid: u32, hidden: u32) -> Vec<WindowInfo> {
     struct Ctx {
         exclude_pid: u32,
+        hidden: u32,
         mons: Vec<(usize, RECT)>,
         out: Vec<WindowInfo>,
     }
@@ -781,7 +1225,7 @@ pub fn list_windows(exclude_pid: u32) -> Vec<WindowInfo> {
             return 1;
         }
         let title = window_title(hwnd);
-        if title.is_empty() {
+        if title.is_empty() || hidden_by_windows(hwnd) != ctx.hidden {
             return 1;
         }
         let minimized = IsIconic(hwnd) != 0;
@@ -797,13 +1241,17 @@ pub fn list_windows(exclude_pid: u32) -> Vec<WindowInfo> {
         {
             return 1;
         }
-        let exe_name = process_exe_name(pid).unwrap_or_default();
+        let path = process_path(pid).unwrap_or_default();
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
         let mut monitor_index = 0usize;
+        let mut covers = false;
         if !hmon.is_null() {
             let mut mi: MONITORINFO = zeroed();
             mi.cbSize = size_of::<MONITORINFO>() as u32;
             if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let all = mi.rcMonitor;
+                covers = !minimized && rect.left <= all.left && rect.top <= all.top && rect.right >= all.right && rect.bottom >= all.bottom;
                 if let Some((idx, _)) = ctx.mons.iter().find(|(_, r)| {
                     r.left == mi.rcMonitor.left
                         && r.top == mi.rcMonitor.top
@@ -817,10 +1265,13 @@ pub fn list_windows(exclude_pid: u32) -> Vec<WindowInfo> {
         ctx.out.push(WindowInfo {
             hwnd: hwnd as usize as u64,
             pid,
-            exe_name,
+            exe_name: path.rsplit('\\').next().unwrap_or_default().to_string(),
+            path,
             title,
             minimized,
             monitor_index,
+            framed: covers || style & WS_THICKFRAME != 0 || style & WS_CAPTION == WS_CAPTION,
+            on_top: ex_style & WS_EX_TOPMOST != 0,
         });
         1
     }
@@ -841,6 +1292,7 @@ pub fn list_windows(exclude_pid: u32) -> Vec<WindowInfo> {
         .collect();
     let mut ctx = Ctx {
         exclude_pid,
+        hidden,
         mons,
         out: Vec::new(),
     };
@@ -848,141 +1300,6 @@ pub fn list_windows(exclude_pid: u32) -> Vec<WindowInfo> {
         EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM);
     }
     ctx.out
-}
-
-fn exe_stem_lower(exe: &str) -> String {
-    let lower = exe.trim().to_lowercase();
-    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
-}
-
-/// Windows apps from the Store all run inside this program, so its name says nothing.
-const STORE_APP_HOST: &str = "applicationframehost";
-
-/// True when the window's own program is the one that was asked for.
-fn runs_app(w: &WindowInfo, exe_hint: Option<&str>, app_query: &str) -> bool {
-    let stem = exe_stem_lower(&w.exe_name);
-    if stem.is_empty() {
-        return false;
-    }
-    if exe_hint.is_some_and(|h| exe_stem_lower(h) == stem) {
-        return stem != STORE_APP_HOST || title_names_app(w, app_query);
-    }
-    let query = crate::app_index::norm_alnum(app_query);
-    query.chars().count() >= 3 && crate::app_index::norm_alnum(&stem) == query
-}
-
-/// True when the title has the app's name as whole words. A browser shows the
-/// title of a page, which can say anything.
-fn title_names_app(w: &WindowInfo, app_query: &str) -> bool {
-    if matches!(
-        exe_stem_lower(&w.exe_name).as_str(),
-        "chrome" | "msedge" | "firefox" | "brave" | "opera" | "vivaldi" | "arc"
-    ) {
-        return false;
-    }
-    let words = |s: &str| -> Vec<String> {
-        s.to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .collect()
-    };
-    let (title, query) = (words(&w.title), words(app_query));
-    query.concat().chars().count() >= 3 && title.windows(query.len()).any(|part| part == query)
-}
-
-fn matching_window<'a>(
-    wins: &'a [WindowInfo],
-    exe_hint: Option<&str>,
-    app_query: &str,
-) -> Option<&'a WindowInfo> {
-    wins.iter()
-        .find(|w| runs_app(w, exe_hint, app_query))
-        // With a known program, a title that mentions it is some other window.
-        .or_else(|| match exe_hint {
-            Some(_) => None,
-            None => wins.iter().find(|w| title_names_app(w, app_query)),
-        })
-}
-
-/// Find an already-open visible window matching `exe_hint` or `app_query`.
-pub fn find_matching_window(
-    exe_hint: Option<&str>,
-    app_query: &str,
-    self_pid: u32,
-) -> Option<WindowInfo> {
-    matching_window(&list_windows(self_pid), exe_hint, app_query).cloned()
-}
-
-/// Poll until a launched app creates a visible top-level window (or foreground switches to a new app).
-pub fn wait_for_app_window(
-    exe_hint: Option<&str>,
-    app_query: &str,
-    pre_existing_hwnds: &[u64],
-    self_pid: u32,
-    timeout_ms: u64,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Option<WindowInfo> {
-    const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(15);
-    // A window that only flashes by is nobody's answer.
-    const STAYS: std::time::Duration = std::time::Duration::from_millis(100);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    let initial_fg = active_window();
-    let mut in_front = (initial_fg, std::time::Instant::now());
-    while std::time::Instant::now() < deadline {
-        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-            return None;
-        }
-        let wins = list_windows(self_pid);
-        // 1. Brand-new window matching the app/exe hint
-        // Something just launched, so a title is enough even if a launcher started it.
-        if let Some(w) = wins.iter().find(|w| {
-            !pre_existing_hwnds.contains(&w.hwnd)
-                && (runs_app(w, exe_hint, app_query) || title_names_app(w, app_query))
-        }) {
-            return Some(w.clone());
-        }
-        // 2. Foreground switched to a different non-Glide window after launch
-        let fg = active_window();
-        if fg != in_front.0 {
-            in_front = (fg, std::time::Instant::now());
-        }
-        if fg != 0 && fg != initial_fg && in_front.1.elapsed() >= STAYS && !is_taskbar_window(fg) {
-            if let Some(w) = wins.iter().find(|w| w.hwnd == fg) {
-                return Some(w.clone());
-            }
-        }
-        std::thread::sleep(LOOK_EVERY);
-    }
-    // Fallback: return any matching window even if it was already listed (e.g. single-instance app raised itself)
-    find_matching_window(exe_hint, app_query, self_pid)
-}
-
-/// Returns the known executable basename hint for a canonical app name (used to focus already-running windows).
-pub fn expected_exe_hint(name: &str) -> Option<&'static str> {
-    match crate::commands::map_app_name_pub(name).as_str() {
-        "notepad" | "notes" | "textedit" => Some("notepad.exe"),
-        "files" => Some("explorer.exe"),
-        "calculator" => Some("ApplicationFrameHost.exe"),
-        "chrome" => Some("chrome.exe"),
-        "edge" => Some("msedge.exe"),
-        "firefox" => Some("firefox.exe"),
-        "brave" => Some("brave.exe"),
-        "word" => Some("WINWORD.EXE"),
-        "excel" => Some("EXCEL.EXE"),
-        "vscode" => Some("Code.exe"),
-        "spotify" | "music" => Some("Spotify.exe"),
-        "slack" => Some("slack.exe"),
-        "discord" => Some("Discord.exe"),
-        "teams" => Some("ms-teams.exe"),
-        "whatsapp" => Some("WhatsApp.exe"),
-        "terminal" => Some("WindowsTerminal.exe"),
-        "cmd" => Some("cmd.exe"),
-        "powershell" => Some("powershell.exe"),
-        "paint" | "mspaint" => Some("mspaint.exe"),
-        "task manager" | "aktivitetshanteraren" => Some("Taskmgr.exe"),
-        _ => None,
-    }
 }
 
 pub fn is_taskbar_window(hwnd: u64) -> bool {
@@ -999,38 +1316,25 @@ pub fn is_taskbar_window(hwnd: u64) -> bool {
 }
 
 pub fn front_app() -> Option<FrontApp> {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return None;
-        }
-        let mut pid = 0u32;
-        if GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == 0 {
-            return None;
-        }
-        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if proc_h.is_null() {
-            return None;
-        }
-        let mut buf = [0u16; 1024];
-        let mut sz = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(proc_h, 0, buf.as_mut_ptr(), &mut sz);
-        CloseHandle(proc_h);
-        if ok == 0 || sz == 0 {
-            return None;
-        }
-        let full = String::from_utf16_lossy(&buf[..sz as usize]);
-        let id = full.rsplit('\\').next()?.to_string();
-        if id.is_empty() {
-            return None;
-        }
-        let name = if id.len() >= 4 && id[id.len() - 4..].eq_ignore_ascii_case(".exe") {
-            id[..id.len() - 4].to_string()
-        } else {
-            id.clone()
-        };
-        Some(FrontApp { id, name, pid })
-    }
+    app_of(active_window())
+}
+
+/// The app that a window belongs to.
+pub fn app_of(window: u64) -> Option<FrontApp> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window as usize as HWND, &mut pid) };
+    app_from(&process_path(pid)?, &window_class(window as usize as HWND), pid)
+}
+
+fn app_from(path: &str, class: &str, pid: u32) -> Option<FrontApp> {
+    let id = path.rsplit('\\').next().filter(|id| !id.is_empty())?.to_string();
+    let name = match id.len().checked_sub(4).and_then(|at| id.split_at_checked(at)) {
+        Some((name, end)) if end.eq_ignore_ascii_case(".exe") => name.to_string(),
+        _ => id.clone(),
+    };
+    // What is written in a console runs there, whatever program it shows.
+    let id = if class == "ConsoleWindowClass" { "conhost.exe".to_string() } else { id };
+    Some(FrontApp { id, name, pid })
 }
 
 pub fn cursor_pixels() -> Result<(i32, i32), &'static str> {
@@ -1048,32 +1352,31 @@ pub fn move_cursor(x: i32, y: i32) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn pin_cursor(x: i32, y: i32) {
-    let rect = RECT {
-        left: x,
-        top: y,
-        right: x + 1,
-        bottom: y + 1,
-    };
-    unsafe {
-        ClipCursor(&rect);
+/// Keeps the pointer in one place for as long as this is kept, so that a hand on
+/// the mouse can't turn a click into a drag.
+struct Pinned;
+
+impl Pinned {
+    fn at(x: i32, y: i32) -> Self {
+        unsafe { ClipCursor(&RECT { left: x, top: y, right: x + 1, bottom: y + 1 }) };
+        Self
     }
 }
 
-pub fn unpin_cursor() {
-    unsafe {
-        ClipCursor(ptr::null());
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        unsafe { ClipCursor(ptr::null()) };
     }
 }
 
-/// Glide's windows as they were before they let clicks through.
+/// Glide's windows, and what was added to their style to let clicks through.
 pub struct LetThrough(Vec<(isize, i32)>);
 
 /// Let input through Glide's own windows at these places for as long as this is
 /// kept. Glide isn't in the pictures an AI gets, so an AI may well point at
 /// something behind the bar.
 pub fn let_through(places: &[(i32, i32)]) -> LetThrough {
-    let mut before = Vec::new();
+    let mut changed = Vec::new();
     for &(x, y) in places {
         // Another one of them may lie below.
         for _ in 0..4 {
@@ -1083,184 +1386,245 @@ pub fn let_through(places: &[(i32, i32)]) -> LetThrough {
                 if hwnd.is_null()
                     || GetWindowThreadProcessId(hwnd, &mut pid) == 0
                     || pid != std::process::id()
-                    || before.iter().any(|(seen, _)| *seen == hwnd as isize)
+                    || changed.iter().any(|(seen, _)| *seen == hwnd as isize)
                 {
                     break;
                 }
                 let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                before.push((hwnd as isize, style));
-                SetWindowLongW(hwnd, GWL_EXSTYLE, style | (WS_EX_LAYERED | WS_EX_TRANSPARENT) as i32);
+                let added = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as i32 & !style;
+                changed.push((hwnd as isize, added));
+                SetWindowLongW(hwnd, GWL_EXSTYLE, style | added);
             }
         }
     }
-    LetThrough(before)
+    LetThrough(changed)
 }
 
 impl Drop for LetThrough {
     fn drop(&mut self) {
-        for (hwnd, style) in self.0.drain(..) {
-            unsafe { SetWindowLongW(hwnd as HWND, GWL_EXSTYLE, style) };
+        for (hwnd, added) in self.0.drain(..) {
+            // The rest of the style may have changed since, if someone hid Glide.
+            unsafe { SetWindowLongW(hwnd as HWND, GWL_EXSTYLE, GetWindowLongW(hwnd as HWND, GWL_EXSTYLE) & !added) };
         }
     }
 }
 
-pub fn send_click(x: i32, y: i32, right: bool, count: usize) -> Result<(), &'static str> {
+/// What Windows does with input it won't let through.
+fn blocked() -> &'static str {
+    t("Windows blocked input to this window.", "Windows släpper inte in klick och tangenter i det här fönstret.")
+}
+
+fn mouse(dx: i32, dy: i32, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    }
+}
+
+fn send(inputs: &[INPUT]) -> Result<(), &'static str> {
+    let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    if sent == inputs.len() as u32 { Ok(()) } else { Err(blocked()) }
+}
+
+/// Move the pointer the way a mouse does, so the app under it notices.
+fn glide_to(x: i32, y: i32) -> INPUT {
     let left = unsafe { GetSystemMetrics(76) } as f64;
     let top = unsafe { GetSystemMetrics(77) } as f64;
     let width = unsafe { GetSystemMetrics(78) }.max(1) as f64;
     let height = unsafe { GetSystemMetrics(79) }.max(1) as f64;
-    let flag: u32 = if right { 8 } else { 2 };
-
     let dx = (((x as f64 - left) * 65536.0) / width).ceil() as i32;
     let dy = (((y as f64 - top) * 65536.0) / height).ceil() as i32;
-
-    let mut inputs = Vec::with_capacity(1 + count * 2);
-    inputs.push(INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx,
-                dy,
-                mouseData: 0,
-                dwFlags: 0xc001,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    });
-    for _ in 0..count {
-        for f in [flag, flag * 2] {
-            inputs.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: f,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-        }
-    }
-    let sent = unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            size_of::<INPUT>() as i32,
-        )
-    };
-    if sent != inputs.len() as u32 {
-        return Err(t("Windows blocked input to this window.", "Windows släpper inte in klick och tangenter i det här fönstret."));
-    }
-    Ok(())
+    mouse(dx, dy, 0xc001) // MOVE | ABSOLUTE | VIRTUALDESK
 }
 
-pub fn send_scroll(dy: i32) {
+/// What came of a click.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Clicked {
+    Yes,
+    /// Someone moved the mouse at the same time, so nothing was pressed.
+    PersonMoves,
+    /// `ready` said no, so nothing was pressed.
+    NotNow,
+}
+
+/// What it's called to press and let go of the button that clicks, or the one that brings
+/// up a menu. Someone may have swapped them, and then so has Windows.
+fn buttons(right: bool) -> (u32, u32) {
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    if right != swapped { (8, 16) } else { (2, 4) }
+}
+
+/// Point at a place, rest there for a moment and click. What only shows up under
+/// the pointer gets time to do so, and the press lasts long enough for every app
+/// to see it. `ready` is asked just before the button goes down. Blocks.
+pub fn send_click(
+    x: i32,
+    y: i32,
+    right: bool,
+    count: usize,
+    rest: std::time::Duration,
+    ready: &mut dyn FnMut() -> bool,
+) -> Result<Clicked, &'static str> {
+    /// As long as a quick finger.
+    const PRESS: std::time::Duration = std::time::Duration::from_millis(35);
+    const BETWEEN: std::time::Duration = std::time::Duration::from_millis(70);
+    let (down, up) = buttons(right);
+    send(&[glide_to(x, y)])?;
+    std::thread::sleep(rest);
+    if !ready() {
+        return Ok(Clicked::NotNow);
+    }
+    let near = |(px, py): (i32, i32)| (px - x).abs() <= 2 && (py - y).abs() <= 2;
+    if !cursor_pixels().is_ok_and(near) {
+        return Ok(Clicked::PersonMoves);
+    }
+    let _pinned = Pinned::at(x, y);
+    for n in 0..count {
+        if n > 0 {
+            std::thread::sleep(BETWEEN);
+        }
+        send(&[mouse(0, 0, down)])?;
+        std::thread::sleep(PRESS);
+        // The button must never stay down.
+        send(&[mouse(0, 0, up)]).or_else(|_| send(&[mouse(0, 0, up)]))?;
+    }
+    Ok(Clicked::Yes)
+}
+
+/// How far a process may reach: Windows lets no input through to one that may
+/// reach further. `Err` when it's kept from Glide, which it is for those.
+fn integrity(pid: u32) -> Result<Option<u32>, ()> {
     unsafe {
-        mouse_event(MOUSEEVENTF_WHEEL, 0, 0, -dy, 0);
+        let refused = || if GetLastError() == ERROR_ACCESS_DENIED { Err(()) } else { Ok(None) };
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return refused();
+        }
+        let mut token = ptr::null_mut();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+        let why = if opened { Ok(None) } else { refused() };
+        CloseHandle(process);
+        if !opened {
+            return why;
+        }
+        let (mut label, mut len) = ([0u64; 16], 0u32);
+        let read = GetTokenInformation(token, TokenIntegrityLevel, label.as_mut_ptr().cast(), size_of_val(&label) as u32, &mut len) != 0;
+        CloseHandle(token);
+        if !read {
+            return Ok(None);
+        }
+        let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let parts = *GetSidSubAuthorityCount(sid);
+        Ok((parts > 0).then(|| *GetSidSubAuthority(sid, u32::from(parts) - 1)))
     }
 }
 
-/// Smoothly press, drag, and release the primary mouse button between desktop pixel coords.
-/// Calls `on_frame(cur_x, cur_y)` on each eased step so Glide's AI cursor tracks the drag live.
-/// Always releases the left mouse button if `cancel` triggers mid-drag!
-pub fn send_drag(
-    start_x: i32,
-    start_y: i32,
-    end_x: i32,
-    end_y: i32,
-    duration_ms: u64,
-    cancel: &std::sync::atomic::AtomicBool,
-    mut on_frame: impl FnMut(i32, i32),
-) -> Result<(), &'static str> {
-    let left = unsafe { GetSystemMetrics(76) } as f64;
-    let top = unsafe { GetSystemMetrics(77) } as f64;
-    let width = unsafe { GetSystemMetrics(78) }.max(1) as f64;
-    let height = unsafe { GetSystemMetrics(79) }.max(1) as f64;
-
-    let to_abs = |px: i32, py: i32| -> (i32, i32) {
-        (
-            (((px as f64 - left) * 65536.0) / width).ceil() as i32,
-            (((py as f64 - top) * 65536.0) / height).ceil() as i32,
-        )
-    };
-    let send_mouse = |dx: i32, dy: i32, flags: u32| -> Result<(), &'static str> {
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    mouseData: 0,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        if unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) } != 1 {
-            return Err(t("Windows blocked input to this window.", "Windows släpper inte in klick och tangenter i det här fönstret."));
-        }
-        Ok(())
-    };
-
-    let (sx, sy) = to_abs(start_x, start_y);
-    send_mouse(sx, sy, 0xc001)?; // MOVE | ABSOLUTE | VIRTUALDESK
-    on_frame(start_x, start_y);
-    std::thread::sleep(std::time::Duration::from_millis(25));
-    send_mouse(0, 0, 2)?; // LEFTDOWN
-    std::thread::sleep(std::time::Duration::from_millis(25));
-
-    let steps = if duration_ms == 0 {
-        1
-    } else {
-        (duration_ms / 16).clamp(6, 40)
-    };
-    let sleep_each = if duration_ms == 0 {
-        0
-    } else {
-        (duration_ms / steps).max(8)
-    };
-
-    let mut cancelled = false;
-    for i in 1..=steps {
-        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-            cancelled = true;
-            break;
-        }
-        let t = i as f64 / steps as f64;
-        // Smooth ease-out cubic
-        let eased = 1.0 - (1.0 - t).powi(3);
-        let cx = start_x + ((end_x - start_x) as f64 * eased).round() as i32;
-        let cy = start_y + ((end_y - start_y) as f64 * eased).round() as i32;
-        let (ax, ay) = to_abs(cx, cy);
-        let _ = send_mouse(ax, ay, 0xc001);
-        on_frame(cx, cy);
-        if sleep_each > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(sleep_each));
-        }
+/// Whether Windows keeps clicks and keys from Glide away from a window, because
+/// its app runs as administrator and Glide doesn't. Windows drops them without a word.
+pub fn out_of_reach(hwnd: u64) -> bool {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd as usize as HWND, &mut pid) };
+    if pid == 0 {
+        return false;
     }
+    match (integrity(std::process::id()), integrity(pid)) {
+        (_, Err(())) => true,
+        (Ok(Some(own)), Ok(Some(its))) => its > own,
+        _ => false,
+    }
+}
 
-    // Always release LEFTUP so the user's mouse never gets stuck dragging!
-    let _ = send_mouse(0, 0, 4); // LEFTUP
-    if cancelled {
+/// The window at a place.
+pub fn window_at(x: i32, y: i32) -> u64 {
+    unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) as usize as u64 }
+}
+
+/// The middle of a window, in pixels.
+pub fn middle_of(hwnd: u64) -> Option<(i32, i32)> {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let read = unsafe { GetWindowRect(hwnd as usize as HWND, &mut r) } != 0;
+    (read && r.right > r.left && r.bottom > r.top).then(|| ((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+}
+
+/// Turn the wheel, down when `dy` is positive, until `stop` says so. 120 is one
+/// notch, and many apps only understand whole ones. Blocks.
+pub fn send_scroll(dy: i32, stop: &dyn Fn() -> bool) {
+    const NOTCH: i32 = 120;
+    let (mut left, way) = (dy.abs(), if dy < 0 { NOTCH } else { -NOTCH });
+    while left > 0 && !stop() {
+        let part = if left >= NOTCH { way } else { way.signum() * left };
+        unsafe { mouse_event(MOUSEEVENTF_WHEEL, 0, 0, part, 0) };
+        left -= NOTCH;
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+}
+
+/// Press the mouse button at one place, move to another and let go there. Calls
+/// `on_frame` on the way, so Glide's own pointer can follow. `stop` ends it: then
+/// Escape is pressed first, so that what is dragged goes back. Blocks.
+pub fn send_drag(
+    from: (i32, i32),
+    to: (i32, i32),
+    duration: std::time::Duration,
+    stop: &dyn Fn() -> bool,
+    on_frame: &mut dyn FnMut(i32, i32),
+) -> Result<(), &'static str> {
+    let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let (dx, dy) = ((to.0 - from.0) as f64, (to.1 - from.1) as f64);
+    let place = |part: f64| (from.0 + (dx * part).round() as i32, from.1 + (dy * part).round() as i32);
+    send(&[glide_to(from.0, from.1)])?;
+    on_frame(from.0, from.1);
+    pause(60);
+    if stop() {
         return Err(t("Stopped by user.", "Stoppat."));
     }
-    Ok(())
+    let (down, up) = buttons(false);
+    send(&[mouse(0, 0, down)])?;
+    pause(80);
+    // Windows only calls it a drag after a few pixels, and some apps need to see them.
+    let first = (8.0 / dx.hypot(dy).max(8.0)).min(1.0);
+    for part in [first * 0.5, first] {
+        let (x, y) = place(part);
+        let _ = send(&[glide_to(x, y)]);
+        pause(25);
+    }
+    let began = std::time::Instant::now();
+    let mut stopped = false;
+    loop {
+        stopped |= stop();
+        let t = (began.elapsed().as_secs_f64() / duration.as_secs_f64().max(0.05)).min(1.0);
+        if stopped || t >= 1.0 {
+            break;
+        }
+        // Slower towards the end.
+        let (x, y) = place(first + (1.0 - first) * (1.0 - (1.0 - t).powi(3)));
+        let _ = send(&[glide_to(x, y)]);
+        on_frame(x, y);
+        pause(12);
+    }
+    if stopped {
+        let _ = send_chord("escape");
+        pause(30);
+    } else {
+        // What it's dropped on needs a moment to notice.
+        let _ = send(&[glide_to(to.0 - dx.signum() as i32, to.1 - dy.signum() as i32)]);
+        pause(40);
+        let _ = send(&[glide_to(to.0, to.1)]);
+        on_frame(to.0, to.1);
+        pause(150);
+    }
+    // The button must never stay down.
+    let released = send(&[mouse(0, 0, up)]).or_else(|_| send(&[mouse(0, 0, up)]));
+    if stopped {
+        return Err(t("Stopped by user.", "Stoppat."));
+    }
+    released
 }
 
 fn send_vk(code: u16, down: bool, unicode: bool) -> Result<(), &'static str> {
-    let extended = matches!(code, 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 46);
-    let arrow_scan = match code {
-        37 => 0x4b,
-        38 => 0x48,
-        39 => 0x4d,
-        40 => 0x50,
-        _ => 0,
-    };
+    let extended = matches!(code, 33..=40 | 46 | 91 | 173..=179);
+    // Which key on the keyboard it is. Some web pages only look at that.
+    let place = if unicode { 0 } else { unsafe { MapVirtualKeyW(u32::from(code), MAPVK_VK_TO_VSC) as u16 } };
     let mut flags = if unicode {
         KEYEVENTF_UNICODE
     } else if extended {
@@ -1276,7 +1640,7 @@ fn send_vk(code: u16, down: bool, unicode: bool) -> Result<(), &'static str> {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: if unicode { 0 } else { code },
-                wScan: if unicode { code } else { arrow_scan },
+                wScan: if unicode { code } else { place },
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
@@ -1284,17 +1648,39 @@ fn send_vk(code: u16, down: bool, unicode: bool) -> Result<(), &'static str> {
         },
     };
     if unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) } != 1 {
-        return Err(t("Windows blocked input to this window.", "Windows släpper inte in klick och tangenter i det här fönstret."));
+        return Err(blocked());
     }
     Ok(())
 }
 
+/// The keys for a sign, as they are on the person's own keyboard: “/” is Shift and
+/// 7 on a Swedish one. Only for a sign by itself. In a shortcut, its place counts.
+fn keys_for_sign(chord: &str) -> Option<Vec<i32>> {
+    let sign = match chord {
+        "plus" => '+',
+        _ => chord.chars().next().filter(|c| chord.len() == 1 && c.is_ascii_punctuation())?,
+    };
+    let found = unsafe {
+        let front = GetWindowThreadProcessId(GetForegroundWindow(), ptr::null_mut());
+        VkKeyScanExW(sign as u16, GetKeyboardLayout(front))
+    };
+    if found == -1 {
+        return None;
+    }
+    let held = [(1, 16), (2, 17), (4, 18)].into_iter().filter(|(bit, _)| (found >> 8) & bit != 0).map(|(_, code)| code);
+    Some(held.chain([i32::from(found & 0xff)]).collect())
+}
+
 pub fn send_chord(chord: &str) -> Result<(), &'static str> {
-    let codes = crate::input_guard::windows_chord_codes(chord).ok_or(t("Unsupported shortcut", "Kortkommandot stöds inte"))?;
+    let codes = keys_for_sign(chord)
+        .or_else(|| crate::input_guard::windows_chord_codes(chord))
+        .ok_or(t("Unsupported shortcut", "Kortkommandot stöds inte"))?;
     let escape = codes.contains(&(ESCAPE as i32));
     if escape {
         note_own_escape();
     }
+    // Nobody may take these keys for the person's.
+    let _not_theirs = POLL.lock();
     let mut held = Vec::with_capacity(codes.len());
     let mut press_err = None;
     for c in codes {
@@ -1304,6 +1690,8 @@ pub fn send_chord(chord: &str) -> Result<(), &'static str> {
         }
         held.push(c as u16);
     }
+    // As long as a quick finger. Some apps only look now and then.
+    std::thread::sleep(std::time::Duration::from_millis(25));
     let mut release_err = None;
     for c in held.into_iter().rev() {
         if let Err(e) = send_vk(c, false, false) {
@@ -1387,6 +1775,56 @@ fn give_text(to: &TextBox, text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+const ENTER: u16 = 13;
+const TAB: u16 = 9;
+const SHIFT: u16 = 16;
+
+/// The key that `text` begins with, when that is no letter, and how many bytes it
+/// takes. Browsers throw a new line and a tab away when they come as letters.
+fn key_for(text: &str) -> Option<(u16, usize)> {
+    match text.as_bytes().first()? {
+        b'\r' if text[1..].starts_with('\n') => Some((ENTER, 2)),
+        b'\r' | b'\n' => Some((ENTER, 1)),
+        b'\t' => Some((TAB, 1)),
+        _ => None,
+    }
+}
+
+/// Whether Enter may send what is written in the window in front, and Tab go to a button
+/// that does: on a web page, in a chat and in an editor with an AI of its own. There, Shift
+/// and Enter makes a new line and sends nothing.
+fn enter_may_send() -> bool {
+    let app = front_app().map(|app| app.id).unwrap_or_default();
+    if crate::controls::is_an_editor(&app) {
+        // In a file with Python, that runs the line.
+        let title = window_title(unsafe { GetForegroundWindow() }).to_lowercase();
+        return ![".py", ".ipynb"].iter().any(|python| title.contains(python));
+    }
+    crate::controls::is_a_chat(&app) || is_a_page()
+}
+
+/// Whether there is a web page in the window in front, in a browser or an app that is one. In
+/// a box with one line there, Shift and Enter may send the form that it's in, too. An editor
+/// has only a tiny hidden box, whatever is written in.
+pub fn is_a_page() -> bool {
+    unsafe extern "system" fn shows_one(child: HWND, found: LPARAM) -> BOOL {
+        let page = window_class(child).starts_with("Chrome_");
+        *(found as *mut bool) |= page;
+        i32::from(!page)
+    }
+    let app = front_app().map(|app| app.id).unwrap_or_default();
+    if crate::controls::is_a_terminal(&app) || crate::controls::is_a_chat(&app) || crate::controls::is_an_editor(&app) {
+        return false;
+    }
+    let front = unsafe { GetForegroundWindow() };
+    let class = window_class(front);
+    let mut page = class.starts_with("Chrome_") || class == "MozillaWindowClass";
+    if !page {
+        unsafe { EnumChildWindows(front, Some(shows_one), &mut page as *mut bool as LPARAM) };
+    }
+    page
+}
+
 /// Type the first part of `text`, and say how many bytes of it that was. Call it
 /// until nothing is left.
 ///
@@ -1405,6 +1843,24 @@ pub fn type_some(text: &str) -> Result<usize, &'static str> {
             return give_text(&to, group).map(|()| group.len());
         }
     }
+    if let Some((key, len)) = key_for(text) {
+        let quietly = enter_may_send();
+        if quietly && key == TAB {
+            for _ in 0..4 {
+                send_vk(u16::from(b' '), true, true)?;
+                send_vk(u16::from(b' '), false, true)?;
+            }
+            return Ok(len);
+        }
+        let _not_theirs = POLL.lock();
+        if quietly {
+            send_vk(SHIFT, true, false)?;
+        }
+        let pressed = send_vk(key, true, false).and_then(|()| send_vk(key, false, false));
+        // Shift must never stay down.
+        let released = if quietly { send_vk(SHIFT, false, false) } else { Ok(()) };
+        return pressed.and(released).map(|()| len);
+    }
     let mut buf = [0u16; 2];
     for &mut unit in first.encode_utf16(&mut buf) {
         send_vk(unit, true, true)?;
@@ -1413,28 +1869,32 @@ pub fn type_some(text: &str) -> Result<usize, &'static str> {
     Ok(first.len_utf8())
 }
 
-// --- Windows App & Folder Launcher (no PATH search, exact allowlist) ---
+/// Type `text` with a short pause after each part, until all of it is there or
+/// `ends` says so. Returns how many bytes were typed, also when it failed. Blocks.
+pub fn type_text(text: &str, pause: std::time::Duration, ends: &mut dyn FnMut() -> bool) -> (usize, Result<(), &'static str>) {
+    let mut done = 0;
+    while done < text.len() && !ends() {
+        match type_some(&text[done..]) {
+            Ok(typed) => done += typed,
+            Err(why) => return (done, Err(why)),
+        }
+        std::thread::sleep(pause);
+    }
+    (done, Ok(()))
+}
 
-fn package_registered(family: &str) -> bool {
-    let mut wide: Vec<u16> = family.encode_utf16().collect();
-    wide.push(0);
-    let mut count = 0u32;
-    let mut buf_len = 0u32;
-    let res = unsafe {
-        GetPackagesByPackageFamily(
-            wide.as_ptr(),
-            &mut count,
-            ptr::null_mut(),
-            &mut buf_len,
-            ptr::null_mut(),
-        )
-    };
-    res == 122 && count > 0
+/// Let Windows open one of Glide's own links. Says what is wrong when that is known
+/// soon enough for someone who has just pressed it.
+fn open_link(what: &str) -> Result<(), String> {
+    match crate::shell::open_with_windows(what).done(std::time::Duration::from_millis(500)) {
+        Some(Err(why)) => Err(why.shown().to_string()),
+        _ => Ok(()),
+    }
 }
 
 /// Windows' own switch for which apps may use the microphone.
-pub fn open_microphone_settings() -> Result<(), &'static str> {
-    shell_open("ms-settings:privacy-microphone")
+pub fn open_microphone_settings() -> Result<(), String> {
+    open_link("ms-settings:privacy-microphone")
 }
 
 /// True when Windows itself is shown in Swedish.
@@ -1442,307 +1902,6 @@ pub fn windows_in_swedish() -> bool {
     const LANG_SWEDISH: u16 = 0x1d;
     let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
     id & 0x3ff == LANG_SWEDISH
-}
-
-fn shell_open(target: &str) -> Result<(), &'static str> {
-    let mut op: Vec<u16> = "open".encode_utf16().collect();
-    op.push(0);
-    let mut file: Vec<u16> = target.encode_utf16().collect();
-    file.push(0);
-    let res = unsafe {
-        ShellExecuteW(
-            ptr::null_mut(),
-            op.as_ptr(),
-            file.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (res as isize) <= 32 {
-        return Err(t("Could not open application.", "Programmet kunde inte öppnas."));
-    }
-    Ok(())
-}
-
-/// Launch an allowlisted app, URI scheme, or user folder on Windows.
-/// Never passes arbitrary text to a shell unless `allow_all` is explicitly enabled!
-pub fn open_known_app(name: &str) -> Result<Option<String>, String> {
-    open_known_app_with_options(name, false)
-}
-
-/// Same as `open_known_app`, with opt-in `allow_all` mode (disabled by default).
-/// When `allow_all` is `true`, shell/terminal apps and arbitrary clean targets on
-/// this PC can be opened directly while still stripping `*_API_KEY` env vars.
-pub fn open_known_app_with_options(name: &str, allow_all: bool) -> Result<Option<String>, String> {
-    let canonical = crate::commands::map_app_name_pub(name);
-    // Folders
-    if let Some(sub) = match canonical.as_str() {
-        "desktop" => Some("Desktop"),
-        "downloads" => Some("Downloads"),
-        "documents" => Some("Documents"),
-        "pictures" => Some("Pictures"),
-        "videos" => Some("Videos"),
-        _ => None,
-    } {
-        let home = std::env::var("USERPROFILE").map_err(|_| t("Could not find user folder.", "Din användarmapp hittades inte."))?;
-        let dir = PathBuf::from(home).join(sub);
-        let target = dir.to_string_lossy().to_string();
-        shell_open(&target).map_err(|e| e.to_string())?;
-        return Ok(None);
-    }
-
-    // URI schemes & built-in System32 executables
-    match canonical.as_str() {
-        "calendar" => {
-            shell_open("outlookcal:").map_err(|e| e.to_string())?;
-            return Ok(None);
-        }
-        "mail" => {
-            shell_open("mailto:").map_err(|e| e.to_string())?;
-            return Ok(None);
-        }
-        "browser" => {
-            shell_open("https://www.google.com").map_err(|e| e.to_string())?;
-            return Ok(None);
-        }
-        "settings" => {
-            shell_open("ms-settings:").map_err(|e| e.to_string())?;
-            return Ok(None);
-        }
-        "music" | "spotify" => {
-            if let Some(entry) = crate::app_index::find_app("spotify", allow_all) {
-                return launch_app_entry(&entry, allow_all);
-            }
-            shell_open("spotify:").map_err(|e| e.to_string())?;
-            return Ok(Some("Spotify.exe".into()));
-        }
-        "camera" => {
-            shell_open("microsoft.windows.camera:").map_err(|e| e.to_string())?;
-            return Ok(None);
-        }
-        "slack" => {
-            if let Some(entry) = crate::app_index::find_app("slack", allow_all) {
-                return launch_app_entry(&entry, allow_all);
-            }
-            shell_open("slack:").map_err(|e| e.to_string())?;
-            return Ok(Some("slack.exe".into()));
-        }
-        "calculator" => {
-            Command::new("calc.exe")
-                .spawn()
-                .map_err(|_| t("Could not open Calculator.", "Kalkylatorn kunde inte öppnas."))?;
-            return Ok(None);
-        }
-        "notes" | "notepad" | "textedit" => {
-            Command::new("notepad.exe")
-                .spawn()
-                .map_err(|_| t("Could not open Notepad.", "Anteckningar kunde inte öppnas."))?;
-            return Ok(Some("notepad.exe".into()));
-        }
-        "files" => {
-            Command::new("explorer.exe")
-                .spawn()
-                .map_err(|_| t("Could not open File Explorer.", "Utforskaren kunde inte öppnas."))?;
-            return Ok(Some("explorer.exe".into()));
-        }
-        _ => {}
-    }
-
-    // Store apps
-    if let Some((label, app_id)) = match canonical.as_str() {
-        "whatsapp" => Some(("WhatsApp", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App")),
-        "teams" => Some(("Teams", "MSTeams_8wekyb3d8bbwe!MSTeams")),
-        "terminal" => Some(("Windows Terminal", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")),
-        _ => None,
-    } {
-        let family = app_id.split('!').next().unwrap_or("");
-        if package_registered(family) {
-            let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-            let explorer = PathBuf::from(sysroot).join("explorer.exe");
-            Command::new(explorer)
-                .arg(format!("shell:AppsFolder\\{app_id}"))
-                .spawn()
-                .map_err(|_| tf!("Could not open {label}.", "{label} kunde inte öppnas."))?;
-            return Ok(expected_exe_hint(&canonical).map(str::to_string));
-        }
-        // Fallback: look up Classic / MSI / WinGet / updated Store package in AppIndex
-        if let Some(entry) = crate::app_index::find_app(&canonical, allow_all) {
-            return launch_app_entry(&entry, allow_all);
-        }
-        return Err(format!(
-            "{label} was not found in a standard Windows installation."
-        ));
-    }
-
-    // Standard installed desktop apps (fixed install roots, fast path)
-    let known_target: Option<(&str, &[&str], Option<&str>)> = match canonical.as_str() {
-        "chrome" => Some((
-            "Google Chrome",
-            &["Google/Chrome/Application/chrome.exe"],
-            Some("Google/Chrome/Application/chrome.exe"),
-        )),
-        "edge" => Some((
-            "Microsoft Edge",
-            &["Microsoft/Edge/Application/msedge.exe"],
-            None,
-        )),
-        "word" => Some((
-            "Word",
-            &[
-                "Microsoft Office/root/Office16/WINWORD.EXE",
-                "Microsoft Office/Office16/WINWORD.EXE",
-            ],
-            None,
-        )),
-        "excel" => Some((
-            "Excel",
-            &[
-                "Microsoft Office/root/Office16/EXCEL.EXE",
-                "Microsoft Office/Office16/EXCEL.EXE",
-            ],
-            None,
-        )),
-        "vscode" => Some((
-            "VS Code",
-            &["Microsoft VS Code/Code.exe"],
-            Some("Programs/Microsoft VS Code/Code.exe"),
-        )),
-        "firefox" => Some(("Firefox", &["Mozilla Firefox/firefox.exe"], None)),
-        "brave" => Some((
-            "Brave",
-            &["BraveSoftware/Brave-Browser/Application/brave.exe"],
-            Some("BraveSoftware/Brave-Browser/Application/brave.exe"),
-        )),
-        _ => None,
-    };
-
-    if let Some((label, rels, user_rel)) = known_target {
-        let mut candidates = Vec::new();
-        for env_key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
-            if let Ok(root) = std::env::var(env_key) {
-                for rel in rels {
-                    candidates.push(PathBuf::from(&root).join(rel));
-                }
-            }
-        }
-        if let Some(urel) = user_rel {
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                candidates.push(PathBuf::from(local).join(urel));
-            }
-        }
-        if let Some(exe) = candidates.into_iter().find(|p| p.is_file()) {
-            return spawn_clean_exe(&exe, label, allow_all);
-        }
-    }
-
-    // General installed-app lookup (Start Menu .lnk shortcuts & App Paths registry, zero shell by default!)
-    let name_ok = crate::commands::is_safe_app_name(name)
-        || crate::commands::is_safe_app_name(&canonical)
-        || (allow_all && crate::commands::is_valid_unrestricted_app_name(name));
-    if !name_ok {
-        return Err(t("Unsupported app", "Programmet stöds inte").into());
-    }
-
-    // 1. Built-in Windows GUI tools (plus terminals/shells when `allow_all` is enabled)
-    let sys_exe = match canonical.as_str() {
-        "paint" | "mspaint" => Some("mspaint.exe"),
-        "snipping tool" | "skärmklippverktyget" => Some("SnippingTool.exe"),
-        "task manager" | "aktivitetshanteraren" => Some("Taskmgr.exe"),
-        "remote desktop" | "fjärrskrivbord" => Some("mstsc.exe"),
-        "wordpad" => Some("write.exe"),
-        "cmd" | "cmd.exe" | "command prompt" | "kommandotolken" if allow_all => Some("cmd.exe"),
-        "powershell" | "powershell.exe" if allow_all => Some("WindowsPowerShell\\v1.0\\powershell.exe"),
-        "regedit" | "regedit.exe" if allow_all => Some("regedit.exe"),
-        "control" | "control panel" | "kontrollpanelen" if allow_all => Some("control.exe"),
-        _ => None,
-    };
-    if let Some(sys_exe) = sys_exe {
-        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        let p = PathBuf::from(sysroot).join("System32").join(sys_exe);
-        if p.is_file() {
-            return spawn_clean_exe(&p, name, allow_all);
-        }
-    }
-
-    // 2. Cached AppIndex lookup across Start Menu (.lnk/.url/.appref-ms), App Paths, Store/UWP AppsFolder,
-    //    Uninstall registry, and PATH — with fuzzy matching for typos & Whisper transcription slips!
-    if let Some(entry) = crate::app_index::find_app(name, allow_all)
-        .or_else(|| crate::app_index::find_app(&canonical, allow_all))
-    {
-        return launch_app_entry(&entry, allow_all);
-    }
-
-    // 3. Opt-in `allow_all` fallback: let Windows ShellExecuteW launch any installed command/path/URL directly
-    if allow_all && crate::commands::is_valid_unrestricted_app_name(name) {
-        let trimmed = name.trim();
-        shell_open(trimmed).map_err(|e| e.to_string())?;
-        return Ok(Some(trimmed.to_string()));
-    }
-
-    let suggestions = crate::app_index::suggest_apps(name, allow_all, 3);
-    if suggestions.is_empty() {
-        Err(tf!(
-            "Could not find an installed app matching “{}”.", "Hittade inget installerat program som heter ”{}”.",
-            name.trim()
-        ))
-    } else {
-        Err(tf!(
-            "Could not find an installed app matching “{}”. Closest matches: {}.", "Hittade inget installerat program som heter ”{}”. Närmast: {}.",
-            name.trim(),
-            suggestions.join(", ")
-        ))
-    }
-}
-
-fn launch_app_entry(
-    entry: &crate::app_index::AppEntry,
-    allow_all: bool,
-) -> Result<Option<String>, String> {
-    match &entry.target {
-        crate::app_index::AppTarget::Exe(path) => spawn_clean_exe(path, &entry.name, allow_all),
-        crate::app_index::AppTarget::Shell(target) => {
-            if let Some(apps_id) = target.strip_prefix("shell:AppsFolder\\") {
-                let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-                let explorer = PathBuf::from(sysroot).join("explorer.exe");
-                Command::new(explorer)
-                    .arg(format!("shell:AppsFolder\\{apps_id}"))
-                    .spawn()
-                    .map_err(|_| tf!("Could not open {}.", "{} kunde inte öppnas.", entry.name))?;
-                return Ok(expected_exe_hint(&entry.name)
-                    .map(str::to_string)
-                    .or_else(|| Some(entry.name.clone())));
-            }
-            shell_open(target).map_err(|e| e.to_string())?;
-            Ok(expected_exe_hint(&entry.name)
-                .map(str::to_string)
-                .or_else(|| Some(entry.name.clone())))
-        }
-    }
-}
-
-fn spawn_clean_exe(
-    exe: &std::path::Path,
-    label: &str,
-    allow_all: bool,
-) -> Result<Option<String>, String> {
-    let basename = exe.file_name().map(|s| s.to_string_lossy().to_string());
-    if !allow_all {
-        if let Some(ref b) = basename {
-            if !crate::commands::is_safe_app_name(b) {
-                return Err(t("Blocked shell or script interpreter.", "Kommandotolkar är spärrade.").into());
-            }
-        }
-    }
-    let mut cmd = Command::new(exe);
-    for (k, _) in std::env::vars() {
-        if k.ends_with("_API_KEY") {
-            cmd.env_remove(k);
-        }
-    }
-    cmd.spawn()
-        .map_err(|_| tf!("Could not open {label}.", "{label} kunde inte öppnas."))?;
-    Ok(basename)
 }
 
 // --- Windows Open-at-Login registry entry ---
@@ -1811,7 +1970,8 @@ pub fn set_open_at_login(enabled: bool) -> Result<(), &'static str> {
     }
 }
 
-/// Return `true` only for well-formed `https://` URLs with a host and no control/quote/whitespace chars.
+/// Return `true` only for well-formed `https://` URLs with a host, without a user name or password and
+/// without control/quote/whitespace chars.
 pub fn is_safe_https_url(raw: &str) -> bool {
     if raw.is_empty() || raw.len() > 2048 {
         return false;
@@ -1825,15 +1985,15 @@ pub fn is_safe_https_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw) else {
         return false;
     };
-    parsed.scheme() == "https" && parsed.has_host()
+    parsed.scheme() == "https" && parsed.has_host() && parsed.username().is_empty() && parsed.password().is_none()
 }
 
 /// Open a validated `https://` URL in the user's default browser.
-pub fn open_https_url(raw: &str) -> Result<(), &'static str> {
+pub fn open_https_url(raw: &str) -> Result<(), String> {
     if !is_safe_https_url(raw) {
-        return Err(t("Refused to open invalid or non-HTTPS link.", "Länken är ogiltig eller osäker och öppnades inte."));
+        return Err(t("Refused to open unsafe URL.", "Adressen öppnades inte, för den är inte säker.").to_string());
     }
-    shell_open(raw)
+    open_link(raw)
 }
 
 /// Remove unused import warning for Encoder/ColorType if needed.
@@ -1842,7 +2002,97 @@ fn _keep_jpeg_types(_: Option<(Encoder<Vec<u8>>, ColorType)>) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{first_group, is_safe_https_url, is_text_box, matching_window, WindowInfo, TYPED_AT_ONCE};
+    use super::*;
+    use windows_sys::Win32::Security::{GetKernelObjectSecurity, GetSecurityDescriptorDacl, InitializeAcl, ACL_REVISION, DACL_SECURITY_INFORMATION};
+
+    #[test]
+    fn a_sign_is_pressed_as_on_the_persons_own_keyboard() {
+        let swedish = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), ptr::null_mut())) } as usize & 0xffff == 0x41d;
+        if swedish {
+            assert_eq!(keys_for_sign("/"), Some(vec![16, 55]), "Shift and 7");
+            assert_eq!(keys_for_sign("="), Some(vec![16, 48]), "Shift and 0");
+            assert_eq!(keys_for_sign("["), Some(vec![17, 18, 56]), "Alt Gr and 8");
+        }
+        assert!(keys_for_sign("plus").is_some() && keys_for_sign("/").is_some());
+        for other in ["a", "7", "enter", "ctrl+/", "f5", ""] {
+            assert_eq!(keys_for_sign(other), None, "{other}");
+        }
+    }
+
+    /// Enter runs what is written there, also in Python and Node.
+    #[test]
+    fn a_console_is_a_terminal_whatever_is_in_it() {
+        let app = |path: &str, class: &str| app_from(path, class, 1).map(|app| (app.id, app.name));
+        assert_eq!(app(r"C:\Python\python.exe", "ConsoleWindowClass"), Some(("conhost.exe".into(), "python".into())));
+        assert_eq!(app(r"C:\Python\pythonw.exe", "TkTopLevel"), Some(("pythonw.exe".into(), "pythonw".into())));
+        assert!(crate::controls::classify_cost("press", Some("none"), Some("enter"), false, None, Some("conhost.exe")) == Some("run"));
+    }
+
+    #[test]
+    fn a_second_glide_brings_up_the_first() {
+        let brings_up = |name: &str| {
+            let (tell, told) = std::sync::mpsc::channel();
+            when_started_again(name, move || tell.send(()).unwrap());
+            assert!(!is_the_only_one(name), "{name}");
+            assert!(told.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "{name}");
+        };
+        let name = format!("Glide test {}", std::process::id());
+        assert!(is_the_only_one(&name));
+        brings_up(&name);
+        // When the first one runs as administrator, Windows lets nobody else touch what it has made.
+        let name = format!("Glide test {} as administrator", std::process::id());
+        unsafe {
+            let mut nobody: ACL = zeroed();
+            InitializeAcl(&mut nobody, size_of::<ACL>() as u32, ACL_REVISION);
+            let runs = to_wide(&format!("Local\\{name} runs"));
+            assert!(!with_access(&nobody, |access| CreateMutexW(access, 0, runs.as_ptr())).is_null());
+        }
+        brings_up(&name);
+        // But anyone may ask it to come up.
+        const READ_CONTROL: u32 = 0x2_0000;
+        unsafe {
+            let event = OpenEventW(READ_CONTROL, 0, to_wide(&format!("Local\\{name} comes up")).as_ptr());
+            let (mut access, mut size) = ([0u64; 64], 0);
+            assert!(GetKernelObjectSecurity(event, DACL_SECURITY_INFORMATION, access.as_mut_ptr().cast(), 512, &mut size) != 0);
+            let (mut has_list, mut list, mut default) = (0, ptr::null_mut(), 0);
+            GetSecurityDescriptorDacl(access.as_mut_ptr().cast(), &mut has_list, &mut list, &mut default);
+            assert!(has_list != 0 && list.is_null());
+        }
+    }
+
+    /// Space is a part of the shortcut, and nobody has gone to another app.
+    #[test]
+    fn the_shortcut_is_no_sign_of_working_elsewhere() {
+        let (none, space, both) = ([0, 0, 0, 0], [1 << 32, 0, 0, 0], [1 << 32, 1 << 1, 0, 0]);
+        // Counted before Windows tells about the shortcut, and after.
+        for counted_first in [true, false] {
+            let mut keys = PollState::new();
+            if counted_first {
+                keys.count_strokes(space);
+                assert!(keys.stroke_count == 1 && keys.pressed.is_some());
+            }
+            keys.take_back(space);
+            keys.count_strokes(space);
+            keys.count_strokes(none);
+            assert!(keys.stroke_count == 0 && keys.pressed.is_none(), "{counted_first}");
+        }
+        // Someone who writes is noticed, and each key only once.
+        let mut keys = PollState::new();
+        keys.count_strokes(space);
+        keys.count_strokes(both);
+        keys.count_strokes(both);
+        assert_eq!(keys.stroke_count, 2);
+    }
+
+    /// Browsers throw a new line away when it comes as a letter.
+    #[test]
+    fn a_new_line_and_a_tab_are_keys() {
+        assert_eq!(key_for("\nbröd"), Some((13, 1)));
+        assert_eq!(key_for("\r\nbröd"), Some((13, 2)));
+        assert_eq!(key_for("\rbröd"), Some((13, 1)));
+        assert_eq!(key_for("\t"), Some((9, 1)));
+        assert_eq!((key_for("bröd\n"), key_for("å"), key_for("")), (None, None, None));
+    }
 
     #[test]
     fn a_text_box_gets_small_groups_and_nothing_is_lost() {
@@ -1870,38 +2120,6 @@ mod tests {
         }
     }
 
-    fn window(hwnd: u64, exe: &str, title: &str) -> WindowInfo {
-        WindowInfo {
-            hwnd,
-            pid: 1,
-            exe_name: exe.into(),
-            title: title.into(),
-            minimized: false,
-            monitor_index: 0,
-        }
-    }
-
-    #[test]
-    fn opening_an_app_never_picks_a_window_that_only_mentions_it() {
-        let wins = [
-            window(1, "chrome.exe", "Password manager - Google Chrome"),
-            window(2, "obsidian.exe", "Knowledge base"),
-            window(3, "ApplicationFrameHost.exe", "Settings"),
-            window(4, "chrome.exe", "Photoshop tutorial"),
-            window(5, "Photoshop.exe", "Untitled-1 @ 100 %"),
-            window(6, "launcher.exe", "Affinity Designer 2"),
-        ];
-        let pick = |hint, name| matching_window(&wins, hint, name).map(|w| w.hwnd);
-        assert_eq!(pick(Some("WINWORD.EXE"), "word"), None);
-        assert_eq!(pick(Some("msedge.exe"), "edge"), None);
-        assert_eq!(pick(Some("ApplicationFrameHost.exe"), "calculator"), None);
-        assert_eq!(pick(None, "word"), None);
-        assert_eq!(pick(None, "photoshop"), Some(5));
-        assert_eq!(pick(None, "affinity designer"), Some(6));
-        assert_eq!(pick(Some("chrome.exe"), "chrome"), Some(1));
-        assert_eq!(pick(None, ""), None);
-    }
-
     #[test]
     fn safe_https_url_validation() {
         assert!(is_safe_https_url("https://aistudio.google.com/api-keys"));
@@ -1912,6 +2130,7 @@ mod tests {
         assert!(!is_safe_https_url("javascript:alert(1)"));
         assert!(!is_safe_https_url("https://example.com/a b"));
         assert!(!is_safe_https_url("https://example.com/\"x\""));
+        assert!(!is_safe_https_url("https://user:secret@example.com/"));
         assert!(!is_safe_https_url("cmd.exe"));
         assert!(!is_safe_https_url(""));
     }

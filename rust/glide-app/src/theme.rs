@@ -225,6 +225,15 @@ pub fn draw_sail_logo(painter: &Painter, rect: Rect) {
     painter.add(Shape::line(wave, Stroke::new((7.0 * s).max(1.6_f32), SEA)));
 }
 
+/// The microphone with a line over it, for one that is off. `behind` is the color it lies on.
+pub fn draw_mic_off_icon(painter: &Painter, center: Pos2, size: f32, color: Color32, behind: Color32) {
+    draw_mic_icon(painter, center, size, color);
+    let arm = vec2(7.5, 7.5) * (size / 24.0);
+    let line = [center - arm, center + arm];
+    painter.line_segment(line, Stroke::new(4.5_f32, behind));
+    painter.line_segment(line, Stroke::new(1.6_f32, color));
+}
+
 /// Crisp vector microphone icon centered in `rect`.
 pub fn draw_mic_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let u = size / 24.0;
@@ -776,6 +785,9 @@ pub fn settings_toggle_row(
     clicked
 }
 
+/// How high a row is where someone chooses one of several things.
+pub const CHOICE_H: f32 = 52.0;
+
 /// Radio selection row.
 pub fn radio_choice_row(
     ui: &mut Ui,
@@ -784,7 +796,7 @@ pub fn radio_choice_row(
     subtitle: &str,
     badge: Option<&str>,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), CHOICE_H), Sense::click());
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(RADIUS_TILE), FILL);
@@ -826,7 +838,7 @@ pub fn radio_choice_row(
             pill.center(),
             Align2::CENTER_CENTER,
             b,
-            font_semibold(12.5),
+            font_semibold(13.0),
             TEXT,
         );
     }

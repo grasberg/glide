@@ -11,9 +11,11 @@ use glide_core::lang::t;
 use glide_core::tf;
 use rand::RngCore;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -236,6 +238,11 @@ impl WhisperManager {
         // Words that are likely to come. Empty for none.
         hint: &str,
     ) -> Result<String, String> {
+        // A test says the words themselves.
+        #[cfg(test)]
+        if true {
+            return String::from_utf8(wav_bytes).map_err(|why| why.to_string());
+        }
         let base = self.ensure_started().await?;
         let url = format!("{base}/inference");
 
@@ -349,6 +356,12 @@ struct RawUiaFocus {
     frame: Option<RawUiaPlace>,
     #[serde(default)]
     field: Option<RawUiaPlace>,
+    #[serde(default)]
+    writes: Option<bool>,
+    #[serde(default, rename = "oneLine")]
+    one_line: bool,
+    #[serde(default)]
+    menu: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -368,19 +381,221 @@ struct RawUiaFollowReply {
     #[serde(default)]
     view: Option<RawUiaView>,
     #[serde(default)]
-    found: Option<FoundControl>,
+    answer: Option<Answer>,
 }
 
-/// Where something with the right words on it is, in pixels.
-#[derive(Debug, Deserialize)]
+/// How the AI points at something, and what for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pointed {
+    /// In a picture of the whole screen.
+    Roughly,
+    /// In an enlarged part of it.
+    Closely,
+    /// To drag it, which only works by the name in a list of files.
+    ToDrag,
+}
+
+/// What the helper went by when it found something (see `find.rs` in `glide-uia`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum How {
+    /// It has the name that was asked for.
+    Name,
+    /// The words can be read there.
+    Text,
+    /// Its name is only something like the words.
+    Like,
+    /// It can be clicked and is at the place, and there are no words to go by. For a
+    /// field, the words are often only beside it.
+    Here,
+    /// It has no name. But it's what the AI points at, and in the row that it told.
+    Beside,
+    /// It can be clicked and is at the place, but it's called something else, or
+    /// nothing at all.
+    Other,
+}
+
+impl How {
+    /// The words really are on it, or beside it when nothing can be.
+    pub fn is_sure(self) -> bool {
+        matches!(self, Self::Name | Self::Text | Self::Beside)
+    }
+}
+
+/// Where to click for something, and the thing itself, in pixels.
+#[derive(Debug, Clone, Deserialize)]
 pub struct FoundControl {
+    pub how: How,
     pub name: String,
+    /// It's in a menu, which often brings up a dialog.
+    #[serde(default)]
+    pub menu: bool,
+    /// What the AI points at is called something else, and it's one of several in a list.
+    #[serde(default)]
+    pub row: bool,
+    /// The app shows it in grey, and a click on it does nothing.
+    #[serde(default)]
+    pub grey: bool,
+    /// Whether it's on, if it's a box to tick, a switch or one of several to choose.
+    #[serde(default)]
+    pub on: Option<bool>,
     pub x: i32,
     pub y: i32,
     pub left: i32,
     pub top: i32,
     pub width: i32,
     pub height: i32,
+}
+
+impl FoundControl {
+    pub fn holds(&self, (x, y): (i32, i32)) -> bool {
+        (self.left..self.left + self.width).contains(&x) && (self.top..self.top + self.height).contains(&y)
+    }
+}
+
+/// What came of looking for something.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Answer {
+    #[serde(default)]
+    pub found: Option<FoundControl>,
+    /// So many things have the name, and nobody can tell which one is meant.
+    #[serde(default)]
+    pub several: usize,
+    /// The words are only in the middle of longer texts, in these places.
+    #[serde(default)]
+    pub in_a_text: Vec<(i32, i32)>,
+    /// The words say that it's the one here, but the place is somewhere else. When something is `found` at the place
+    /// all the same, this is what is level with it on the row that they tell.
+    #[serde(default)]
+    pub near: Option<(i32, i32)>,
+    /// Where the words are that tell which one it is, when that is clear.
+    #[serde(default)]
+    pub mark: Option<(i32, i32)>,
+    /// What scrolls at the place, when someone asks what can be seen in it.
+    #[serde(default)]
+    pub pane: Option<Pane>,
+    /// How much of that has nothing to read, in one piece.
+    #[serde(default)]
+    pub empty: f64,
+    /// The app has scrolled to something outside that.
+    #[serde(default)]
+    pub elsewhere: bool,
+    /// Only what can be read counts, and Windows can't read here.
+    #[serde(default)]
+    pub blind: bool,
+    /// The app was too slow to answer, and nothing that can be read there tells.
+    #[serde(skip)]
+    pub too_slow: bool,
+}
+
+/// A list, a page or something else that scrolls up and down.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct Pane {
+    /// The same for as long as it's there, also when it gets more room. 0 when nobody knows.
+    #[serde(default)]
+    pub id: u64,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    /// How much of it there is above and below, counted in how much of it that shows.
+    pub above: f64,
+    pub below: f64,
+}
+
+impl Pane {
+    /// So little of a list is as good as nothing.
+    pub const NOTHING: f64 = 0.01;
+
+    pub fn is_the_same(&self, other: &Pane) -> bool {
+        let place = |pane: &Pane| (pane.left, pane.top, pane.width, pane.height);
+        if self.id != 0 && other.id != 0 { self.id == other.id } else { place(self) == place(other) }
+    }
+
+    pub fn holds(&self, (x, y): (i32, i32)) -> bool {
+        (self.left..self.left + self.width).contains(&x) && (self.top..self.top + self.height).contains(&y)
+    }
+
+    /// Whether there is more of it: below, or above when `way` is less than zero.
+    pub fn goes_on(&self, way: i32) -> bool {
+        Self::NOTHING <= if way > 0 { self.below } else { self.above }
+    }
+
+    /// How high all of it is, in pixels.
+    pub fn height_of_all(&self) -> f64 {
+        (self.above + 1.0 + self.below) * f64::from(self.height)
+    }
+
+    /// How far down it has been scrolled by `now`, counted in how much of it that shows then.
+    pub fn down_to(&self, now: &Pane) -> f64 {
+        let down = |pane: &Pane| pane.above * f64::from(pane.height);
+        (down(now) - down(self)) / f64::from(now.height.max(1))
+    }
+
+    /// The same, whichever way.
+    pub fn has_gone(&self, now: &Pane) -> f64 {
+        self.down_to(now).abs()
+    }
+}
+
+/// Whether some words can be seen, and in what.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sight {
+    pub words: InSight,
+    pub pane: Option<Pane>,
+    /// How much of it has nothing to read, in one piece.
+    pub empty: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InSight {
+    No,
+    /// Only in the middle of a longer text.
+    InAText,
+    There((i32, i32)),
+}
+
+/// Whether a name is the words and a number, such as “Inkorg (3)”.
+fn only_counts_more(name: &str, words: &str) -> bool {
+    let letters = |text: &str| text.chars().filter(|c| c.is_alphabetic()).flat_map(char::to_lowercase).collect::<String>();
+    letters(name) == letters(words)
+}
+
+/// Whether the words that someone waits for are there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Awaited {
+    No,
+    /// Only in the middle of a longer text.
+    InAText,
+    /// They are on something that can't be used yet.
+    InGrey,
+    There,
+}
+
+impl Answer {
+    /// The same, and in which places if that is known. `None` when the app is too slow to tell.
+    fn awaited(&self, words: &str) -> Option<(Awaited, Vec<(i32, i32)>)> {
+        let (awaited, places) = match &self.found {
+            _ if self.too_slow => return None,
+            Some(thing) if thing.how == How::Other => (Awaited::No, Vec::new()),
+            Some(thing) => {
+                let how = if thing.grey { Awaited::InGrey } else if thing.how == How::Like && !only_counts_more(&thing.name, words) { Awaited::InAText } else { Awaited::There };
+                (how, vec![(thing.x, thing.y)])
+            }
+            None if !self.in_a_text.is_empty() => (Awaited::InAText, self.in_a_text.clone()),
+            None => (if self.several == 0 { Awaited::No } else { Awaited::There }, Vec::new()),
+        };
+        Some((awaited, places))
+    }
+
+    fn sight(&self) -> Option<Sight> {
+        let words = match &self.found {
+            Some(thing) if thing.how.is_sure() => InSight::There((thing.x, thing.y)),
+            Some(thing) if thing.how != How::Other => InSight::InAText,
+            _ => InSight::No,
+        };
+        (!self.too_slow).then_some(Sight { words, pane: self.pane, empty: self.empty })
+    }
 }
 
 /// Read the helper's answer to question `id`, and nothing else.
@@ -393,20 +608,95 @@ fn read_reply(line: &str, id: u64) -> Result<RawUiaFollowReply, String> {
     Ok(reply)
 }
 
+/// The windows that have been too slow to tell what is in them.
+#[derive(Default)]
+struct SlowApps(HashMap<u64, Slow>);
+
+#[derive(Clone, Copy)]
+struct Slow {
+    at: Instant,
+    /// How many times in a row.
+    times: u32,
+    /// It was only a look at all of it, which gets less time. What is at a place may be quick to
+    /// tell all the same.
+    only_looks: bool,
+    /// When it didn't even tell what is at a place. Then it hangs.
+    hung: Option<Instant>,
+}
+
+/// What to ask an app about.
+#[derive(Debug, PartialEq)]
+enum Way {
+    Ask,
+    /// What is in it can only be read.
+    OnlyRead,
+    /// It hangs, and nobody waits for it again right after.
+    Leave,
+}
+
+impl SlowApps {
+    fn how_to_ask(&self, window: u64, a_look: bool, now: Instant) -> Way {
+        let is_within = |at: Instant, seconds: u64| now.saturating_duration_since(at) < Duration::from_secs(seconds);
+        match self.0.get(&window) {
+            Some(slow) if slow.hung.is_some_and(|at| is_within(at, 10)) => Way::Leave,
+            // It may only have had much to do for a moment. But one that is slow again most likely stays
+            // so, such as an older program with thousands of rows.
+            Some(slow) if (a_look || !slow.only_looks) && is_within(slow.at, if slow.times > 1 { 120 } else { 10 }) => Way::OnlyRead,
+            _ => Way::Ask,
+        }
+    }
+
+    fn took_too_long(&mut self, window: u64, a_look: bool, now: Instant) {
+        let before = self.0.get(&window);
+        let slow = Slow { at: now, times: 1 + before.map_or(0, |before| before.times), only_looks: a_look && before.is_none_or(|before| before.only_looks), hung: None };
+        self.0.insert(window, slow);
+    }
+
+    /// It answered in time. A question about a place says nothing about a look at all of it.
+    fn told(&mut self, window: u64, a_look: bool) {
+        if a_look || !self.0.get(&window).is_some_and(|slow| slow.only_looks) {
+            self.0.remove(&window);
+        }
+    }
+
+    fn hangs(&mut self, window: u64, now: Instant) {
+        if let Some(slow) = self.0.get_mut(&window) {
+            slow.hung = Some(now);
+        }
+    }
+}
+
+/// Which window a question is about: the one at its place, or else the one in front.
+fn window_asked_about(wanted: &serde_json::Value) -> u64 {
+    let place = if wanted["anywhere"] == true { [&wanted["elsewhere"][0], &wanted["elsewhere"][1]] } else { [&wanted["x"], &wanted["y"]] };
+    let there = match place.map(|n| n.as_i64()) {
+        [Some(x), Some(y)] => glide_core::system::window_at(x as i32, y as i32),
+        _ => 0,
+    };
+    if there == 0 { glide_core::system::active_window() } else { there }
+}
+
 pub struct UiaClient {
+    /// Answers instead of the real one.
+    #[cfg(test)]
+    made_up: crate::desktop::Desktop,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
     next_id: u64,
+    slow: SlowApps,
 }
 
 impl UiaClient {
-    pub fn new() -> Self {
+    pub fn new(_pc: &crate::desktop::Desktop) -> Self {
         Self {
+            #[cfg(test)]
+            made_up: _pc.clone(),
             child: None,
             stdin: None,
             stdout: None,
             next_id: 1,
+            slow: Default::default(),
         }
     }
 
@@ -522,6 +812,10 @@ impl UiaClient {
         &mut self,
         mon: glide_core::system::MonitorRect,
     ) -> Result<Option<glide_core::bounds::FocusSnapshot>, String> {
+        #[cfg(test)]
+        if true {
+            return Ok(self.made_up.focus());
+        }
         let reply = self
             .send_follow(serde_json::json!({
                 "follow": true,
@@ -535,6 +829,9 @@ impl UiaClient {
                 id: p.id.clone(),
                 rect: Self::normalize_box(p, mon),
             }),
+            writes: f.writes,
+            one_line: f.one_line,
+            menu: f.menu,
         }))
     }
 
@@ -542,12 +839,18 @@ impl UiaClient {
     pub async fn list_controls(
         &mut self,
         mon: glide_core::system::MonitorRect,
+        at: Option<(i32, i32)>,
     ) -> Result<(String, Vec<UiaControlItem>), String> {
+        #[cfg(test)]
+        if true {
+            return Ok((String::new(), self.made_up.buttons()));
+        }
         let reply = self
             .send_follow(serde_json::json!({
                 "follow": true,
                 "self": std::process::id(),
                 "named": true,
+                "at": at.map(|(x, y)| serde_json::json!({"x": x, "y": y})),
             }))
             .await?;
         let Some(view) = reply.view else {
@@ -562,6 +865,31 @@ impl UiaClient {
         Ok((view.window, items))
     }
 
+    /// The names on the window in front, to help Whisper with them. `None` when the app takes too long.
+    /// `at` is somewhere on it, when Glide's own bar is in front of it.
+    pub async fn names(&mut self, mon: glide_core::system::MonitorRect, at: Option<(i32, i32)>) -> Option<Vec<String>> {
+        const MOST: Duration = Duration::from_millis(700);
+        let Ok(listed) = tokio::time::timeout(MOST, self.list_controls(mon, at)).await else {
+            // A late answer mustn't be taken for the next one.
+            self.stop().await;
+            return None;
+        };
+        Some(listed.ok()?.1.into_iter().map(|it| it.name).filter(|name| !name.is_empty()).collect())
+    }
+
+    /// The only thing in the app with this window that can be meant by these words, while someone still talks (`alone` in
+    /// `find.rs`). `None` when there is no such thing, or the app is too slow to tell.
+    pub async fn only_one(&mut self, words: &str, window: u64, scale: f64) -> Option<FoundControl> {
+        const MOST: Duration = Duration::from_millis(900);
+        #[cfg(test)]
+        if true {
+            return self.made_up.find(words, "", None, false).found;
+        }
+        let wanted = serde_json::json!({"find": words, "anywhere": true, "alone": true, "window": window, "scale": scale});
+        let slow = self.slow.how_to_ask(window, true, Instant::now()) != Way::Ask;
+        if slow { None } else { self.ask_to_look(&wanted, MOST).await?.found }
+    }
+
     /// Probe the exact UIA control under desktop pixel coordinates `(px_x, px_y)` on `window_id`.
     pub async fn probe_at(
         &mut self,
@@ -570,6 +898,10 @@ impl UiaClient {
         px_y: i32,
         mon: glide_core::system::MonitorRect,
     ) -> Result<Option<UiaControlItem>, String> {
+        #[cfg(test)]
+        if true {
+            return Ok(self.made_up.probe(px_x, px_y));
+        }
         if window_id.is_empty() {
             return Ok(None);
         }
@@ -588,26 +920,107 @@ impl UiaClient {
             .map(|c| Self::convert_control(c, mon)))
     }
 
-    /// Find the thing with `words` on it, at most `reach` pixels from `at`. Without
-    /// a place, it's found only if there is one of it in the app in front.
-    /// A click shouldn't wait long for an app that answers slowly.
-    pub async fn find_named(&mut self, words: &str, at: Option<(i32, i32)>, reach: f64) -> Option<FoundControl> {
+    /// Find the thing with `words` on it, at most `reach` pixels from `at`. Of several, it's
+    /// the one with `beside` beside it. Without a place, it's found only if there is one of it
+    /// in the app in front.
+    pub async fn find(&mut self, (words, beside): (&str, &str), at: Option<(i32, i32)>, reach: f64, scale: f64, pointed: Pointed) -> Answer {
+        #[cfg(test)]
+        if true {
+            return self.made_up.find(words, beside, at, pointed == Pointed::Closely);
+        }
         let (x, y) = at.unwrap_or_default();
-        let question = self.send_follow(serde_json::json!({
-            "follow": true,
-            "self": std::process::id(),
-            "find": words,
-            "x": x,
-            "y": y,
-            "reach": reach,
-            "anywhere": at.is_none(),
-        }));
-        match tokio::time::timeout(std::time::Duration::from_millis(1200), question).await {
-            Ok(reply) => reply.ok()?.found,
+        self.look_for(serde_json::json!({
+            "find": words, "beside": beside, "x": x, "y": y, "reach": reach, "scale": scale, "anywhere": at.is_none(),
+            "exact": pointed == Pointed::Closely, "drag": pointed == Pointed::ToDrag,
+        })).await
+    }
+
+    /// Whether the words are anywhere in the app in front, or in the window at `elsewhere`, and where. They
+    /// may be in several places. `None` when it's too slow to tell.
+    pub async fn is_there(&mut self, words: &str, elsewhere: Option<(i32, i32)>, scale: f64) -> Option<(Awaited, Vec<(i32, i32)>)> {
+        #[cfg(test)]
+        if true {
+            return self.made_up.find(words, "", elsewhere, false).awaited(words);
+        }
+        self.look_for(serde_json::json!({"find": words, "scale": scale, "anywhere": true, "elsewhere": elsewhere})).await.awaited(words)
+    }
+
+    /// Whether they can be seen in the window at a place, or only in the list there. `None` when
+    /// it's too slow to tell.
+    pub async fn can_be_seen(&mut self, words: &str, (x, y): (i32, i32), scale: f64, in_the_list: bool) -> Option<Sight> {
+        #[cfg(test)]
+        if true {
+            return self.made_up.can_be_seen(words, (x, y), in_the_list).sight();
+        }
+        self.look_for(serde_json::json!({"find": words, "x": x, "y": y, "scale": scale, "seen": true, "list": in_the_list})).await.sight()
+    }
+
+    /// Get the app at a place to scroll to something with these words, which it has further down
+    /// or up in the list there, or else in the window. They may also say what a picture looks like,
+    /// unless they are `surely` on it. What is found can be seen now.
+    pub async fn scroll_to(&mut self, words: &str, (x, y): (i32, i32), scale: f64, surely: bool, only_in_the_list: bool) -> Answer {
+        #[cfg(test)]
+        if true {
+            return self.made_up.scroll_to(words, (x, y), surely, only_in_the_list);
+        }
+        self.look_for(serde_json::json!({"find": words, "x": x, "y": y, "scale": scale, "scroll": true, "exact": surely, "list": only_in_the_list})).await
+    }
+
+    async fn look_for(&mut self, mut wanted: serde_json::Value) -> Answer {
+        /// A click shouldn't wait long for an app that answers slowly, and a search looks many times.
+        const FOR_A_CLICK: Duration = Duration::from_millis(2500);
+        const FOR_A_LOOK: Duration = Duration::from_millis(1200);
+        let too_slow = Answer { too_slow: true, ..Default::default() };
+        let (window, a_look) = (window_asked_about(&wanted), wanted["seen"] == true);
+        match self.slow.how_to_ask(window, a_look, Instant::now()) {
+            Way::Leave => return too_slow,
+            Way::OnlyRead => {}
+            Way::Ask => {
+                // The helper takes a while to start.
+                let patience = if a_look && self.child.is_some() { FOR_A_LOOK } else { FOR_A_CLICK };
+                if let Some(answer) = self.ask_to_look(&wanted, patience).await {
+                    self.slow.told(window, a_look);
+                    return answer;
+                }
+                self.slow.took_too_long(window, a_look, Instant::now());
+            }
+        }
+        // The words can be read all the same, and that takes no time from the app. But it can't be
+        // asked to scroll. And what nobody can read there may still have that name.
+        if wanted["scroll"] == true {
+            return too_slow;
+        }
+        wanted["only_read"] = true.into();
+        let patience = if self.child.is_some() { FOR_A_LOOK } else { FOR_A_CLICK };
+        let Some(read) = self.ask_to_look(&wanted, patience).await else {
+            self.slow.hangs(window, Instant::now());
+            return too_slow;
+        };
+        let tells = !read.blind && (a_look || read.found.is_some() || read.several > 0 || read.near.is_some());
+        if tells { read } else { too_slow }
+    }
+
+    /// `None` when there is no answer in time.
+    async fn ask_to_look(&mut self, wanted: &serde_json::Value, patience: Duration) -> Option<Answer> {
+        let question = self.send_follow(serde_json::json!({"follow": true, "self": std::process::id(), "wanted": wanted}));
+        match tokio::time::timeout(patience, question).await {
+            Ok(reply) => reply.ok().map(|reply| reply.answer.unwrap_or_default()),
             Err(_) => {
                 self.stop().await;
                 None
             }
+        }
+    }
+
+    /// Get the window in front to tell what is in it. Browsers only begin to do
+    /// that when someone asks, so it's done before anything is clicked.
+    pub async fn wake(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let question = self.send_follow(serde_json::json!({"follow": true, "self": std::process::id(), "wake": true}));
+        if tokio::time::timeout(std::time::Duration::from_millis(1500), question).await.is_err() {
+            self.stop().await;
         }
     }
 
@@ -625,8 +1038,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_app_that_stays_slow_is_left_alone_for_longer() {
+        let (now, mut slow) = (Instant::now(), SlowApps::default());
+        let later = |seconds| now + Duration::from_secs(seconds);
+        assert_eq!(slow.how_to_ask(7, false, now), Way::Ask);
+        slow.took_too_long(7, false, now);
+        assert_eq!([(7, 9), (7, 11), (8, 1)].map(|(window, at)| slow.how_to_ask(window, false, later(at))), [Way::OnlyRead, Way::Ask, Way::Ask]);
+        slow.took_too_long(7, false, later(11));
+        assert_eq!([100, 140].map(|at| slow.how_to_ask(7, false, later(at))), [Way::OnlyRead, Way::Ask]);
+        // Not even what is at a place.
+        slow.hangs(7, later(20));
+        assert_eq!([21, 31].map(|at| slow.how_to_ask(7, false, later(at))), [Way::Leave, Way::OnlyRead]);
+        slow.told(7, false);
+        assert_eq!(slow.how_to_ask(7, false, later(32)), Way::Ask);
+    }
+
+    /// The AI goes back and forth between an old program and a browser.
+    #[test]
+    fn a_quick_app_makes_nobody_forget_a_slow_one() {
+        let (now, mut slow) = (Instant::now(), SlowApps::default());
+        slow.took_too_long(7, false, now);
+        slow.told(8, false);
+        slow.took_too_long(9, false, now);
+        assert_eq!([7, 8, 9].map(|window| slow.how_to_ask(window, false, now)), [Way::OnlyRead, Way::Ask, Way::OnlyRead]);
+    }
+
+    /// A look at all of a large page gets less time than a question about a place on it.
+    #[test]
+    fn a_page_that_is_slow_to_look_through_can_still_be_scrolled() {
+        let (now, mut slow) = (Instant::now(), SlowApps::default());
+        slow.took_too_long(7, true, now);
+        slow.told(7, false);
+        assert_eq!([true, false].map(|a_look| slow.how_to_ask(7, a_look, now)), [Way::OnlyRead, Way::Ask]);
+        slow.took_too_long(7, false, now);
+        slow.took_too_long(7, true, now);
+        assert_eq!([true, false].map(|a_look| slow.how_to_ask(7, a_look, now)), [Way::OnlyRead, Way::OnlyRead]);
+    }
+
+    #[test]
     fn whisper_leaves_half_of_the_processor_alone() {
         assert_eq!([1, 4, 8, 16, 24, 64].map(whisper_threads), [4, 4, 4, 8, 12, 12]);
+    }
+
+    /// Above and below are counted in how much of a list that shows, and that may get more.
+    #[test]
+    fn a_list_is_the_same_with_more_room_and_stands_where_it_did() {
+        let list = Pane { id: 7, left: 0, top: 100, width: 300, height: 200, above: 1.2, below: 0.005 };
+        let more = Pane { top: 60, height: 240, above: 1.0, ..list };
+        assert!(list.is_the_same(&more) && list.has_gone(&more) < 0.001);
+        assert!((list.has_gone(&Pane { above: 1.5, ..more }) - 0.5).abs() < 0.001);
+        assert!(!list.is_the_same(&Pane { id: 8, ..list }) && list.goes_on(-1) && !list.goes_on(1));
+        // Nobody knows which one it is. Then it's the one in the same place.
+        assert!(list.is_the_same(&Pane { id: 0, ..list }) && !list.is_the_same(&Pane { id: 0, ..more }));
     }
 
     #[test]

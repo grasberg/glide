@@ -33,3 +33,39 @@ macro_rules! tf {
         }
     };
 }
+
+/// The same text in both languages, for what both an AI and a person get to know.
+/// An AI always gets the English one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    pub english: String,
+    pub swedish: String,
+}
+
+impl Said {
+    /// The text in the language that Glide shows.
+    pub fn shown(&self) -> &str {
+        if swedish() {
+            &self.swedish
+        } else {
+            &self.english
+        }
+    }
+
+    /// This and another sentence after it.
+    pub fn and(self, more: Said) -> Said {
+        let join = |a: String, b: String| format!("{}. {b}", a.trim_end_matches('.'));
+        Said { english: join(self.english, more.english), swedish: join(self.swedish, more.swedish) }
+    }
+}
+
+/// Both texts at once: `said!("Opened {name}", "Öppnade {name}")`.
+#[macro_export]
+macro_rules! said {
+    ($english:literal, $swedish:literal $(, $($arg:tt)*)?) => {
+        $crate::lang::Said {
+            english: format!($english $(, $($arg)*)?),
+            swedish: format!($swedish $(, $($arg)*)?),
+        }
+    };
+}
