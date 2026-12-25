@@ -570,12 +570,31 @@ fn score(asked: &Name, entry: &AppEntry) -> Option<i32> {
     (best > 0).then_some(best)
 }
 
+fn is_allowed_system_msc(exe: Option<&Path>) -> bool {
+    let Some(path) = exe else { return false };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    if !matches!(name.as_str(), "devmgmt.msc" | "diskmgmt.msc") {
+        return false;
+    }
+    let Some(sys_root) = std::env::var_os("SystemRoot") else {
+        return false;
+    };
+    let sys32 = Path::new(&sys_root).join("System32");
+    path.parent().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&sys32.to_string_lossy()))
+}
+
 fn entry_allowed(entry: &AppEntry, allow_all: bool) -> bool {
     use crate::commands::is_shell;
     let id = entry.id().unwrap_or_default().to_lowercase();
+    let exe_name = entry.exe_name();
+    let exe_is_shell = exe_name.as_deref().is_some_and(is_shell) && !is_allowed_system_msc(entry.exe.as_deref());
     allow_all
         || !(is_shell(&entry.name)
-            || entry.exe_name().is_some_and(|exe| is_shell(&exe))
+            || exe_is_shell
+            // A desktop shortcut whose target couldn't be resolved could point at a shell or script.
+            || (matches!(entry.target, AppTarget::Shortcut(_)) && entry.exe.is_none())
             // “Run”, where any command can be written, and the terminal in every language.
             || id == "microsoft.windows.shell.rundialog"
             || id.starts_with("microsoft.windowsterminal")
@@ -594,7 +613,15 @@ fn has_windows(exe: &Path) -> bool {
         file.read_exact(&mut at).ok()?;
         file.seek(SeekFrom::Start(u32::from_le_bytes(at).into())).ok()?;
         file.read_exact(&mut head).ok()?;
-        head.starts_with(b"PE\0\0").then(|| u16::from_le_bytes([head[92], head[93]]))
+        if !head.starts_with(b"PE\0\0") {
+            return None;
+        }
+        let opt_size = u16::from_le_bytes([head[20], head[21]]);
+        let magic = u16::from_le_bytes([head[24], head[25]]);
+        if opt_size < 70 || !matches!(magic, 0x10b | 0x20b) {
+            return None;
+        }
+        Some(u16::from_le_bytes([head[92], head[93]]))
     };
     const WITH_WINDOWS: u16 = 2;
     kind() == Some(WITH_WINDOWS)
@@ -696,10 +723,16 @@ pub fn warm_app_index() {
 fn renew_in_background() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static BUSY: AtomicBool = AtomicBool::new(false);
+    struct Reset(&'static AtomicBool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
     if !BUSY.swap(true, Ordering::SeqCst) {
         std::thread::spawn(|| {
+            let _reset = Reset(&BUSY);
             warm_app_index();
-            BUSY.store(false, Ordering::SeqCst);
         });
     }
 }
@@ -1062,7 +1095,7 @@ fn read_reg_string(
     value_name: &str,
 ) -> Option<String> {
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, KEY_READ,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, KEY_READ, REG_EXPAND_SZ, REG_SZ,
     };
     let wsub = to_wide(subkey);
     let wval = to_wide(value_name);
@@ -1083,7 +1116,7 @@ fn read_reg_string(
             &mut bytes,
         );
         RegCloseKey(hkey);
-        if rc != 0 || bytes < 2 {
+        if rc != 0 || bytes < 2 || !matches!(ty, REG_SZ | REG_EXPAND_SZ) {
             return None;
         }
         let units = (bytes as usize / 2).min(buf.len());
@@ -1638,5 +1671,19 @@ mod tests {
         assert_eq!(bounded_edit_distance("chrome", "chorme", 1), Some(1));
         assert_eq!(bounded_edit_distance("discord", "disocrd", 2), Some(1));
         assert_eq!(bounded_edit_distance("chrome", "notepad", 2), None);
+    }
+
+    #[test]
+    fn entry_allowed_blocks_scripts_and_unresolved_shortcuts() {
+        let mut bat = start("Backup", "Backup", r"C:\tools\backup.bat");
+        bat.target = AppTarget::Shortcut(PathBuf::from(r"C:\Users\me\Desktop\backup.lnk"));
+        assert!(!entry_allowed(&bat, false));
+        assert!(entry_allowed(&bat, true));
+
+        let mut unresolved = start("Mystery", "Mystery", "");
+        unresolved.target = AppTarget::Shortcut(PathBuf::from(r"C:\Users\me\Desktop\mystery.lnk"));
+        unresolved.exe = None;
+        assert!(!entry_allowed(&unresolved, false));
+        assert!(entry_allowed(&unresolved, true));
     }
 }

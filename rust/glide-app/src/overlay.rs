@@ -91,22 +91,31 @@ impl OverlayHandle {
         let (tx, rx) = mpsc::channel::<OverlayCmd>();
         let hwnd_raw = Arc::new(Mutex::new(0isize));
         let hwnd_bg = hwnd_raw.clone();
+        let asking = Arc::new(AtomicBool::new(false));
+        let asking_bg = asking.clone();
 
         #[cfg(windows)]
         std::thread::Builder::new()
             .name("glide-overlay".into())
             .spawn(move || {
                 #[cfg(not(test))]
-                win_impl::run_overlay_thread(rx, hwnd_bg, allow_capture);
+                win_impl::run_overlay_thread(rx, hwnd_bg, allow_capture, asking_bg);
                 // Nothing of a test shows on the screen.
                 #[cfg(test)]
-                let _ = (&hwnd_bg, allow_capture, rx.iter().count());
+                let _ = (&hwnd_bg, allow_capture, asking_bg, rx.iter().count());
             })
             .ok();
 
-        Self::new(tx, hwnd_raw)
+        Self {
+            tx,
+            hwnd_raw,
+            theme: Arc::default(),
+            shown: Arc::default(),
+            asking,
+        }
     }
 
+    #[cfg(test)]
     fn new(tx: mpsc::Sender<OverlayCmd>, hwnd_raw: Arc<Mutex<isize>>) -> Self {
         Self {
             tx,
@@ -120,37 +129,64 @@ impl OverlayHandle {
     /// Nothing may be drawn while a question is up: an AI's label could cover
     /// it or look like part of it (ASK-4).
     pub fn set_asking(&self, asking: bool) {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
         self.asking.store(asking, Ordering::SeqCst);
         if asking {
-            self.clear();
+            shown.number += 1;
+            shown.drawing = false;
+            let _ = self.tx.send(OverlayCmd::Clear);
+            drop(shown);
+            self.wake();
         }
     }
 
     /// Show a drawing that stays. Returns its number.
     pub fn show_drawing(&self, mon: MonitorRect, annotations: Vec<OverlayAnnotation>) -> u64 {
-        self.show(mon, Vec::new(), annotations, false);
-        let mut shown = self.shown.lock().unwrap();
-        shown.drawing = !self.asking.load(Ordering::SeqCst);
-        shown.number
+        let theme = self.theme.lock().map(|t| *t).unwrap_or_default();
+        let (number, wake) = {
+            let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+            let is_asking = self.asking.load(Ordering::SeqCst);
+            let annotations = if is_asking { Vec::new() } else { annotations };
+            shown.number += 1;
+            shown.drawing = !is_asking;
+            let _ = self.tx.send(OverlayCmd::Render {
+                mon,
+                badges: Vec::new(),
+                annotations,
+                active_border: false,
+                cursor: None,
+                theme,
+            });
+            (shown.number, true)
+        };
+        if wake {
+            self.wake();
+        }
+        number
     }
 
     /// Is there a drawing on the screen? With a number: is it still that one?
     pub fn drawing_is_up(&self, number: Option<u64>) -> bool {
-        let shown = self.shown.lock().unwrap();
+        let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
         shown.drawing && number.is_none_or(|n| n == shown.number)
     }
 
     /// Take away a drawing, but nothing else.
     pub fn clear_drawing(&self, number: Option<u64>) {
-        if self.drawing_is_up(number) {
-            self.clear();
+        let should_clear = {
+            let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+            if shown.drawing && number.is_none_or(|n| n == shown.number) {
+                shown.number += 1;
+                shown.drawing = false;
+                let _ = self.tx.send(OverlayCmd::Clear);
+                true
+            } else {
+                false
+            }
+        };
+        if should_clear {
+            self.wake();
         }
-    }
-
-    fn changed(&self) {
-        let mut shown = self.shown.lock().unwrap();
-        shown.number += 1;
-        shown.drawing = false;
     }
 
     pub fn set_theme(&self, accent: (u8, u8, u8), bg: (u8, u8, u8), text: (u8, u8, u8)) {
@@ -178,22 +214,30 @@ impl OverlayHandle {
         cursor: Option<AiCursor>,
     ) {
         let theme = self.theme.lock().map(|t| *t).unwrap_or_default();
-        let annotations = if self.asking.load(Ordering::SeqCst) { Vec::new() } else { annotations };
-        self.changed();
-        let _ = self.tx.send(OverlayCmd::Render {
-            mon,
-            badges,
-            annotations,
-            active_border,
-            cursor,
-            theme,
-        });
+        {
+            let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+            let annotations = if self.asking.load(Ordering::SeqCst) { Vec::new() } else { annotations };
+            shown.number += 1;
+            shown.drawing = false;
+            let _ = self.tx.send(OverlayCmd::Render {
+                mon,
+                badges,
+                annotations,
+                active_border,
+                cursor,
+                theme,
+            });
+        }
         self.wake();
     }
 
     pub fn clear(&self) {
-        self.changed();
-        let _ = self.tx.send(OverlayCmd::Clear);
+        {
+            let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+            shown.number += 1;
+            shown.drawing = false;
+            let _ = self.tx.send(OverlayCmd::Clear);
+        }
         self.wake();
     }
 
@@ -263,6 +307,7 @@ mod win_impl {
         rx: mpsc::Receiver<OverlayCmd>,
         hwnd_out: Arc<Mutex<isize>>,
         allow_capture: bool,
+        asking: Arc<AtomicBool>,
     ) {
         glide_core::system::set_dpi_aware();
 
@@ -336,6 +381,11 @@ mod win_impl {
                                 cursor,
                                 theme,
                             } => {
+                                let annotations = if asking.load(Ordering::SeqCst) {
+                                    Vec::new()
+                                } else {
+                                    annotations
+                                };
                                 if badges.is_empty()
                                     && annotations.is_empty()
                                     && !active_border
@@ -672,8 +722,8 @@ mod win_impl {
         let Some(mut surface) = Surface::new(w, h) else {
             return;
         };
+        let scale = glide_core::system::monitor_scale(mon);
         if !annotations.is_empty() {
-            let scale = glide_core::system::monitor_scale(mon);
             paint_drawing(&mut surface, annotations, theme, scale);
         }
         let mem_dc = surface.dc;
@@ -690,21 +740,23 @@ mod win_impl {
             } else {
                 (ar, ag, ab)
             };
-            stroke_rect(buf, w, h, 0, 0, w as i32, h as i32, 4, er, eg, eb, 215);
+            let border = (4.0 * scale).round().max(2.0) as i32;
+            stroke_rect(buf, w, h, 0, 0, w as i32, h as i32, border, er, eg, eb, 215);
         }
 
-        let font = segoe(18);
+        let font = segoe((18.0 * scale).round().max(12.0) as i32);
         let old_font = SelectObject(mem_dc, font);
         SetBkMode(mem_dc, TRANSPARENT as i32);
 
         // 2. Numbered UIA badges (`1..=48`) in sea-ink + signal-yellow
         for b in badges {
-            let bw = if b.index >= 10 { 30 } else { 26 };
-            let bh = 24;
+            let bw = ((if b.index >= 10 { 30.0 } else { 26.0 }) * scale).round() as i32;
+            let bh = (24.0 * scale).round() as i32;
+            let stroke_w = (2.0 * scale).round().max(1.0) as i32;
             let lx = (b.px - bw / 2).clamp(2, (w as i32 - bw - 2).max(2));
             let ly = (b.py - bh / 2).clamp(2, (h as i32 - bh - 2).max(2));
             fill_rect(buf, w, h, lx, ly, bw, bh, br, bg, bb, 245);
-            stroke_rect(buf, w, h, lx, ly, bw, bh, 2, ar, ag, ab, 255);
+            stroke_rect(buf, w, h, lx, ly, bw, bh, stroke_w, ar, ag, ab, 255);
             SetTextColor(mem_dc, accent_cref);
             let txt = b.index.to_string();
             let wide: Vec<u16> = txt.encode_utf16().collect();
@@ -721,6 +773,8 @@ mod win_impl {
                 &mut r,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
             );
+            // Flush GDI before reading DIB pixels to restore alpha.
+            GdiFlush();
             restore_text_alpha(buf, w, h, lx, ly, bw, bh);
         }
 
@@ -744,7 +798,6 @@ mod win_impl {
 
         SelectObject(mem_dc, old_font);
         DeleteObject(font);
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         UpdateLayeredWindow(
             hwnd,
             ptr::null_mut(),
@@ -756,6 +809,7 @@ mod win_impl {
             &blend,
             ULW_ALPHA,
         );
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 
     #[cfg(test)]

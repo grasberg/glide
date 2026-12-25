@@ -368,7 +368,8 @@ impl AppConfig {
                 return cfg;
             }
         };
-        let mut saved: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let mut saved: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
         let must_choose = from_several_ais(&mut saved);
         let mut unread = !saved.is_object();
         let mut cfg: Self = serde_json::from_value(saved.clone()).unwrap_or_else(|_| {
@@ -382,6 +383,7 @@ impl AppConfig {
         if must_choose {
             cfg.must_choose = true;
             cfg.setup_done = false;
+            cfg.allow_all = false;
             // A new AI starts with questions, whatever the one before was allowed to do.
             if cfg.review == ReviewMode::Never {
                 cfg.review = ReviewMode::Matters;
@@ -406,20 +408,10 @@ impl AppConfig {
         self.save_to(&Self::config_path())
     }
 
-    pub fn save_to(&self, path: &PathBuf) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| tf!("Could not create config dir: {e}", "Mappen för inställningar kunde inte skapas: {e}"))?;
-        }
+    pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| tf!("Could not serialize config: {e}", "Inställningarna kunde inte skrivas om: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json.as_bytes()).map_err(|e| tf!("Could not write config: {e}", "Inställningarna kunde inte skrivas: {e}"))?;
-        // Windows rename fails if target exists in some older layers; remove first if rename fails.
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp, path).map_err(|e| tf!("Could not commit config: {e}", "Inställningarna kunde inte sparas: {e}"))?;
-        }
-        Ok(())
+        write_atomic(path, json.as_bytes()).map_err(|e| tf!("Could not save config: {e}", "Inställningarna kunde inte sparas: {e}"))
     }
 
     /// Whose key is saved, when it clearly isn't Google's.
@@ -453,19 +445,27 @@ impl AppConfig {
 
     /// Whether there is a key and where it comes from. Never the key itself.
     pub fn api_key_status(&self) -> String {
-        if self.api_key().is_none() {
-            return if self.saved_foreign_owner().is_some() {
-                t("Wrong key", "Fel nyckel")
-            } else {
-                t("Missing", "Saknas")
-            }
-            .to_string();
+        let saved_valid = self
+            .encrypted_keys
+            .get(KEY_ID)
+            .and_then(|c| glide_core::system::dpapi_decrypt(c).ok())
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty() && foreign_key_owner(k).is_none());
+        if saved_valid.is_some() {
+            return t("Saved (encrypted)", "Sparad (krypterad)").to_string();
         }
-        if self.encrypted_keys.contains_key(KEY_ID) {
-            t("Saved (encrypted)", "Sparad (krypterad)").to_string()
+        let env_valid = key_from_environment()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty() && foreign_key_owner(k).is_none());
+        if env_valid.is_some() {
+            return tf!("From env {KEY_ENV}", "Från miljövariabeln {KEY_ENV}");
+        }
+        if self.saved_foreign_owner().is_some() {
+            t("Wrong key", "Fel nyckel")
         } else {
-            tf!("From env {KEY_ENV}", "Från miljövariabeln {KEY_ENV}")
+            t("Missing", "Saknas")
         }
+        .to_string()
     }
 
     /// The saved key, or else the one in the environment. A key that clearly
@@ -484,6 +484,13 @@ impl AppConfig {
         if trimmed.is_empty() {
             self.encrypted_keys.remove(KEY_ID);
             return Ok(());
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(t(
+                "Not saved. The key contains invalid control characters.",
+                "Inte sparad. Nyckeln innehåller ogiltiga kontrolltecken.",
+            )
+            .to_string());
         }
         if let Some(owner) = foreign_key_owner(trimmed) {
             return Err(tf!(
@@ -520,12 +527,21 @@ impl WorkflowStore {
             items: BTreeMap<String, serde_json::Value>,
         }
         let Ok(raw) = fs::read_to_string(path) else { return Self::default() };
-        let all = serde_json::from_str::<Unread>(&raw).map(|all| all.items);
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let all = serde_json::from_str::<Unread>(raw).map(|all| all.items);
         let mut lost = all.is_err();
         let mut items = BTreeMap::new();
         for (name, steps) in all.unwrap_or_default() {
-            match serde_json::from_value(steps) {
-                Ok(steps) => drop(items.insert(name, steps)),
+            match serde_json::from_value::<Vec<glide_core::validate::Step>>(steps) {
+                Ok(mut parsed) => {
+                    let ok = glide_core::validate::validate_steps_with_options(&mut parsed, false, false).is_ok()
+                        && !parsed.iter().any(|s| matches!(s.action.as_str(), "click" | "double_click" | "right_click" | "drag"));
+                    if ok {
+                        items.insert(name, parsed);
+                    } else {
+                        lost = true;
+                    }
+                }
                 Err(_) => lost = true,
             }
         }
@@ -538,14 +554,39 @@ impl WorkflowStore {
     pub fn save(&self) -> Result<(), String> {
         let path = AppConfig::workflows_path();
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&path);
-            fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        write_atomic(&path, json.as_bytes())
     }
+}
+
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("glide"),
+        std::process::id(),
+        n
+    );
+    let tmp = path.with_file_name(tmp_name);
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = replace_file(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn replace_file(tmp: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    fs::rename(tmp, dst).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

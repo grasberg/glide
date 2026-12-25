@@ -155,7 +155,10 @@ fn cost_name(kind: &str) -> &str {
 
 struct PendingApproval {
     prompt: ApprovalPrompt,
+    /// When the request was created (used for timeout and scroll salt).
     shown_at: Instant,
+    /// First painted frame where the approval window is visible at full `BAR_SHEET_W` width (ASK-9).
+    visible_since: Option<Instant>,
     /// Every word has been on screen, so it can be allowed (ASK-9).
     read: bool,
     /// They said yes aloud, which isn't enough (ASK-1).
@@ -187,15 +190,23 @@ fn approval_text_height(detail: &str) -> f32 {
 }
 
 fn parse_hotkey(spec: &str) -> HotKey {
-    let lower = spec.to_ascii_lowercase();
-    let mods = if lower.contains("ctrl") && lower.contains("shift") {
-        Modifiers::CONTROL | Modifiers::SHIFT
-    } else if lower.contains("alt") {
-        Modifiers::ALT
-    } else {
-        Modifiers::CONTROL
-    };
-    HotKey::new(Some(mods), Code::Space)
+    let mut mods = Modifiers::empty();
+    let mut code = Code::Space;
+    for part in spec.split('+').map(|p| p.trim().to_ascii_lowercase()) {
+        match part.as_str() {
+            "ctrl" | "control" | "primary" => mods |= Modifiers::CONTROL,
+            "alt" | "opt" | "option" => mods |= Modifiers::ALT,
+            "shift" => mods |= Modifiers::SHIFT,
+            "meta" | "win" | "super" => mods |= Modifiers::META,
+            "space" => code = Code::Space,
+            "enter" => code = Code::Enter,
+            _ => {}
+        }
+    }
+    if mods.is_empty() {
+        mods = Modifiers::CONTROL;
+    }
+    HotKey::new(Some(mods), code)
 }
 
 /// Hands what happens outside the window to `update`, and asks for a frame so that it's
@@ -506,6 +517,9 @@ impl GlideApp {
     }
 
     fn save_config_now(&mut self) {
+        if self.is_preview {
+            return;
+        }
         let hk_changed = self.draft_cfg.hotkey != self.cfg.hotkey;
         self.cfg = self.draft_cfg.clone();
         if hk_changed {
@@ -523,6 +537,8 @@ impl GlideApp {
     }
 
     fn update_global_hotkey(&mut self, new_spec: &str) {
+        self.runtime.person.shortcut.store(false, Ordering::SeqCst);
+        self.held_since = None;
         if let Some(ref mgr) = self.hotkey_mgr {
             if let Some(old) = self.active_hotkey.take() {
                 let _ = mgr.unregister(old);
@@ -550,6 +566,7 @@ impl GlideApp {
     /// Back to the bar, or to what has gone wrong meanwhile.
     fn leave_page(&mut self) {
         self.keep_instructions();
+        self.draft_key_input.clear();
         // It may have been about something that has worked since then.
         let unseen = std::mem::take(&mut self.unseen_error) && self.error_text.is_some();
         self.view = if unseen { ActiveView::Reply } else { ActiveView::Bar };
@@ -616,6 +633,7 @@ impl GlideApp {
                     self.pending_approval = Some(PendingApproval {
                         prompt,
                         shown_at: Instant::now(),
+                        visible_since: None,
                         read: false,
                         said_yes: false,
                     });
@@ -1194,10 +1212,20 @@ impl GlideApp {
     // Approval Sheet
     // ========================================================================
     fn draw_approval_sheet(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let Some(ref pending) = self.pending_approval else {
+        let vp_w = ctx.input(|i| i.screen_rect().width());
+        let width_ok = (vp_w - BAR_SHEET_W).abs() <= 2.0;
+        let visible_now = self.visible && width_ok;
+        let Some(ref mut pending) = self.pending_approval else {
             self.view = ActiveView::Bar;
             return;
         };
+        if !width_ok {
+            // Do not keep scroll-read or settle state from a wider layout (e.g. Setup 600px -> 392px).
+            pending.read = false;
+            pending.visible_since = None;
+        } else if visible_now && pending.visible_since.is_none() {
+            pending.visible_since = Some(Instant::now());
+        }
 
         let elapsed = pending.shown_at.elapsed();
         let remaining = (APPROVAL_TIMEOUT_SECS - elapsed.as_secs_f32()).max(0.0);
@@ -1205,7 +1233,10 @@ impl GlideApp {
             self.resolve_approval(false);
             return;
         }
-        let settled = elapsed >= Duration::from_millis(APPROVAL_SETTLE_MS);
+        let settled = visible_now
+            && pending
+                .visible_since
+                .is_some_and(|at| at.elapsed() >= Duration::from_millis(APPROVAL_SETTLE_MS));
         let (read, said_yes) = (pending.read, pending.said_yes);
         // Someone pressed Stop in the meantime.
         if pending.prompt.reply.is_closed() {
@@ -1217,7 +1248,8 @@ impl GlideApp {
             self.resolve_approval(false);
             return;
         }
-        if settled
+        if visible_now
+            && settled
             && read
             && ui.input(|i| {
                 i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Enter)
@@ -1302,7 +1334,9 @@ impl GlideApp {
             });
 
         if let Some(p) = self.pending_approval.as_mut() {
-            p.read |= at_end;
+            if visible_now {
+                p.read |= at_end;
+            }
         }
         if let Some(allow) = decision {
             self.resolve_approval(allow);
@@ -2479,7 +2513,7 @@ impl eframe::App for GlideApp {
         // takes a moment to come in front.
         let clicked = |lately: Duration| self.field_clicked.is_some_and(|at| at.elapsed() < lately);
         let writing = clicked(Duration::from_millis(300))
-            || glide_core::system::active_window() == self.own_hwnd
+            || (self.own_hwnd != 0 && glide_core::system::active_window() == self.own_hwnd)
                 && ctx.wants_keyboard_input()
                 && (!self.prompt_input.is_empty() || clicked(Duration::from_secs(5)));
         self.runtime.person.writing.store(writing && self.visible, Ordering::SeqCst);
@@ -2488,6 +2522,7 @@ impl eframe::App for GlideApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.keep_instructions();
         let _ = self.runtime.cmd_tx.send(AppCommand::Shutdown);
+        self.runtime.join_shutdown();
     }
 }
 
@@ -2588,6 +2623,7 @@ impl GlideApp {
                         },
                     },
                     shown_at: Instant::now(),
+                    visible_since: None,
                     read: false,
                     said_yes: false,
                 });
@@ -2662,6 +2698,7 @@ fn main() -> eframe::Result<()> {
         std::process::exit(run_headless_check());
     }
     let allow_capture = args.iter().any(|a| a == "--allow-capture");
+    let start_in_tray = args.iter().any(|a| a == "--tray");
     // Only a look at one of the pages, beside the one that runs.
     let only_a_look = args.iter().any(|a| a.starts_with("--preview"));
     if !only_a_look && !glide_core::system::is_the_only_one(ONLY_ONE) {
@@ -2723,6 +2760,7 @@ fn main() -> eframe::Result<()> {
         .with_position(init_pos)
         .with_decorations(false)
         .with_always_on_top()
+        .with_visible(!start_in_tray || starts_setup)
         // Win+D and Win+M would take it away too, and a question with it.
         .with_minimize_button(false)
         .with_resizable(false);
@@ -2865,6 +2903,7 @@ mod ui_tests {
                 audio_level: Default::default(),
                 last_target_hwnd: Default::default(),
                 person: Default::default(),
+                worker: Default::default(),
                 mic: tokio::sync::mpsc::unbounded_channel().0,
                 overlay: crate::overlay::OverlayHandle::spawn(false),
             };

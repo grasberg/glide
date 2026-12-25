@@ -127,7 +127,7 @@ impl Reader {
             sheet[row(to)].copy_from_slice(&bgra[row(from)]);
         }
         let (sheet, w, h) = half_as_large_again(&sheet, w as usize, h as usize);
-        let mut lines = self.read(&sheet, w, h, true).unwrap_or_default();
+        let mut lines = self.read(&sheet, w, h, false).unwrap_or_default();
         for word in lines.iter_mut().flatten() {
             let r = &word.rect;
             let r = RECT { left: r.left * 2 / 3 - EDGE, top: r.top * 2 / 3 - EDGE, right: r.right * 2 / 3 - EDGE, bottom: r.bottom * 2 / 3 - EDGE };
@@ -190,7 +190,7 @@ impl Reader {
                 }
                 // A line belongs to the part that its middle is in. One right between two may be in both.
                 let middle = words.iter().map(|word| word.rect.top + word.rect.bottom).sum::<i32>() / (2 * words.len().max(1) as i32);
-                if n == 1 || (its.start - 3..its.end + 3).contains(&middle) {
+                if n == 1 || (its.start..its.end).contains(&middle) {
                     lines.push(words);
                 }
             }
@@ -303,6 +303,10 @@ fn half_as_large_again(bgra: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usiz
 /// A part of the screen, without Glide's own windows.
 fn capture(area: RECT) -> Option<Vec<u8>> {
     let (w, h) = (area.right - area.left, area.bottom - area.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     unsafe {
         let screen = GetDC(None);
         let dc = CreateCompatibleDC(screen);
@@ -320,7 +324,7 @@ fn capture(area: RECT) -> Option<Vec<u8>> {
             },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        let mut bgra = vec![0u8; byte_len];
         let rows = GetDIBits(dc, bitmap, 0, h as u32, Some(bgra.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
         SelectObject(dc, before);
         let _ = DeleteObject(bitmap);

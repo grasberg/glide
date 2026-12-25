@@ -180,8 +180,7 @@ impl Voice {
     /// So long what someone has said is kept, for a line that breaks.
     const KEPT: Duration = Duration::from_secs(10);
 
-    pub fn begins(&self, now: Instant) {
-        let mut talk = self.0.lock().unwrap();
+    fn begins_locked(talk: &mut Talk, now: Instant) {
         if !talk.talking {
             *talk = Talk {
                 times: talk.times + 1,
@@ -205,8 +204,7 @@ impl Voice {
         }
     }
 
-    pub fn ends(&self, now: Instant) {
-        let mut talk = self.0.lock().unwrap();
+    fn ends_locked(talk: &mut Talk, now: Instant) {
         if std::mem::take(&mut talk.talking) {
             talk.ended = Some(now);
             // Without that, the call may come before the words that led to it.
@@ -216,23 +214,37 @@ impl Voice {
         }
     }
 
+    fn has_words_for_locked(talk: &Talk, now: Instant) -> u64 {
+        // A voice that has only just begun is something else, such as a cough. So is one that goes on, or
+        // has just ended, when there are words to come for the one before it.
+        let are_late = talk.before.is_some_and(|at| now - at < Self::FOR_WORDS);
+        let goes_on = talk.talking || talk.ended.is_some_and(|at| now - at < Self::AN_ANSWER_TAKES);
+        talk.times - u64::from(talk.has_just_begun(now) || (goes_on && are_late))
+    }
+
+    pub fn begins(&self, now: Instant) {
+        let mut talk = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::begins_locked(&mut talk, now);
+    }
+
+    pub fn ends(&self, now: Instant) {
+        let mut talk = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ends_locked(&mut talk, now);
+    }
+
     /// Google has heard a voice too. That counts even if the microphone didn't
     /// find it loud enough.
     pub fn google_hears(&self, now: Instant) {
-        let same = {
-            let mut talk = self.0.lock().unwrap();
-            talk.sounds = 0;
-            let lately = talk.ended.max(talk.began).is_some_and(|at| now - at < Self::ONE_SENTENCE);
-            // What has gone on for longer is music or the like, and this is someone else.
-            // When the words have come, or Google has heard the end, this is something more.
-            let same = lately && !talk.settled && talk.google_heard.is_none();
-            talk.talking &= same;
-            same
-        };
+        let mut talk = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        talk.sounds = 0;
+        let lately = talk.ended.max(talk.began).is_some_and(|at| now - at < Self::ONE_SENTENCE);
+        // What has gone on for longer is music or the like, and this is someone else.
+        // When the words have come, or Google has heard the end, this is something more.
+        let same = lately && !talk.settled && talk.google_heard.is_none();
+        talk.talking &= same;
         if !same {
-            self.begins(now);
+            Self::begins_locked(&mut talk, now);
         }
-        let mut talk = self.0.lock().unwrap();
         (talk.google_tells, talk.told, talk.google_hears, talk.google_heard) = (true, true, true, None);
         talk.is_a_voice();
     }
@@ -240,15 +252,14 @@ impl Voice {
     /// Google hears that they have stopped. It waits for a second or so first, and they may have gone on
     /// since then. That is something new for it, too.
     pub fn google_heard(&self, now: Instant) {
-        let mut talk = self.0.lock().unwrap();
+        let mut talk = self.0.lock().unwrap_or_else(|e| e.into_inner());
         talk.google_hears = false;
         if talk.has_just_begun(now) && !talk.told {
             talk.known = false;
             talk.before = (talk.worded + 1 < talk.times).then_some(now);
         } else {
             talk.google_heard = Some(now);
-            drop(talk);
-            self.ends(now);
+            Self::ends_locked(&mut talk, now);
         }
     }
 
@@ -277,8 +288,9 @@ impl Voice {
     /// The microphone is off. The words for the last thing they said may be on their way, and hold
     /// the steps still as usual.
     pub fn hears_no_more(&self, now: Instant) {
-        self.ends(now);
-        self.0.lock().unwrap().off = Some(now);
+        let mut talk = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ends_locked(&mut talk, now);
+        talk.off = Some(now);
     }
 
     /// Since when the microphone is off, if they haven't said anything after that.
@@ -317,28 +329,23 @@ impl Voice {
 
     /// Which of the things that they have said Google has put into words, when some come now.
     pub fn has_words_for(&self, now: Instant) -> u64 {
-        let talk = self.0.lock().unwrap();
-        // A voice that has only just begun is something else, such as a cough. So is one that goes on, or
-        // has just ended, when there are words to come for the one before it.
-        let are_late = talk.before.is_some_and(|at| now - at < Self::FOR_WORDS);
-        let goes_on = talk.talking || talk.ended.is_some_and(|at| now - at < Self::AN_ANSWER_TAKES);
-        talk.times - u64::from(talk.has_just_begun(now) || (goes_on && are_late))
+        let talk = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::has_words_for_locked(&talk, now)
     }
 
     /// The words have come. Returns whether they are newer than something asked for
     /// at `asked`, when `heard` was the number. The words that led to it usually
     /// come right after it.
     pub fn words_came(&self, heard: u64, asked: Instant, now: Instant) -> bool {
-        let times = self.has_words_for(now);
-        let mut talk = self.0.lock().unwrap();
+        let mut talk = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let times = Self::has_words_for_locked(&talk, now);
         talk.sounds = 0;
         if times == talk.times {
             talk.settled = true;
             talk.is_a_voice();
         }
         talk.worded = talk.worded.max(times);
-        drop(talk);
-        self.are_newer(heard, asked, now)
+        talk.worded > heard || now - asked > Duration::from_millis(2500)
     }
 
     /// The same for something else that waits, when the words have been counted.

@@ -232,7 +232,7 @@ fn cost_regexes() -> &'static CostRegexes {
 
         CostRegexes {
             harmless: Regex::new(
-                r"(?i)^(?:orders|order (?:by|history)|posts$|bookings$|payments?$|shared|move (?:up|down))",
+                r"(?i)^(?:orders|order (?:by|history)|posts|bookings|payments?|shared|move (?:up|down))$",
             )
             .unwrap(),
             latin_set: RegexSet::new(&latin_pats).unwrap(),
@@ -245,14 +245,14 @@ fn cost_regexes() -> &'static CostRegexes {
                 ("agree", Regex::new(&latin_pats[4]).unwrap()),
             ],
             terminals: Regex::new(
-                r"(?i)terminal|iterm|warp|ghostty|kitty|alacritty|wezterm|hyper|tabby|rio\b|^(?:cmd|powershell|pwsh|conhost|wsl|bash|putty|mintty|openconsole)(?:\.exe)?$|vscode|^code(?: - insiders)?(?:\.exe)?$|cursor|todesktop|windsurf|vscodium|zed|^(?:trae|kiro|antigravity)(?:\.exe)?$|jetbrains|idea64|pycharm|webstorm",
+                r"(?i)terminal|\b(?:iterm|warp|ghostty|kitty|alacritty|wezterm|hyper|tabby|rio|vscode|cursor|todesktop|windsurf|vscodium|zed|jetbrains|idea64|pycharm|webstorm)\b|^(?:cmd|powershell|powershell_ise|pwsh|conhost|openconsole|wsl|bash|sh|zsh|fish|nu|git-bash|git-cmd|putty|mintty|conemu|cmder|cscript|wscript|mshta|regedit|regedt32|reg|diskpart|schtasks|certutil|bitsadmin|rundll32|regsvr32|mmc|msiexec|forfiles|pcalua|msconfig|pythonw|code(?: - insiders)?|trae|kiro|antigravity)(?:\.exe)?$",
             )
             .unwrap(),
             messengers: Regex::new(
-                r"(?i)mobilesms|whatsapp|telegram|signal|slack|discord|teams|messenger|wechat|xinwechat|line\b|kakao|viber|skype|zoom|lark|feishu|dingtalk",
+                r"(?i)\b(?:mobilesms|whatsapp|telegram|signal|slack|discord|teams|messenger|wechat|xinwechat|line|kakao|viber|skype|zoom|lark|feishu|dingtalk)\b",
             )
             .unwrap(),
-            mail: Regex::new(r"(?i)apple\.mail|outlook|thunderbird|spark|airmail|olk(?:\.exe)?$")
+            mail: Regex::new(r"(?i)\b(?:apple\.mail|outlook|thunderbird|spark|airmail)\b|^olk(?:\.exe)?$")
                 .unwrap(),
             files: Regex::new(r"(?i)apple\.finder|^explorer(?:\.exe)?$").unwrap(),
             editing: Regex::new(
@@ -300,6 +300,25 @@ pub fn named_cost(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return None;
     }
+    let normalized: std::borrow::Cow<'_, str> = if name.chars().any(|c| c != ' ' && c.is_whitespace()) || name.contains("  ") {
+        let mut s = String::with_capacity(name.len());
+        let mut in_ws = false;
+        for ch in name.trim().chars() {
+            if ch.is_whitespace() {
+                if !in_ws {
+                    s.push(' ');
+                    in_ws = true;
+                }
+            } else {
+                s.push(ch);
+                in_ws = false;
+            }
+        }
+        std::borrow::Cow::Owned(s)
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
+    let name = normalized.as_ref();
     let re = cost_regexes();
     if re.harmless.is_match(name) {
         return None;
@@ -336,6 +355,10 @@ pub fn only_shows(name: &str) -> bool {
         "ring", "call", "svara", "answer", "spela", "play", "pausa", "pause", "record", "anslut", "connect", "koppla", "disconnect", "lägg", "add",
         "följ", "follow", "unfollow", "gilla", "like", "rösta", "vote", "anmäl", "join", "gå", "lämna", "leave", "ångra", "undo", "gör", "redo", "klipp", "cut",
         "klistra", "paste", "skriv", "print", "aktivera", "enable", "inaktivera", "disable", "av", "off", "på", "on", "lås", "lock", "blockera", "block",
+        // Defense-in-depth alongside `named_cost`: never click destructive, payment, or send controls early.
+        "pay", "buy", "purchase", "order", "book", "reserve", "checkout", "betala", "köp", "köpa", "beställ", "beställa", "boka", "reservera",
+        "delete", "remove", "erase", "uninstall", "trash", "discard", "radera", "bort", "ta", "släng", "avinstallera",
+        "send", "post", "publish", "share", "submit", "skicka", "publicera", "dela", "flytta", "move", "rename", "install", "installera", "approve", "godkänn",
     ];
     let lower = name.to_lowercase();
     let mut words = lower.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).peekable();
@@ -408,10 +431,13 @@ fn key_cost(text: &str, effect: Option<&str>, app_id: Option<&str>) -> Option<&'
             return None;
         }
         let re = cost_regexes();
-        if chord == "delete" && app_id.is_some_and(|id| !re.files.is_match(id)) {
+        if chord == "delete" && app_id.is_some_and(|id| !re.files.is_match(id) && !re.mail.is_match(id)) {
             return None;
         }
         return Some("delete");
+    }
+    if chord == "alt+f4" {
+        return Some("unknown");
     }
     let re = cost_regexes();
     if !re.commands.is_match(&chord) {
@@ -732,6 +758,12 @@ mod tests {
         for app in ["Code.exe", "code - insiders.exe", "VSCodium.exe", "Cursor.exe", "Windsurf.exe", "Zed.exe", "Kiro.exe", "Antigravity.exe"] {
             assert!(is_an_editor(app) && is_a_terminal(app), "{app}");
         }
+        assert!(is_a_terminal("powershell_ise.exe"));
+        assert!(is_a_terminal("git-bash.exe"));
+        assert!(is_a_terminal("cscript.exe"));
+        assert!(is_a_terminal("regedit.exe"));
+        assert!(is_a_terminal("mmc.exe"));
+        assert!(is_a_terminal("pythonw.exe"));
         for app in ["notepad.exe", "WINWORD.EXE", "codeblocks.exe", "CursorFX.exe", "WindowsTerminal.exe", "barcode.exe", ""] {
             assert!(!is_an_editor(app), "{app}");
         }
@@ -751,6 +783,14 @@ mod tests {
         assert_eq!(named_cost("Bookmarks"), None);
         assert_eq!(named_cost("Orders"), None);
         assert_eq!(named_cost("Order history"), None);
+        assert_eq!(named_cost("Orders pay"), Some("pay"));
+        assert_eq!(named_cost("Orders delete"), Some("delete"));
+        assert_eq!(named_cost("Order history remove"), Some("delete"));
+        assert_eq!(named_cost("Shared send"), Some("send"));
+        assert_eq!(named_cost("Move down and buy"), Some("pay"));
+        assert!(!only_shows("Orders pay"));
+        assert!(!only_shows("Shared send"));
+        assert!(!only_shows("Order history remove"));
         assert_eq!(named_cost("Order now"), Some("pay"));
         assert_eq!(named_cost("Pay $12"), Some("pay"));
         assert_eq!(named_cost("購入"), Some("pay"));

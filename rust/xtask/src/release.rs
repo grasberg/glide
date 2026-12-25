@@ -98,11 +98,6 @@ pub fn build(sign: bool, out: Option<&Path>) -> Result<()> {
             left.join(", ")
         ));
     }
-    run(
-        "Glide.exe --check",
-        Command::new(folder.join("Glide.exe")).arg("--check"),
-    )?;
-
     if let Some(signer) = &signer {
         let programs: Vec<PathBuf> = files_in(&folder)
             .into_iter()
@@ -110,6 +105,10 @@ pub fn build(sign: bool, out: Option<&Path>) -> Result<()> {
             .collect();
         signer.sign(&programs)?;
     }
+    run(
+        "Glide.exe --check",
+        Command::new(folder.join("Glide.exe")).arg("--check"),
+    )?;
     if let Some(makensis) = &makensis {
         let icon = root.join(r"assets\icon.ico");
         let installer = Installer {
@@ -166,10 +165,13 @@ impl Installer<'_> {
                     define("UNINST_OUT", &uninstaller),
                 ],
             )?;
-            // It stops itself after writing the uninstaller, so only the file tells if it worked
-            Command::new(&maker)
+            // It stops itself after writing the uninstaller, so check both exit status and output file
+            let status = Command::new(&maker)
                 .status()
                 .map_err(|e| format!("gen-uninst.exe couldn't start: {e}"))?;
+            if !status.success() {
+                return Err(format!("gen-uninst.exe failed ({status})"));
+            }
             if !uninstaller.is_file() {
                 return Err("gen-uninst.exe didn't write the uninstaller".into());
             }
@@ -231,7 +233,7 @@ fn find_makensis() -> Option<PathBuf> {
 fn make_zip(folder: &Path, zip: &Path) -> Result<()> {
     let windows = std::env::var_os("SystemRoot").ok_or("SystemRoot isn't set")?;
     let mut tar = Command::new(Path::new(&windows).join(r"System32\tar.exe"));
-    tar.args(["-a", "-c", "-f"]).arg(zip).arg("-C").arg(folder);
+    tar.args(["-a", "-c", "-f"]).arg(zip).arg("-C").arg(folder).arg("--");
     tar.args(entries(folder).iter().filter_map(|path| path.file_name()));
     run("tar", &mut tar)
 }

@@ -22,6 +22,57 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Process-wide Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Keeping this handle open for the lifetime of `Glide.exe` guarantees that Windows
+/// terminates `whisper-server.exe` and `glide-uia.exe` even if Glide crashes or is killed.
+#[cfg(windows)]
+fn child_job() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use std::mem::{size_of, zeroed};
+    use std::ptr;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    static JOB: OnceLock<Option<isize>> = OnceLock::new();
+    JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(ptr::null(), ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as isize)
+    })
+    .map(|h| h as windows_sys::Win32::Foundation::HANDLE)
+}
+
+#[cfg(windows)]
+fn assign_to_job(child: &Child) {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    let (Some(job), Some(proc_handle)) = (child_job(), child.raw_handle()) else {
+        return;
+    };
+    unsafe {
+        let _ = AssignProcessToJobObject(job, proc_handle as windows_sys::Win32::Foundation::HANDLE);
+    }
+}
+
+#[cfg(not(windows))]
+fn assign_to_job(_child: &Child) {}
+
 fn random_hex_16() -> String {
     let mut b = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut b);
@@ -45,8 +96,8 @@ fn free_loopback_port() -> Result<u16, String> {
 }
 
 fn scrub_child_env(cmd: &mut Command) {
-    for (k, _) in std::env::vars() {
-        let up = k.to_ascii_uppercase();
+    for (k, _) in std::env::vars_os() {
+        let up = k.to_string_lossy().to_ascii_uppercase();
         if up.ends_with("_API_KEY")
             || up.starts_with("OPENAI_")
             || up.starts_with("GEMINI_")
@@ -61,7 +112,8 @@ fn scrub_child_env(cmd: &mut Command) {
     }
 }
 
-/// Resolve a bundled binary or model file next to `Glide.exe`, or fall back to workspace paths in dev.
+/// Resolve a bundled binary or model file next to `Glide.exe`.
+/// Only debug builds walk parent directories or `current_dir()` to locate workspace assets.
 pub fn find_bundled_file(rel_paths: &[&str]) -> Option<PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -70,6 +122,7 @@ pub fn find_bundled_file(rel_paths: &[&str]) -> Option<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(dir) = exe_dir {
         roots.push(dir.clone());
+        #[cfg(debug_assertions)]
         if let Some(p1) = dir.parent() {
             roots.push(p1.to_path_buf());
             if let Some(p2) = p1.parent() {
@@ -80,6 +133,7 @@ pub fn find_bundled_file(rel_paths: &[&str]) -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(debug_assertions)]
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd);
     }
@@ -115,9 +169,10 @@ impl WhisperManager {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build loopback HTTP client");
         Self {
             child: None,
             base_url: None,
@@ -130,18 +185,20 @@ impl WhisperManager {
     }
 
     fn find_binaries() -> Option<(PathBuf, Option<PathBuf>, PathBuf)> {
-        let main_bin = find_bundled_file(&[
+        let dir = find_bundled_file(&[
             "whisper/whisper-server.exe",
+            #[cfg(debug_assertions)]
             "vendor/whisper/win-x64/whisper-server.exe",
-        ])?;
-        let compat_bin = find_bundled_file(&[
-            "whisper/whisper-server-compat.exe",
-            "vendor/whisper/win-x64/whisper-server-compat.exe",
-        ]);
-        let model = find_bundled_file(&[
-            "whisper/ggml-base-q5_1.bin",
-            "vendor/whisper/win-x64/ggml-base-q5_1.bin",
-        ])?;
+        ])?
+        .parent()?
+        .to_path_buf();
+        let main_bin = dir.join("whisper-server.exe");
+        let model = dir.join("ggml-base-q5_1.bin");
+        if !main_bin.is_file() || !model.is_file() {
+            return None;
+        }
+        let compat = dir.join("whisper-server-compat.exe");
+        let compat_bin = compat.is_file().then_some(compat);
         Some((main_bin, compat_bin, model))
     }
 
@@ -190,7 +247,7 @@ impl WhisperManager {
             &whisper_threads(std::thread::available_parallelism().map_or(4, |n| n.get())).to_string(),
             "--no-timestamps",
         ])
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -201,6 +258,7 @@ impl WhisperManager {
         let mut child = cmd
             .spawn()
             .map_err(|e| tf!("Could not start whisper-server: {e}", "Kunde inte starta Whisper: {e}"))?;
+        assign_to_job(&child);
 
         let health_url = format!("http://127.0.0.1:{port}{prefix}/health");
         let base_url = format!("http://127.0.0.1:{port}{prefix}");
@@ -211,10 +269,23 @@ impl WhisperManager {
             if let Ok(Some(status)) = child.try_wait() {
                 return Err(tf!("whisper-server exited early ({status})", "Whisper avslutades direkt ({status})"));
             }
-            if let Ok(resp) = self.http.get(&health_url).send().await {
+            if let Ok(resp) = self
+                .http
+                .get(&health_url)
+                .timeout(std::time::Duration::from_millis(500))
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
-                    ready = true;
-                    break;
+                    let ok_body = resp
+                        .text()
+                        .await
+                        .ok()
+                        .is_some_and(|b| b.contains("\"status\"") || b.contains("\"ok\""));
+                    if ok_body {
+                        ready = true;
+                        break;
+                    }
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
@@ -647,6 +718,20 @@ impl SlowApps {
     }
 
     fn took_too_long(&mut self, window: u64, a_look: bool, now: Instant) {
+        const STALE: Duration = Duration::from_secs(600);
+        const MAX_ENTRIES: usize = 256;
+        self.0
+            .retain(|_, slow| now.saturating_duration_since(slow.at) < STALE);
+        if !self.0.contains_key(&window) && self.0.len() >= MAX_ENTRIES {
+            if let Some(oldest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, slow)| slow.at)
+                .map(|(&k, _)| k)
+            {
+                self.0.remove(&oldest);
+            }
+        }
         let before = self.0.get(&window);
         let slow = Slow { at: now, times: 1 + before.map_or(0, |before| before.times), only_looks: a_look && before.is_none_or(|before| before.only_looks), hung: None };
         self.0.insert(window, slow);
@@ -703,9 +788,13 @@ impl UiaClient {
     pub fn find_binary() -> Option<PathBuf> {
         find_bundled_file(&[
             "glide-uia.exe",
+            #[cfg(debug_assertions)]
             "rust/target/release/glide-uia.exe",
+            #[cfg(debug_assertions)]
             "rust/target/debug/glide-uia.exe",
+            #[cfg(debug_assertions)]
             "target/release/glide-uia.exe",
+            #[cfg(debug_assertions)]
             "target/debug/glide-uia.exe",
         ])
     }
@@ -733,6 +822,7 @@ impl UiaClient {
         let mut child = cmd
             .spawn()
             .map_err(|e| tf!("Could not start glide-uia.exe: {e}", "Kunde inte starta glide-uia.exe: {e}"))?;
+        assign_to_job(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().map(BufReader::new);
         self.child = Some(child);
@@ -1090,6 +1180,20 @@ mod tests {
         assert!(!list.is_the_same(&Pane { id: 8, ..list }) && list.goes_on(-1) && !list.goes_on(1));
         // Nobody knows which one it is. Then it's the one in the same place.
         assert!(list.is_the_same(&Pane { id: 0, ..list }) && !list.is_the_same(&Pane { id: 0, ..more }));
+    }
+
+    #[test]
+    fn slow_apps_prunes_stale_entries_and_caps_size() {
+        let (now, mut slow) = (Instant::now(), SlowApps::default());
+        slow.took_too_long(1, false, now);
+        let later = now + Duration::from_secs(601);
+        slow.took_too_long(2, false, later);
+        assert!(!slow.0.contains_key(&1));
+        for w in 10..310u64 {
+            slow.took_too_long(w, false, later);
+        }
+        assert!(slow.0.len() <= 256);
+        assert!(slow.0.contains_key(&309));
     }
 
     #[test]

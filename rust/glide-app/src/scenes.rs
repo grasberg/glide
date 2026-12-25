@@ -913,7 +913,7 @@ fn an_app_that_moves_to_the_other_screen_still_gets_its_text() {
 /// is in use on screen 1.
 #[test]
 fn the_window_that_is_moved_is_the_one_that_the_ai_sees() {
-    for keys in ["meta+shift+left", "meta+up", "meta+left"] {
+    for keys in ["shift+meta+left", "meta+up", "meta+left"] {
         let scene = Scene::new();
         scene.pc.world().windows = vec![window(100, "letter.exe", 0), window(200, "browser.exe", 1)];
         let outcome = scene.carries_out(Group { seen: Some(scene.seen(1)), ..scene.group(vec![press(keys)]) });

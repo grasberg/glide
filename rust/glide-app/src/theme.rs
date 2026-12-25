@@ -21,7 +21,7 @@ pub const LINE: Color32 = Color32::from_rgba_premultiplied(33, 33, 33, 33); // #
 pub const FILL: Color32 = Color32::from_rgba_premultiplied(23, 23, 23, 23); // #ffffff17
 pub const FILL_HOVER: Color32 = Color32::from_rgba_premultiplied(43, 43, 43, 43); // #ffffff2b
 pub const OUTLINE: Color32 = Color32::from_rgba_premultiplied(128, 128, 128, 128); // #ffffff80
-pub const OFF: Color32 = Color32::from_rgb(77, 96, 102); // #4d6066
+pub const OFF: Color32 = Color32::from_rgb(96, 120, 128); // #607880 (>=3:1 against SURFACE_TOP)
 
 pub const TEXT: Color32 = Color32::from_rgb(243, 245, 242); // #f3f5f2 fog white
 pub const TEXT_2: Color32 = Color32::from_rgb(198, 214, 216); // #c6d6d8
@@ -125,12 +125,19 @@ pub fn apply_theme(ctx: &egui::Context) {
 
 fn install_windows_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    let win_dir = std::env::var_os("WINDIR")
+        .or_else(|| std::env::var_os("SystemRoot"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let fonts_dir = win_dir.join("Fonts");
 
-    let load = |path: &str| -> Option<Arc<FontData>> {
-        std::fs::read(path).ok().map(|b| Arc::new(FontData::from_owned(b)))
+    let load = |name: &str| -> Option<Arc<FontData>> {
+        std::fs::read(fonts_dir.join(name))
+            .ok()
+            .map(|b| Arc::new(FontData::from_owned(b)))
     };
 
-    if let Some(regular) = load(r"C:\Windows\Fonts\segoeui.ttf") {
+    if let Some(regular) = load("segoeui.ttf") {
         fonts.font_data.insert("segoe_ui".into(), regular);
         fonts
             .families
@@ -139,7 +146,7 @@ fn install_windows_fonts(ctx: &egui::Context) {
             .insert(0, "segoe_ui".into());
     }
 
-    if let Some(semibold) = load(r"C:\Windows\Fonts\seguisb.ttf") {
+    if let Some(semibold) = load("seguisb.ttf") {
         fonts.font_data.insert("segoe_ui_sb".into(), semibold);
         let mut sb_list = vec!["segoe_ui_sb".to_string()];
         if fonts.font_data.contains_key("segoe_ui") {
@@ -162,7 +169,7 @@ fn install_windows_fonts(ctx: &egui::Context) {
         fonts.families.insert(semibold_family(), fallback);
     }
 
-    if let Some(mono) = load(r"C:\Windows\Fonts\consola.ttf") {
+    if let Some(mono) = load("consola.ttf") {
         fonts.font_data.insert("consolas".into(), mono);
         fonts
             .families
@@ -348,11 +355,6 @@ pub fn draw_sea_swell(painter: &Painter, rect: Rect, time: f64, level: f32, acti
         back_pts.push(Pos2::new(x, base_y - h));
     }
     back_pts.push(Pos2::new(rect.right(), base_y));
-    painter.add(Shape::convex_polygon(
-        back_pts.clone(),
-        Color32::from_rgba_unmultiplied(43, 143, 174, 115),
-        Stroke::NONE,
-    ));
 
     // Front crisp fog-white sea swell
     let mut front_pts = Vec::with_capacity(steps + 3);
@@ -539,6 +541,7 @@ pub fn circle_button(
             .circle_stroke(rect.center(), size * 0.5 + 2.0, Stroke::new(2.0_f32, PRIMARY));
     }
     paint_icon(ui.painter(), rect.center());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
     resp.on_hover_text(tooltip)
 }
 
@@ -557,6 +560,7 @@ pub fn stop_square_button(ui: &mut Ui, tooltip: &str) -> Response {
         CornerRadius::same(1),
         TEXT,
     );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
     resp.on_hover_text(tooltip)
 }
 
@@ -597,6 +601,14 @@ pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Re
     let fg = if enabled { ON_LIGHT } else { TEXT_3 };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), bg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(RADIUS_CONTROL),
+            Stroke::new(2.0_f32, BEACON),
+            egui::StrokeKind::Outside,
+        );
+    }
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -604,6 +616,7 @@ pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Re
         font_semibold(14.5),
         fg,
     );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     resp
 }
 
@@ -614,6 +627,14 @@ pub fn quiet_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
     let bg = if resp.hovered() { FILL_HOVER } else { FILL };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), bg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(RADIUS_CONTROL),
+            Stroke::new(2.0_f32, BEACON),
+            egui::StrokeKind::Outside,
+        );
+    }
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -621,6 +642,7 @@ pub fn quiet_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
         font_semibold(14.5),
         TEXT,
     );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     resp
 }
 
@@ -723,6 +745,7 @@ pub fn settings_nav_row(
         ],
         Stroke::new(1.0_f32, LINE),
     );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
     resp
 }
 
@@ -743,6 +766,8 @@ pub fn settings_toggle_row(
     if clicked {
         *value = !*value;
     }
+    let on = *value;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, title));
     let left_x = rect.left() + 16.0;
     if let Some(sub) = subtitle {
         ui.painter().text(
@@ -842,28 +867,32 @@ pub fn radio_choice_row(
             TEXT,
         );
     }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, title));
     resp
 }
 
 /// Dark `WELL` segmented control (`Tray | Taskbar | Both`).
 pub fn segmented_row(ui: &mut Ui, title: &str, options: &[&str], active: usize) -> Option<usize> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
-    ui.painter().text(
-        Pos2::new(rect.left() + 16.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        font_semibold(14.5),
-        TEXT,
-    );
 
     let widest = options
         .iter()
         .map(|o| ui.painter().layout_no_wrap(o.to_string(), font_semibold(13.0), TEXT).size().x)
         .fold(0.0_f32, f32::max);
-    let seg_w = ((widest + 10.0) * options.len() as f32 + 6.0).max(192.0);
+    let max_seg_w = (rect.width() - 120.0).max(120.0);
+    let seg_w = ((widest + 10.0) * options.len() as f32 + 6.0).max(192.0).min(max_seg_w);
     let seg_rect = Rect::from_min_size(
         Pos2::new(rect.right() - 16.0 - seg_w, rect.center().y - 15.0),
         vec2(seg_w, 30.0),
+    );
+    text_line(
+        ui.painter(),
+        Pos2::new(rect.left() + 16.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        font_semibold(14.5),
+        TEXT,
+        (seg_rect.left() - rect.left() - 24.0).max(40.0),
     );
     ui.painter()
         .rect_filled(seg_rect, CornerRadius::same(RADIUS_TILE), WELL);

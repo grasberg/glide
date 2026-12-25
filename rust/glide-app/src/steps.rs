@@ -125,6 +125,20 @@ pub struct Group {
     pub to_open: Option<String>,
     /// What Glide did while they still talked, so that isn't done again.
     pub early: Vec<EarlyStep>,
+    /// Pinned target for an `Origin::Early` click, re-verified immediately before clicking.
+    pub early_target: Option<EarlyTarget>,
+    /// Permanent stop flag for this task (never cleared once Stop fires, unlike `desk.cancel`).
+    pub stopped: Arc<AtomicBool>,
+}
+
+/// Pinned window, screen, name, coordinates, and pixel patch for a speculative early click.
+#[derive(Debug, Clone)]
+pub struct EarlyTarget {
+    pub screen: usize,
+    pub window: u64,
+    pub name: String,
+    pub at: (i32, i32),
+    pub patch: Option<Patch>,
 }
 
 /// Something that was done while someone still talked, before any AI could ask for it.
@@ -173,12 +187,18 @@ impl EarlyClick {
 
     /// Whether the AI asks for the same click. It may see it as it was before, so its place says nothing.
     fn is_it(&self, step: &Step) -> bool {
-        let letters = |text: &str| text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+        let letters = |text: &str| {
+            let lower = text.trim().to_lowercase();
+            let stripped = ["fliken ", "knappen ", "länken ", "tab ", "button ", "link "]
+                .into_iter()
+                .find_map(|prefix| lower.strip_prefix(prefix))
+                .unwrap_or(&lower);
+            stripped.chars().filter(|c| c.is_alphanumeric()).collect::<String>()
+        };
         let asked = letters(words_of(step).unwrap_or_default());
         let same = |name: &str| {
             let name = letters(name);
-            // “Infoga” and “fliken Infoga”.
-            !asked.is_empty() && !name.is_empty() && (asked == name || (asked.len().min(name.len()) >= 3 && (asked.contains(&name) || name.contains(&asked))))
+            !asked.is_empty() && !name.is_empty() && asked == name
         };
         step.action == "click" && step.screen.is_none_or(|n| n as usize == self.screen + 1) && (same(&self.name) || same(&self.said))
     }
@@ -219,7 +239,7 @@ impl EarlyScroll {
         const EDGE: i32 = 48;
         let [left, top, width, height] = self.area;
         let within = |at: i32, from: i32, size: i32| (from - EDGE..from + size + EDGE).contains(&at);
-        (self.dy > 0) == (dy > 0) && (self.window, self.screen) == (window, mon.index) && within(x - mon.x, left, width) && within(y - mon.y, top, height)
+        dy != 0 && self.dy != 0 && (self.dy > 0) == (dy > 0) && (self.window, self.screen) == (window, mon.index) && within(x - mon.x, left, width) && within(y - mon.y, top, height)
     }
 }
 
@@ -276,7 +296,7 @@ pub struct HeldBack {
 impl Group {
     /// Steps that the person asked for themselves.
     pub fn of(origin: Origin, steps: Vec<Step>) -> Self {
-        Self { steps, origin, over: Default::default(), seen: None, heard: Arc::new(AtomicU64::new(u64::MAX)), look: Look::Far, held_back: Vec::new(), too_soon: false, held: None, brought_on: Vec::new(), to_open: None, early: Vec::new() }
+        Self { steps, origin, over: Default::default(), seen: None, heard: Arc::new(AtomicU64::new(u64::MAX)), look: Look::Far, held_back: Vec::new(), too_soon: false, held: None, brought_on: Vec::new(), to_open: None, early: Vec::new(), early_target: None, stopped: Default::default() }
     }
 }
 
@@ -586,16 +606,27 @@ fn keys_of(step: &Step) -> String {
     plain(step.text.as_deref().unwrap_or(""))
 }
 
+fn has_mod(keys: &str, m: &str) -> bool {
+    keys.split('+').any(|part| part == m)
+}
+
+fn main_key(keys: &str) -> &str {
+    keys.rsplit('+').next().unwrap_or(keys)
+}
+
 /// Keys after which another program may rightly be in front.
 fn may_go_anywhere(keys: &str) -> bool {
-    let keys = glide_core::commands::normalize_shortcut(keys);
-    keys.contains("meta") || keys.contains("alt+tab") || matches!(keys.as_str(), "enter" | "escape" | "alt+f4")
+    let keys = plain(keys);
+    has_mod(&keys, "meta")
+        || (has_mod(&keys, "alt") && main_key(&keys) == "tab")
+        || matches!(keys.as_str(), "enter" | "escape" | "alt+f4")
 }
 
 /// These are for Windows itself and work from any window. But with an arrow, they move the one in front.
 fn for_windows(keys: &str) -> bool {
-    let moves_a_window = keys.contains("meta") && ["left", "right", "up", "down"].iter().any(|arrow| keys.ends_with(arrow));
-    (keys.contains("meta") && !moves_a_window) || keys.contains("alt+tab")
+    let keys = plain(keys);
+    let moves_a_window = has_mod(&keys, "meta") && ["left", "right", "up", "down"].contains(&main_key(&keys));
+    (has_mod(&keys, "meta") && !moves_a_window) || (has_mod(&keys, "alt") && main_key(&keys) == "tab")
 }
 
 /// Whether the keyboard may be somewhere else after a step.
@@ -1221,9 +1252,20 @@ impl Desk {
         glide_core::validate::validate_steps_with_options(&mut steps, from_model, cfg.allow_all)
             .map_err(|e| Ended::Refused(said!("These steps can’t be done", "Stegen går inte att göra").and(e.said().clone())))?;
         let mons = self.pc.enum_monitors();
+        if mons.is_empty() {
+            return Err(Ended::Refused(said!("No display found", "Hittade ingen skärm")));
+        }
         let last = mons.len().saturating_sub(1);
         // Places are on the screen that the AI saw. One that saw several says which.
-        let screen = group.seen.as_ref().map_or_else(|| self.screen.load(Ordering::SeqCst), |view| view.in_use).min(last);
+        let screen = if group.origin == Origin::Early {
+            match &group.early_target {
+                Some(t) if mons.get(t.screen).is_some() => t.screen,
+                Some(_) => return Err(Ended::Refused(said!("The screen changed before the click", "Skärmen ändrades före klicket"))),
+                None => group.seen.as_ref().map_or_else(|| self.screen.load(Ordering::SeqCst), |view| view.in_use).min(last),
+            }
+        } else {
+            group.seen.as_ref().map_or_else(|| self.screen.load(Ordering::SeqCst), |view| view.in_use).min(last)
+        };
         let window = self.window_in_use();
         let saw = group.seen.as_ref().and_then(|view| view.on(screen)).map(|shown| shown.seen.windows).filter(|saw| saw.in_use != 0);
         // Only one that sees several says which one a step is on. The last look may have shown only one of them.
@@ -2487,8 +2529,11 @@ impl Run<'_> {
             let at = ends.first().map(|end| end.at).or(at);
             let probed: Option<UiaControlItem> = match at.filter(|_| clicks(&s.action)) {
                 Some((px, py)) => {
-                    let probed = self.desk.ask_uia(async |uia| uia.probe_at(&window, px, py, mon).await);
-                    helper_failed |= probed.is_err();
+                    let target_hwnd = self.desk.pc.window_at(px, py);
+                    let other_window = target_hwnd != 0 && target_hwnd != self.window;
+                    let probe_win = if other_window || window.is_empty() { "*" } else { window.as_str() };
+                    let probed = self.desk.ask_uia(async |uia| uia.probe_at(probe_win, px, py, mon).await);
+                    helper_failed |= probed.is_err() || (other_window && !matches!(probed, Ok(Some(_))));
                     probed.ok().flatten()
                 }
                 None => None,
@@ -2525,9 +2570,11 @@ impl Run<'_> {
             } else {
                 goes_to.push(None);
             }
-            if let Some(there) = there.filter(|_| clicks(&s.action)) {
+            if s.action == "drag" {
+                app = end.and_then(|(x, y)| self.desk.pc.app_of(self.desk.pc.window_at(x, y)));
+            } else if let Some(there) = there.filter(|_| clicks(&s.action)) {
                 app = there;
-            } else if may_go_anywhere(keys) && !matches!(keys, "enter" | "escape") {
+            } else if clicks(&s.action) || may_go_anywhere(keys) {
                 app = None;
             }
         }
@@ -2623,24 +2670,31 @@ impl Run<'_> {
         if self.cfg.allow_all || !matches!(step.action.as_str(), "type" | "press") {
             return Ok(None);
         }
-        let Some(asked) = &self.asked else {
-            let now = self.app_for_keys().map(|app| app.id);
-            if self.judged.get(index).is_none_or(|app| *app == now) {
-                return Ok(None);
+        // Always check the destination app even after an earlier step touched the screen.
+        let now_app = self.app_for_keys().map(|app| app.id);
+        if self.judged.get(index).is_some_and(|app| *app != now_app) {
+            let cost = cost_of(step, false, None, now_app.as_deref());
+            if step_needs_approval(self.group.origin, self.cfg.review, false, step, cost) {
+                return Ok(Some(said!(
+                    "Stopped before the keys: another app is in front than when they were checked. Look at the picture, and send them again if they are for that one",
+                    "Stoppat. Ett annat program är framme nu, så det behöver kontrolleras igen."
+                )));
             }
-            let cost = cost_of(step, false, None, now.as_deref());
-            return Ok(step_needs_approval(self.group.origin, self.cfg.review, false, step, cost).then(|| said!(
-                "Stopped before the keys: another app is in front than when they were checked. Look at the picture, and send them again if they are for that one",
-                "Stoppat. Ett annat program är framme nu, så det behöver kontrolleras igen."
-            )));
+        }
+        let Some(asked) = &self.asked else {
+            return Ok(None);
         };
-        // What Glide has done since then has moved the keyboard on purpose.
+        // What Glide has done since then may have moved focus inside the same approved app.
         if self.touched {
             return Ok(None);
         }
         let mon = asked.on;
         let now = self.desk.ask_uia(async |uia| uia.focus_snapshot(mon).await).ok().flatten();
-        let changed = asked.focus.as_ref().zip(now.as_ref()).is_some_and(|(before, now)| matches!(guard_key_area(before, now, false), KeyAreaResult::Changed));
+        let changed = match (asked.focus.as_ref(), now.as_ref()) {
+            (Some(before), Some(now)) => !matches!(guard_key_area(before, now, false), KeyAreaResult::Area(_)),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
         Ok(changed.then(|| said!(
             "Stopped: the window or the text box changed before anything was typed",
             "Stoppat. Fönstret eller textrutan ändrades innan Glide skrev."
@@ -2845,8 +2899,32 @@ impl Run<'_> {
             }
             // It may have moved in the meantime, as when a page goes on loading.
             let moved = looks.zip(self.desk.pc.patch_at(aimed.at.0, aimed.at.1)).is_some_and(|(before, now)| !before.same(&now));
-            if moved && self.group.origin == Origin::Early {
-                return self.fail(other_than_asked());
+            if self.group.origin == Origin::Early {
+                let Some(target) = &self.group.early_target else {
+                    return self.fail(other_than_asked());
+                };
+                let same_place = (aimed.at.0 - target.at.0).abs().max((aimed.at.1 - target.at.1).abs()) <= 2;
+                let same_window = self.desk.pc.window_at(aimed.at.0, aimed.at.1) == target.window;
+                let patch_ok = target
+                    .patch
+                    .as_ref()
+                    .zip(self.desk.pc.patch_at(aimed.at.0, aimed.at.1))
+                    .is_some_and(|(before, now)| before.same(&now));
+                if moved || !same_place || !same_window || !patch_ok {
+                    return self.fail(other_than_asked());
+                }
+                let mon = self.mon;
+                let probed = self.desk.ask_uia(async |uia| uia.probe_at("*", aimed.at.0, aimed.at.1, mon).await);
+                let Ok(Some(now_ctrl)) = probed else {
+                    return self.fail(other_than_asked());
+                };
+                let app_id = self.desk.pc.app_of(target.window).map(|a| a.id);
+                let safe = now_ctrl.name.trim().eq_ignore_ascii_case(target.name.trim())
+                    && glide_core::controls::only_shows(&now_ctrl.name)
+                    && cost_of(&step, true, Some(&now_ctrl.name), app_id.as_deref()).is_none();
+                if !safe {
+                    return self.fail(other_than_asked());
+                }
             }
             // A yes was only for what was there, also when it has no name.
             if moved && !self.is_what_was_asked(number, &[aimed.at]) {
@@ -2965,7 +3043,7 @@ impl Run<'_> {
         let (overlay, mon, drawn, border) = (&self.desk.overlay, self.mon, self.drawings_here(), self.for_the_ai());
         let duration = ms(self.cfg.cursor_speed.move_duration_ms().max(250));
         // Only Stop ends it halfway. Anything else would drop the thing anywhere.
-        let stop = || self.desk.cancel.load(Ordering::SeqCst);
+        let stop = || self.group.stopped.load(Ordering::SeqCst) || self.desk.cancel.load(Ordering::SeqCst);
         let dragged = self.desk.pc.send_drag(from, to, duration, &stop, &mut |x, y| {
             let cursor = AiCursor { px: x - mon.x, py: y - mon.y, clicking: true };
             overlay.show_with_cursor(mon, Vec::new(), drawn.clone(), border, Some(cursor));
@@ -3688,6 +3766,7 @@ impl Run<'_> {
             }
         }
         let mut window = 0;
+        let mut settled = false;
         for _ in 0..3 {
             if !for_windows {
                 if let Some(why) = self.keys_go_right()? {
@@ -3703,9 +3782,16 @@ impl Run<'_> {
             });
             // The person may have done something while the screen came to rest.
             if !self.after_you(true, false)? {
+                settled = true;
                 break;
             }
             self.go_back();
+        }
+        if !settled {
+            return self.fail(said!(
+                "Stopped before pressing the keys: the window kept changing",
+                "Stoppat. Fönstret ändrades hela tiden innan tangenterna trycktes."
+            ));
         }
         self.check()?;
         self.clicked_at = None;
@@ -3714,7 +3800,8 @@ impl Run<'_> {
         // Glide's own window is among those that Windows would go to. A dialog and the window it
         // belongs to are left together.
         let left = |w: &WindowInfo| self.desk.pc.root_owner(w.hwnd) == self.desk.pc.root_owner(window);
-        let one_before = if keys == "alt+tab" { last_used(&self.desk.pc, |w| !left(w)) } else { 0 };
+        let keys_plain = plain(&keys);
+        let one_before = if has_mod(&keys_plain, "alt") && main_key(&keys_plain) == "tab" { last_used(&self.desk.pc, |w| !left(w)) } else { 0 };
         if one_before != 0 {
             self.desk.pc.bring_forward(one_before, &|| self.check().is_err());
             self.hands.forget();

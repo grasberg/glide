@@ -90,11 +90,21 @@ pub struct RuntimeHandle {
     pub audio_level: Arc<AtomicU32>,
     pub last_target_hwnd: Arc<AtomicU64>,
     pub person: Arc<Person>,
+    pub worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     /// What the made-up microphone hears.
     #[cfg(test)]
     pub mic: mpsc::UnboundedSender<MicEvent>,
     #[cfg(test)]
     pub overlay: OverlayHandle,
+}
+
+impl RuntimeHandle {
+    /// Wait for the runtime thread to finish shutting down helpers and flushing config saves.
+    pub fn join_shutdown(&self) {
+        if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// What the AI is told when someone presses Continue.
@@ -338,6 +348,8 @@ struct ActiveTaskHandle {
     running: Arc<AtomicBool>,
     /// Set to end it without Stop.
     over: Arc<AtomicBool>,
+    /// Set permanently when Stop fires; never cleared for this task even if a later task starts.
+    stopped: Arc<AtomicBool>,
     join: tokio::task::JoinHandle<()>,
     kind: Kind,
 }
@@ -370,19 +382,28 @@ impl Drop for RunningGuard {
 }
 
 /// Wait for a stopped task to end. Only then may the stop flag be cleared,
-/// or the task would carry on, and a new request would go to it and be lost.
-async fn end_stopped_task(active: &mut Option<ActiveTaskHandle>, cancel: &AtomicBool) {
+/// or a wedged `spawn_blocking` task would carry on alongside the next one (RUN-3).
+/// Returns `true` when no stopped task is still running.
+async fn end_stopped_task(active: &mut Option<ActiveTaskHandle>, cancel: &AtomicBool) -> bool {
     if !cancel.load(Ordering::SeqCst) {
-        return;
+        return true;
     }
     if let Some(mut t) = active.take() {
-        // This one is never cleared, so not even a step that Windows holds up goes on.
+        // Never cleared, so not even a step that Windows holds up goes on.
+        t.stopped.store(true, Ordering::SeqCst);
         t.over.store(true, Ordering::SeqCst);
-        if tokio::time::timeout(Duration::from_secs(5), &mut t.join).await.is_err() {
-            t.join.abort();
-            let _ = t.join.await;
+        match tokio::time::timeout(Duration::from_secs(5), &mut t.join).await {
+            Ok(_) => {}
+            Err(_) if !t.running.load(Ordering::SeqCst) => {}
+            Err(_) => {
+                // The underlying blocking thread may still be interacting with the desktop;
+                // keep it tracked and refuse to clear `cancel` until it actually exits.
+                *active = Some(t);
+                return false;
+            }
         }
     }
+    true
 }
 
 /// Carry a group out without holding up anything else.
@@ -438,9 +459,10 @@ pub fn spawn_runtime(
         audio_level: audio_level.clone(),
         last_target_hwnd: last_target_hwnd.clone(),
         person: person.clone(),
+        worker: std::sync::Mutex::new(None),
     };
 
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("glide-worker")
@@ -463,7 +485,7 @@ pub fn spawn_runtime(
             // A key goes to its own company only, never on to another address.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build HTTP client");
         let (free_tx, free_rx) = mpsc::unbounded_channel();
         let (early_tx, early_rx) = mpsc::unbounded_channel();
         let (look_tx, look_rx) = mpsc::unbounded_channel();
@@ -515,6 +537,7 @@ pub fn spawn_runtime(
         };
         rt.block_on(runtime.run(Incoming { commands: cmd_rx, mic: mic_rx, free: free_rx, early: early_rx, looks: look_rx }));
     });
+    *handle.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
     handle
 }
 
@@ -690,19 +713,20 @@ impl Runtime {
             let sentence_ends = self.sentence.as_ref().filter(|said| said.for_glide || said.number).map(|said| said.at + Sentence::MORE);
             let stops = self.sentence.as_ref().is_some_and(Sentence::stops);
             tokio::select! {
-                // In this order: what was done is told before new words are sent.
+                // Commands (especially StopAll / Shutdown) take priority over completed tasks.
                 biased;
-                Some(done) = self.done.recv(), if !stops => self.on_done(done).await,
                 Some(cmd) = incoming.commands.recv() => {
                     if matches!(cmd, AppCommand::Shutdown) {
                         break;
                     }
                     if matches!(cmd, AppCommand::StopAll) {
-                        // A half sentence must not become a new request.
+                        // A half sentence or stale early transcript must not become a new request.
                         while incoming.mic.try_recv().is_ok() {}
+                        while incoming.early.try_recv().is_ok() {}
                     }
                     self.on_command(cmd).await;
                 }
+                Some(done) = self.done.recv(), if !stops => self.on_done(done).await,
                 Some(()) = incoming.free.recv() => {
                     if self.stopped() {
                         // The last thing it told may have come after Stop, which throws away
@@ -757,6 +781,9 @@ impl Runtime {
             m.stop_and_discard();
         }
         self.live = None;
+        if let Some(p) = self.player.take() {
+            p.interrupt();
+        }
         self.whisper.lock().await.stop().await;
         self.desk.uia.lock().await.stop().await;
     }
@@ -771,7 +798,7 @@ impl Runtime {
     }
 
     /// Do something in the one place there is for that.
-    fn occupy(&mut self, kind: Kind, over: Arc<AtomicBool>, work: impl Future<Output = ()> + Send + 'static) {
+    fn occupy(&mut self, kind: Kind, over: Arc<AtomicBool>, stopped: Arc<AtomicBool>, work: impl Future<Output = ()> + Send + 'static) {
         let running = Arc::new(AtomicBool::new(true));
         self.working.tasks.fetch_add(1, Ordering::SeqCst);
         let guard = RunningGuard { running: running.clone(), working: self.working.clone(), free: self.free_tx.clone() };
@@ -779,7 +806,7 @@ impl Runtime {
             let _guard = guard;
             work.await;
         });
-        self.task = Some(ActiveTaskHandle { running, over, join, kind });
+        self.task = Some(ActiveTaskHandle { running, over, stopped, join, kind });
     }
 
     // ------------------------------------------------------------ the window
@@ -801,10 +828,19 @@ impl Runtime {
                     // An earlier stop is over, since nothing is being done.
                     self.desk.cancel.store(false, Ordering::SeqCst);
                     let cfg = self.cfg.lock().await.clone();
-                    match show_numbers(&cfg, &self.numbers, &self.desk, &self.desk.cancel).await {
-                        Ok(msg) => self.ui.status(msg, WaveMode::Idle),
-                        Err(e) => self.ui.tell(UiEvent::Error(e)),
-                    }
+                    let numbers = self.numbers.clone();
+                    let desk = self.desk.clone();
+                    let ui = self.ui.clone();
+                    let over = Arc::new(AtomicBool::new(false));
+                    let stopped = Arc::new(AtomicBool::new(false));
+                    let over_task = over.clone();
+                    let kind = Kind::Local(self.desk.person.voice.times());
+                    self.occupy(kind, over, stopped, async move {
+                        match show_numbers(&cfg, &numbers, &desk, &over_task).await {
+                            Ok(msg) => ui.status(msg, WaveMode::Idle),
+                            Err(e) => ui.tell(UiEvent::Error(e)),
+                        }
+                    });
                 }
             }
             AppCommand::UpdateConfig(new_cfg) => {
@@ -859,8 +895,11 @@ impl Runtime {
                 tokio::spawn(async move { ui.tell(UiEvent::KeyChecked(google::check_key(&http, &test_cfg).await)) });
             }
             AppCommand::RunSelfCheck => {
-                let report = run_diagnostics(&self.cfg, &self.desk.uia).await;
-                self.ui.tell(UiEvent::DiagnosticReport(report));
+                let (cfg, uia, ui) = (self.cfg.clone(), self.desk.uia.clone(), self.ui.clone());
+                tokio::spawn(async move {
+                    let report = run_diagnostics(&cfg, &uia).await;
+                    ui.tell(UiEvent::DiagnosticReport(report));
+                });
             }
             AppCommand::ToggleMic => self.microphone(self.mic.is_none(), false).await,
             AppCommand::Talk(want) => {
@@ -917,6 +956,7 @@ impl Runtime {
     async fn end_the_job(&mut self) {
         hide_numbers(&self.numbers, &self.desk).await;
         if let Some(task) = &self.task {
+            task.stopped.store(true, Ordering::SeqCst);
             task.over.store(true, Ordering::SeqCst);
         }
         self.later.clear();
@@ -933,6 +973,7 @@ impl Runtime {
             m.stop_and_discard();
         }
         self.mic_test = false;
+        self.turn.next_sentence();
         (self.live, self.sentence) = (None, None);
         self.events = mpsc::unbounded_channel().1;
         (self.done_tx, self.done) = mpsc::unbounded_channel();
@@ -951,7 +992,10 @@ impl Runtime {
             self.stop_the_job(&words, true).await;
             return;
         }
-        end_stopped_task(&mut self.task, &self.desk.cancel).await;
+        if !end_stopped_task(&mut self.task, &self.desk.cancel).await {
+            self.ui.tell(UiEvent::Error(t("Previous desktop action is still stopping. Wait a moment and try again.", "Föregående åtgärd håller fortfarande på att stoppas. Vänta ett ögonblick och försök igen.").to_string()));
+            return;
+        }
         // One at a time (RUN-3), and in order. The task notices the new words and ends.
         if self.busy() || !self.later.is_empty() {
             self.desk.person.new_words.store(true, Ordering::SeqCst);
@@ -1018,12 +1062,16 @@ impl Runtime {
             over: over.clone(),
         };
         let kind = Kind::Local(self.desk.person.voice.times());
-        self.occupy(kind, over, async move { local.carry_out(words).await });
+        self.occupy(kind, over, Default::default(), async move { local.carry_out(words).await });
     }
 
     /// Send written words to the AI. `request` is what the person sees as theirs.
     async fn ask(&mut self, words: String, request: String) {
-        end_stopped_task(&mut self.task, &self.desk.cancel).await;
+        if !end_stopped_task(&mut self.task, &self.desk.cancel).await {
+            self.ui.tell(UiEvent::Error(t("Previous desktop action is still stopping. Wait a moment and try again.", "Föregående åtgärd håller fortfarande på att stoppas. Vänta ett ögonblick och försök igen.").to_string()));
+            return;
+        }
+        self.turn.next_sentence();
         let cfg = self.cfg.lock().await.clone();
         self.ui.tell(UiEvent::ReplyReset);
         self.desk.overlay.clear_drawing(None);
@@ -1096,7 +1144,10 @@ impl Runtime {
             return;
         }
         // A Stop from before this belongs to the past.
-        end_stopped_task(&mut self.task, &self.desk.cancel).await;
+        if !end_stopped_task(&mut self.task, &self.desk.cancel).await {
+            self.ui.tell(UiEvent::Error(t("Previous desktop action is still stopping. Wait a moment and try again.", "Föregående åtgärd håller fortfarande på att stoppas. Vänta ett ögonblick och försök igen.").to_string()));
+            return;
+        }
         self.desk.cancel.store(false, Ordering::SeqCst);
         // The microphone may have been turned off in the middle of a sentence, and nobody told the end of that.
         self.turn.did_early = false;
@@ -1177,6 +1228,7 @@ impl Runtime {
             player.interrupt();
         }
         self.mic_test = false;
+        self.turn.next_sentence();
         self.level.store(0.0f32.to_bits(), Ordering::Relaxed);
         self.desk.person.voice.hears_no_more(Instant::now());
         self.ui.tell(UiEvent::MicState(false));
@@ -1296,8 +1348,13 @@ impl Runtime {
 
     /// Open something that someone has asked a live AI for, while they still talk.
     async fn open_early(&mut self, sentence: u64, app: String) {
-        // One at a time (RUN-3), and never after Stop.
-        if self.live.is_none() || !self.turn.may_open(sentence) || self.busy() || self.stopped() {
+        // One at a time (RUN-3), and never after Stop, mute, or in a typed conversation.
+        if self.mic.is_none()
+            || !self.live.as_ref().is_some_and(|l| !l.typed)
+            || !self.turn.may_open(sentence)
+            || self.busy()
+            || self.stopped()
+        {
             return;
         }
         self.turn.acted = true;
@@ -1305,7 +1362,7 @@ impl Runtime {
         let cfg = self.cfg.lock().await.clone();
         let step = Step { action: "open".into(), text: Some(app.clone()), ..Default::default() };
         let group = Group::of(Origin::LocalCommand, vec![step]);
-        self.occupy(Kind::Early(app.clone()), group.over.clone(), async move {
+        self.occupy(Kind::Early(app.clone()), group.over.clone(), group.stopped.clone(), async move {
             // If it doesn't work, the live AI tries again and tells why.
             if let Ok(outcome) = carry_out(&desk, &cfg, group).await {
                 if let Some(window) = outcome.window {
@@ -1341,7 +1398,17 @@ impl Runtime {
 
     /// Scroll the window that someone works in, or click something in it, while they still talk.
     async fn do_early(&mut self, sentence: u64, early: Early) {
-        if self.live.is_none() || !self.turn.may_open(sentence) || self.turn.did_early || self.busy() || self.stopped() {
+        if self.mic.is_none()
+            || !self.live.as_ref().is_some_and(|l| !l.typed)
+            || !self.turn.may_open(sentence)
+            || self.turn.did_early
+            || self.busy()
+            || self.stopped()
+        {
+            return;
+        }
+        let cfg = self.cfg.lock().await.clone();
+        if matches!(early, Early::Click(_)) && cfg.review == crate::config::ReviewMode::All {
             return;
         }
         // An AI that has been shown another screen would scroll there.
@@ -1350,18 +1417,18 @@ impl Runtime {
             return;
         }
         (self.turn.acted, self.turn.did_early) = (true, true);
-        let (desk, cfg, done) = (self.desk.clone(), self.cfg.lock().await.clone(), self.early.clone());
-        let (over, began) = (Arc::new(AtomicBool::new(false)), Instant::now());
-        self.occupy(Kind::EarlyStep, over.clone(), async move {
+        let (desk, done) = (self.desk.clone(), self.early.clone());
+        let (over, stopped, began) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Instant::now());
+        self.occupy(Kind::EarlyStep, over.clone(), stopped.clone(), async move {
             let new = match early {
                 Early::Open(_) => None,
                 Early::Scroll(dy) => {
                     let step = Step { action: "scroll".into(), dy: Some(dy.into()), ..Default::default() };
                     // When nothing moves, the AI finds what they mean.
-                    let outcome = carry_out(&desk, &cfg, Group { over, ..Group::of(Origin::Early, vec![step]) }).await.ok();
+                    let outcome = carry_out(&desk, &cfg, Group { over, stopped, ..Group::of(Origin::Early, vec![step]) }).await.ok();
                     outcome.and_then(|outcome| outcome.scrolled).map(EarlyStep::Scroll)
                 }
-                Early::Click(said) => click_early(&desk, &cfg, said, screen, over).await.map(EarlyStep::Click),
+                Early::Click(said) => click_early(&desk, &cfg, said, screen, over, stopped).await.map(EarlyStep::Click),
             };
             if let Some(new) = new {
                 let mut done = done.lock().unwrap();
@@ -1439,8 +1506,8 @@ impl Runtime {
             LiveServerEvent::InputTranscript(piece) => self.on_words(piece).await,
             LiveServerEvent::ToolCall { id, steps, at } => self.on_call(id, steps, at).await,
             LiveServerEvent::TakenBack(ids) => live.take_back(&ids, person.question.is_up()),
-            LiveServerEvent::Leaving(left) => self.leaving = Some(now + left),
-            LiveServerEvent::Arrived(words, at) => live.has_arrived(words, at),
+            LiveServerEvent::Leaving(left) => self.leaving = now.checked_add(left),
+            LiveServerEvent::Arrived(words, at, gen) => live.has_arrived(words, at, gen),
             LiveServerEvent::NeverSent => live.forget_pictures(),
             LiveServerEvent::Closed { why, again } => self.on_closed(why, again).await,
         }
@@ -1782,10 +1849,11 @@ impl Runtime {
         let brought_on = live.brought_on.clone();
         let held = live.held(Instant::now());
         let early = self.early.lock().unwrap().take().filter(|(_, at)| *at < call.came && at.elapsed() < Self::DONE_LATELY).map(|(early, _)| early).unwrap_or_default();
-        let group = Group { steps, origin: Origin::Model, over: over.clone(), seen, heard, look, held_back, too_soon, held, brought_on, to_open, early };
+        let stopped = Arc::new(AtomicBool::new(false));
+        let group = Group { steps, origin: Origin::Model, over: over.clone(), seen, heard, look, held_back, too_soon, held, brought_on, to_open, early, early_target: None, stopped: stopped.clone() };
         let (desk, cfg, done) = (self.desk.clone(), self.cfg.lock().await.clone(), self.done_tx.clone());
         let sees_all = live.sees_all;
-        self.occupy(Kind::Steps, over, async move {
+        self.occupy(Kind::Steps, over, stopped, async move {
             let work = tokio::task::spawn_blocking(move || {
                 let mut outcome = desk.carry_out(&cfg, &group)?;
                 let area = outcome.closer.as_ref().and_then(|(_, area)| *area);
@@ -2313,16 +2381,31 @@ impl Runtime {
 /// Click the only thing that someone can mean by a name, while they still talk. Everything that may do more than show
 /// something else is left to the AI and to the questions, and so is what can be on or off. Nobody is told when it
 /// isn't done: the AI does it a moment later.
-async fn click_early(desk: &Desk, cfg: &AppConfig, said: String, screen: usize, over: Arc<AtomicBool>) -> Option<EarlyClick> {
+async fn click_early(desk: &Desk, cfg: &AppConfig, said: String, screen: usize, over: Arc<AtomicBool>, stopped: Arc<AtomicBool>) -> Option<EarlyClick> {
+    if cfg.review == crate::config::ReviewMode::All {
+        return None;
+    }
     let mon = desk.pc.enum_monitors().get(screen).copied()?;
-    let found = desk.uia.lock().await.only_one(&said, desk.window_in_use(), f64::from(desk.pc.monitor_scale(mon))).await?;
+    let window = desk.window_in_use();
+    let found = desk.uia.lock().await.only_one(&said, window, f64::from(desk.pc.monitor_scale(mon))).await?;
     let is_plain = found.how == crate::servers::How::Name && !found.grey && found.on.is_none();
     let (x, y) = crate::steps::screen_px_to_norm(mon, found.x, found.y)?;
     if !is_plain || !glide_core::controls::only_shows(&found.name) || !glide_core::controls::only_shows(&said) {
         return None;
     }
+    if desk.pc.window_at(found.x, found.y) != window {
+        return None;
+    }
+    let patch = desk.pc.patch_at(found.x, found.y);
+    let early_target = Some(crate::steps::EarlyTarget {
+        screen,
+        window,
+        name: found.name.clone(),
+        at: (found.x, found.y),
+        patch,
+    });
     let step = Step { action: "click".into(), target: Some(glide_core::controls::clean_name(&found.name)), x: Some(x), y: Some(y), effect: Some("none".into()), ..Default::default() };
-    let outcome = carry_out(desk, cfg, Group { over, ..Group::of(Origin::Early, vec![step]) }).await.ok()?;
+    let outcome = carry_out(desk, cfg, Group { over, stopped, early_target, ..Group::of(Origin::Early, vec![step]) }).await.ok()?;
     let changed = outcome.effect != Some(Effect::Nothing);
     (!outcome.done.is_empty()).then_some(EarlyClick { said, name: found.name, screen, changed })
 }
@@ -2353,10 +2436,12 @@ async fn show_numbers(cfg: &AppConfig, numbers: &Arc<Mutex<NumberOverlayState>>,
         let _ = tokio::task::spawn_blocking(move || pc.bring_forward(window, &|| false)).await;
     }
     let mons = pc.enum_monitors();
-    let mon = pc.monitor_for_window(window)
+    let Some(mon) = pc.monitor_for_window(window)
         .filter(|_| cfg.follow_screen)
-        .or(mons.get(desk.screen.load(Ordering::SeqCst)).copied())
-        .unwrap_or(mons[0]);
+        .or_else(|| mons.get(desk.screen.load(Ordering::SeqCst)).copied())
+        .or_else(|| mons.first().copied()) else {
+        return Err(t("No display found.", "Hittade ingen skärm.").to_string());
+    };
 
     let (_, items) = desk.uia.lock().await.list_controls(mon, None).await?;
     // That takes a while in some apps, and they may have said stop.
@@ -2979,13 +3064,14 @@ mod tests {
             }
         });
         let over = Arc::new(AtomicBool::new(false));
-        let mut active = Some(ActiveTaskHandle { running, over: over.clone(), join, kind: Kind::Steps });
-        end_stopped_task(&mut active, &cancel).await;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut active = Some(ActiveTaskHandle { running, over: over.clone(), stopped: stopped.clone(), join, kind: Kind::Steps });
+        assert!(end_stopped_task(&mut active, &cancel).await);
         assert!(active.is_some(), "nobody pressed Stop");
         assert_eq!(working.tasks.load(Ordering::SeqCst), 1);
         cancel.store(true, Ordering::SeqCst);
-        end_stopped_task(&mut active, &cancel).await;
-        assert!(active.is_none() && over.load(Ordering::SeqCst));
+        assert!(end_stopped_task(&mut active, &cancel).await);
+        assert!(active.is_none() && over.load(Ordering::SeqCst) && stopped.load(Ordering::SeqCst));
         assert_eq!(working.tasks.load(Ordering::SeqCst), 0);
         assert!(is_free.try_recv().is_ok(), "the loop hears that there is room again");
     }
@@ -3173,10 +3259,11 @@ mod tests {
         glide.cmd_tx.send(AppCommand::SendPrompt(words.into())).unwrap();
     }
 
-    /// All the words that Google has got, in lower case.
+    /// All the words that Google has got, in lower case (including quoted history turns).
     fn told(log: &Log) -> String {
         let log = log.lock().unwrap();
-        let words = log.iter().map(|(_, _, msg)| msg).filter(|msg| msg.get("setup").is_some() || words(msg).is_some());
+        let is_history = |msg: &Value| parts(msg).any(|p| p["text"].as_str().is_some_and(|t| t.contains("Earlier conversation context")));
+        let words = log.iter().map(|(_, _, msg)| msg).filter(|msg| msg.get("setup").is_some() || words(msg).is_some() || is_history(msg));
         words.map(|msg| msg.to_string().to_lowercase()).collect::<Vec<_>>().join(" ")
     }
 
@@ -3378,8 +3465,10 @@ mod tests {
             _ => vec![],
         }).await;
         write(&glide, "find the invoice");
+        let (_, history_msg) = when(&log, |n, msg| (n == 1 && parts(msg).any(|p| p["text"].as_str().is_some_and(|t| t.contains("Earlier conversation context")))).then(|| msg.to_string())).await;
         let (_, setup) = when(&log, |n, msg| (n == 1 && msg.get("setup").is_some()).then(|| msg.to_string())).await;
-        assert!(setup.contains("The user: find the invoice"), "{setup:.300}");
+        assert!(!setup.contains("The user: find the invoice"), "untrusted memory must not be in systemInstruction");
+        assert!(history_msg.contains("The user: find the invoice"), "{history_msg:.300}");
         let (_, again) = when(&log, |n, msg| (n == 1).then(|| words(msg)).flatten().map(str::to_string)).await;
         // What was done for the call that got lost comes first.
         assert!(has_waited(&again) && again.contains("go on with this") && again.contains("find the invoice"), "{again}");
@@ -3866,8 +3955,9 @@ mod tests {
         // Someone who goes on knows nothing of it, and neither does the AI.
         write(&glide, "are you sure?");
         let (_, setup) = when(&log, |n, msg| (n == 1 && msg.get("setup").is_some()).then(|| msg.to_string())).await;
-        let lately = setup.split("Lately in it:").nth(1).unwrap_or("nothing");
-        assert!(lately.contains("what time is it in Tokyo?") && lately.contains("You: It is 14:32."), "{lately:.400}");
+        assert!(!setup.contains("It is 14:32."), "untrusted memory must not be in systemInstruction");
+        let (_, history_msg) = when(&log, |n, msg| (n == 1 && parts(msg).any(|p| p["text"].as_str().is_some_and(|t| t.contains("Earlier conversation context")))).then(|| msg.to_string())).await;
+        assert!(history_msg.contains("what time is it in Tokyo?") && history_msg.contains("You: It is 14:32."), "{history_msg:.400}");
         let _ = glide.cmd_tx.send(AppCommand::Shutdown);
     }
 
@@ -3906,13 +3996,16 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, UiEvent::Unfinished { request, .. } if request == "answer Anna and say yes")));
         glide.cmd_tx.send(AppCommand::Continue("yes, do that".into())).unwrap();
         let (_, setup) = when(&log, |n, msg| (n == 1 && msg.get("setup").is_some()).then(|| msg.to_string())).await;
-        assert!(setup.contains("The user: answer Anna and say yes"), "{setup:.400}");
+        assert!(!setup.contains("answer Anna"), "untrusted memory must not be in systemInstruction");
+        let (_, history_msg) = when(&log, |n, msg| (n == 1 && parts(msg).any(|p| p["text"].as_str().is_some_and(|t| t.contains("Earlier conversation context")))).then(|| msg.to_string())).await;
+        assert!(history_msg.contains("The user: answer Anna and say yes"), "{history_msg:.400}");
         // Stop forgets it.
         glide.cancel_flag.store(true, Ordering::SeqCst);
         glide.cmd_tx.send(AppCommand::StopAll).unwrap();
         write(&glide, "something else");
         let (_, setup) = when(&log, |n, msg| (n == 2 && msg.get("setup").is_some()).then(|| msg.to_string())).await;
         assert!(!setup.contains("Anna"), "{setup:.400}");
+        assert!(!log.lock().unwrap().iter().any(|(_, n, m)| *n == 2 && m.to_string().contains("Anna")));
         let _ = glide.cmd_tx.send(AppCommand::Shutdown);
     }
 
@@ -3934,7 +4027,8 @@ mod tests {
         until(|| pc.world().did == ["open notepad"]).await;
         write(&glide, "och skriv hej");
         when(&log, answered("a")).await;
-        let lately = told(&log).split("lately in it:").nth(1).unwrap_or_default().to_string();
+        let all_ctx = told(&log);
+        let lately = all_ctx.split("earlier conversation context").nth(1).unwrap_or_default().to_string();
         assert!(lately.contains("öppna anteckningar"), "typed {:?}, and all it heard was: {lately}", pc.world().typed);
         // In a conversation that has begun, it hears so with the next words.
         write(&glide, "skrolla ner");
@@ -4278,6 +4372,7 @@ mod tests {
                 shade += 40;
                 w.paint(0, [0, 100, 1300, 900], shade);
             }));
+            pc.world().names.insert((400, 300), "Kunder");
             pc.world().finds = Some(Box::new(|words, _, _| {
                 let there = found(How::Name, words, (400, 300));
                 match words.to_lowercase().as_str() {
@@ -4321,7 +4416,8 @@ mod tests {
                 _ if msg.get("setup").is_some() => vec![ready()],
                 _ => vec![],
             }).await;
-            pc.world().finds = Some(Box::new(|words, _, _| found(How::Name, words, (400, 300))));
+            pc.world().names.insert((400, 300), "Kunder");
+        pc.world().finds = Some(Box::new(|words, _, _| found(How::Name, words, (400, 300))));
             listen(&glide, &log).await;
             if name == "ClicksHand" {
                 pc.world().person_presses();
@@ -4343,6 +4439,7 @@ mod tests {
             Some("skrolla") => vec![(2500, call("a", json!([{"action": "click", "target": "Kunder", "x": 200, "y": 200, "effect": "none"}, {"action": "scroll", "dy": 600, "effect": "none"}])))],
             _ => vec![],
         }).await;
+        pc.world().names.insert((400, 300), "Kunder");
         pc.world().finds = Some(Box::new(|words, _, _| found(How::Name, words, (400, 300))));
         listen(&glide, &log).await;
         glide.mic.send(MicEvent::PausedWav("Klicka på Kunder.".into())).unwrap();
@@ -6482,7 +6579,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1200)).await;
         say(&glide, "stopp", 300).await;
         let (_, setup) = when(&log, |n, msg| (n == 1 && msg.get("setup").is_some()).then(|| msg.to_string())).await;
-        assert!(setup.contains("The user: Stopp!"), "{setup:.300}");
+        assert!(!setup.contains("Stopp!"), "untrusted memory must not be in systemInstruction");
+        let (_, history_msg) = when(&log, |n, msg| (n == 1 && parts(msg).any(|p| p["text"].as_str().is_some_and(|t| t.contains("Earlier conversation context")))).then(|| msg.to_string())).await;
+        assert!(history_msg.contains("The user: Stopp!"), "{history_msg:.300}");
         tokio::time::sleep(Duration::from_millis(2000)).await;
         let words = |log: &Log| log.lock().unwrap().iter().filter(|(_, n, msg)| *n == 1 && words(msg).is_some()).count();
         assert_eq!(words(&log), 0, "{:#?}", sent(&log));
@@ -8018,6 +8117,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn two_calls_at_once_go_to_their_own_screens() {
         let pc = Desktop::default();
+        pc.world().names.insert((1280, 720), "Öppna");
+        pc.world().names.insert((3520, 635), "Öppna");
+        pc.world().names.insert((3904, 635), "Öppna");
         pc.world().leads_to = Some(Box::new(|w, did| if did.starts_with("click") { let screen = usize::from(did.starts_with("click 3") || did.starts_with("click 4")); w.paint(screen, [300, 300, 900, 600], 40) }));
         let click = |n: usize, x: u32| json!([on_screen(n, json!({"action": "click", "target": "Öppna", "x": x, "y": 500, "effect": "none"}))]);
         let (glide, _ui, log) = glide_as_set(pc.clone(), sees_all(false), "AllTwo", move |_, msg| match () {

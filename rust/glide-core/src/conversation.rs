@@ -27,7 +27,7 @@ fn conv_regexes() -> &'static ConvRegexes {
         ])
         .unwrap(),
         visual: Regex::new(
-            r"\b(?:screen|screenshot|display|visible|selected|highlighted|window|tab|page|link|button|dialog|menu|field|panel|cursor|icon|sidebar|error|heading|document|image|on the (?:left|right)|skärm(?:en|bilden)?|syn(?:s|lig[at]?)|marker(?:ad|at|ade)|fönst(?:er|ret)|flik(?:en)?|sida(?:n)?|länk(?:en)?|knapp(?:en)?|dialogrutan?|meny(?:n)?|fält(?:et)?|ikon(?:en)?|fel(?:et|meddelandet)?|rubrik(?:en)?|dokument(?:et)?|bild(?:en)?|till (?:vänster|höger))\b",
+            r"\b(?:screen|screenshot|display|visible|selected|highlighted|window|tab|page|link|button|dialog|menu|field|panel|cursor|icon|sidebar|error|heading|document|image|on the (?:left|right)|the other one|that other|skärm(?:en|bilden)?|syn(?:s|lig[at]?)|marker(?:ad|at|ade)|fönst(?:er|ret)|flik(?:en)?|sida(?:n)?|länk(?:en)?|knapp(?:en)?|dialogrutan?|meny(?:n)?|fält(?:et)?|ikon(?:en)?|fel(?:et|meddelandet)?|rubrik(?:en)?|dokument(?:et)?|bild(?:en)?|till (?:vänster|höger))\b",
         )
         .unwrap(),
         action: Regex::new(

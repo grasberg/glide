@@ -16,8 +16,8 @@ struct ApprovalRegexes {
 fn approval_regexes() -> &'static ApprovalRegexes {
     static RE: OnceLock<ApprovalRegexes> = OnceLock::new();
     RE.get_or_init(|| ApprovalRegexes {
-        // Matches [\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u{115F}\u{1160}\u{3164}\u{FFA0}]
-        hidden: Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u{115F}\u{1160}\u{3164}\u{FFA0}]").unwrap(),
+        // Matches [\p{Cc}\p{Cf}\p{Zl}\p{Zp}] plus invisible fillers/selectors (keep U+FE0F for emoji).
+        hidden: Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u{034F}\u{115F}\u{1160}\u{17B4}\u{17B5}\u{2800}\u{3164}\u{FE00}-\u{FE0E}\u{FFA0}\u{E0100}-\u{E01EF}]").unwrap(),
         ext_picto_end: Regex::new(r"\p{Extended_Pictographic}\u{FE0F}?$").unwrap(),
     })
 }
@@ -65,7 +65,23 @@ pub fn visible(text: &str) -> String {
         let ch = s.chars().next().unwrap();
         if ch == '\n' {
             out.push('\n');
-        } else if ch == '\u{200D}' && re.ext_picto_end.is_match(&normalized[..m.start()]) {
+        } else if ch == '\u{200D}'
+            && {
+                let before_start = normalized[..m.start()]
+                    .char_indices()
+                    .rev()
+                    .nth(3)
+                    .map_or(0, |(idx, _)| idx);
+                re.ext_picto_end.is_match(&normalized[before_start..m.start()])
+                    && normalized[m.end()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next| {
+                            let mut buf = [0u8; 4];
+                            re.ext_picto_end.is_match(next.encode_utf8(&mut buf))
+                        })
+            }
+        {
             out.push('\u{200D}');
         } else {
             let _ = write!(out, "[U+{:04X}]", ch as u32);
@@ -139,7 +155,11 @@ pub fn spoken_answer(text: &str) -> Option<bool> {
         Some(first) => YES.contains(first) && words.get(1).is_some_and(|w| DO.contains(w)),
         None => false,
     };
-    if begins_with_yes && !has(&NO) && !has(&BUT) {
+    if begins_with_yes
+        && !has(&NO)
+        && !has(&BUT)
+        && !has(&["till", "to"])
+    {
         return Some(true);
     }
     if !words.iter().all(|w| NO.contains(w) || YES.contains(w) || DO.contains(w) || SMALL.contains(w)) {

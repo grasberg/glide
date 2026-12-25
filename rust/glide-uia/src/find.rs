@@ -98,7 +98,21 @@ impl Wanted {
     }
 
     fn in_use(&self) -> HWND {
-        if self.window == 0 { in_front() } else { HWND(self.window as *mut _) }
+        if self.window == 0 {
+            return in_front();
+        }
+        let h = HWND(self.window as *mut _);
+        #[cfg(not(test))]
+        unsafe {
+            let root = GetAncestor(h, GA_ROOT);
+            if !root.0.is_null() && IsWindowVisible(root).as_bool() && !IsIconic(root).as_bool() {
+                root
+            } else {
+                in_front()
+            }
+        }
+        #[cfg(test)]
+        h
     }
 }
 
@@ -585,7 +599,12 @@ fn closes_the_window(t: &Named, window: HWND, scale: f64) -> bool {
     let mut w = RECT::default();
     let near = |a: i32, b: i32| f64::from((a - b).abs()) <= 16.0 * scale;
     let in_the_corner = unsafe { GetWindowRect(window, &mut w) }.is_ok() && near(t.rect.right, w.right) && near(t.rect.top, w.top);
-    in_the_corner && matches!(plain(&t.name).as_str(), "stäng" | "close")
+    in_the_corner
+        && (t.name.trim() == "×"
+            || matches!(
+                plain(&t.name).as_str(),
+                "stäng" | "close" | "close window" | "stäng fönster"
+            ))
 }
 
 /// Something that can be clicked with a name like the words, right beside the
@@ -992,7 +1011,7 @@ impl Finder {
         let is_near = |mark: &RECT| {
             let one_row = marks.iter().all(|(r, _)| in_a_row(r, mark));
             let has_time = began.elapsed() < Duration::from_millis(900);
-            one_row && has_time && self.has_a_name_like(mark, at.1 - middle(mark).y, wanted.beside.trim())
+            one_row && has_time && self.has_a_name_like(self_pid, mark, at.1 - middle(mark).y, wanted.beside.trim())
         };
         let mark = where_they_stand(&marks, at, answer.near).filter(|(mark, is_level)| *is_level || answer.near.is_some() || is_near(mark));
         Answer { mark: mark.map(|(mark, is_level)| (middle(&mark).x, if is_level { at.1 } else { middle(&mark).y })), ..answer }
@@ -1064,7 +1083,7 @@ impl Finder {
         // It may have taken one row for another. But only the AI can know that, so it gets to look once more.
         let clicked = answer.found.as_ref().filter(|found| found.how != How::Name).map(|found| POINT { x: found.x, y: found.y });
         if let Some(clicked) = clicked.filter(|_| near.is_none() && !beside.is_empty() && has_time(1800)) {
-            near = self.same_on_their_row(beside, clicked, wanted.scale).map(|at| (at.x, at.y));
+            near = self.same_on_their_row(self_pid, beside, clicked, wanted.scale).map(|at| (at.x, at.y));
         }
         Answer { near, ..answer }
     }
@@ -1085,7 +1104,8 @@ impl Finder {
             }
         }
         let called = |t: &Named| unlike(words, &t.name).is_some_and(|u| u <= THAT_NAME);
-        let core = without_kind(words);
+        let plain_words = plain(words);
+        let core = without_kind(&plain_words);
         let more = |t: &Named| t.clickable() && !called(t) && (goes_on(words, &t.name) || goes_on(core, &t.name));
         if things.len() >= TOO_MANY || things.iter().any(more) {
             return None;
@@ -1155,7 +1175,7 @@ impl Finder {
         let theirs = things[i].rect;
         // The name may be in another list beside this one.
         let in_one_list = || self.stand_together(i, &things, &search) && self.may_be_in_one_list(&mark, &theirs);
-        let is_a_row_off = in_even_rows(&tops, r.top, theirs.top) && in_one_list() && self.has_a_name_like(&mark, r.top - theirs.top, beside);
+        let is_a_row_off = in_even_rows(&tops, r.top, theirs.top) && in_one_list() && self.has_a_name_like(search.self_pid, &mark, r.top - theirs.top, beside);
         (is_a_row_off && self.is_same_picture((&here, middle(&r)), (&things[i], middle(&theirs)), wide, high)).then(|| far_away(&theirs))
     }
 
@@ -1249,7 +1269,7 @@ impl Finder {
 
     /// Whether another name stands just as far down as this, in the same place on its row. An order without a name belongs to
     /// the customer above it, and “Karin Ek (du)” may be her, too.
-    fn has_a_name_like(&self, mark: &RECT, down: i32, beside: &str) -> bool {
+    fn has_a_name_like(&self, self_pid: u32, mark: &RECT, down: i32, beside: &str) -> bool {
         let same = |a: i32, b: i32| (a - b).abs() <= A_LITTLE;
         // An app that is too slow to tell isn't asked. Then it's what can be read there.
         if self.only_read.get() {
@@ -1265,19 +1285,19 @@ impl Finder {
                 begins_there && !has_no_words(&own) && !says_all_of(&own, beside)
             });
         }
-        self.very_thing_at(POINT { x: mark.left + 6, y: middle(mark).y + down }).is_some_and(|own| {
+        self.very_thing_at(self_pid, POINT { x: mark.left + 6, y: middle(mark).y + down }).is_some_and(|own| {
             let is_another = !has_no_words(&own.name) && !says_all_of(&own.name, beside);
             is_another && same(own.rect.left, mark.left) && same(own.rect.bottom - own.rect.top, mark.bottom - mark.top)
         })
     }
 
     /// The same place on the row that has those words, when the AI points at another row in the same list.
-    fn same_on_their_row(&self, beside: &str, at: POINT, scale: f64) -> Option<POINT> {
+    fn same_on_their_row(&self, self_pid: u32, beside: &str, at: POINT, scale: f64) -> Option<POINT> {
         /// About as large as a picture on a button.
         const PICTURE: f64 = 28.0;
         let mark = self.mark_on_another_row(at)?;
         let its = self.rows_around(at).last().copied()?;
-        let one = self.very_thing_at(at)?;
+        let one = self.very_thing_at(self_pid, at)?;
         // The title of a column is about all that is below it. A row may be called what is written on it.
         if mark.left < one.rect.right && one.rect.left < mark.right && mark.right - mark.left < (its.right - its.left) / 2 {
             return None;
@@ -1288,24 +1308,34 @@ impl Finder {
         let same = |a: i32, b: i32| (a - b).abs() <= A_LITTLE;
         let alike = |a: &RECT, b: &RECT| same(a.left, b.left) && same(a.right, b.right) && same(a.bottom - a.top, b.bottom - b.top);
         let down = row.top - its.top;
-        if overlaps(&mark, &its) || !alike(&its, &row) || !self.has_a_name_like(&mark, -down, beside) {
+        if overlaps(&mark, &its) || !alike(&its, &row) || !self.has_a_name_like(self_pid, &mark, -down, beside) {
             return None;
         }
         // The name of a day in the same list has nothing like it there.
         let there = POINT { x: at.x, y: at.y + down };
-        let other = self.very_thing_at(there)?;
+        let other = self.very_thing_at(self_pid, there)?;
         let picture = (PICTURE * scale) as i32;
         let is_the_same = one.kind == other.kind && one.rect != its && alike(&one.rect, &other.rect);
         (is_the_same && self.is_same_picture((&one, at), (&other, there), picture, picture)).then_some(there)
     }
 
-    /// The innermost thing at a place.
-    fn very_thing_at(&self, at: POINT) -> Option<Named> {
+    /// The innermost thing at a place, excluding Glide's own windows and password fields.
+    fn very_thing_at(&self, self_pid: u32, at: POINT) -> Option<Named> {
         unsafe {
+            let root = GetAncestor(WindowFromPoint(at), GA_ROOT);
+            if root.0.is_null() || owner_of(root) == self_pid {
+                return None;
+            }
             // A browser only guesses at first.
             let _ = self.uia.ElementFromPoint(at);
             std::thread::sleep(KNOWS);
             let el = self.uia.ElementFromPoint(at).ok()?;
+            if el.CurrentProcessId().ok().is_none_or(|p| p <= 0 || p == self_pid as i32) {
+                return None;
+            }
+            if el.CurrentIsPassword().map(|p| p.as_bool()).unwrap_or(true) {
+                return None;
+            }
             let name = el.CurrentName().map(|name| name.to_string()).unwrap_or_default();
             Some(Named { name, kind: el.CurrentControlType().ok()?, rect: el.CurrentBoundingRectangle().ok()? })
         }
@@ -1559,7 +1589,10 @@ impl Finder {
             let walker = self.uia.ControlViewWalker().ok()?;
             let mut el = self.uia.ElementFromPoint(at).ok()?;
             let mut left = 4;
-            while left > 0 {
+            for _ in 0..32 {
+                if left == 0 {
+                    break;
+                }
                 match is_row(el.CurrentControlType().ok()?) {
                     true => rows.push(el.CurrentBoundingRectangle().ok()?),
                     false if rows.is_empty() => left -= 1,
@@ -1647,8 +1680,19 @@ impl Finder {
         let (dx, dy, y) = (to.x - from.x, to.y - from.y, (mark.top + mark.bottom) / 2);
         // Names are of different lengths.
         let places = [mark.left + 5, (mark.left + mark.right) / 2, mark.right - 6].map(|x| POINT { x: x + dx, y: y + dy });
+        let self_pid = search.self_pid;
         let says_at = |at: &POINT| unsafe {
+            let root = GetAncestor(WindowFromPoint(*at), GA_ROOT);
+            if root.0.is_null() || owner_of(root) == self_pid {
+                return None;
+            }
             let it = self.uia.ElementFromPoint(*at).ok()?;
+            if it.CurrentProcessId().ok().is_none_or(|p| p <= 0 || p == self_pid as i32) {
+                return None;
+            }
+            if it.CurrentIsPassword().map(|p| p.as_bool()).unwrap_or(true) {
+                return None;
+            }
             let named = it.CurrentControlType().is_ok_and(|kind| is_clickable(kind) || kind == UIA_TextControlTypeId || kind == UIA_ImageControlTypeId);
             let name = it.CurrentName().ok().filter(|name| named && !name.is_empty())?.to_string();
             let r = it.CurrentBoundingRectangle().ok()?;
@@ -2194,7 +2238,7 @@ impl Finder {
                     }
                     // “Spara som” may be beside a “Spara” that nobody can read. But the AI may only say a part
                     // of what the link that it points at is called.
-                    if how == How::Like && !told && !search.exact && !at.is_some_and(|at| self.says_so(words, &its, at)) {
+                    if how == How::Like && !told && !search.exact && !at.is_some_and(|at| self.says_so(search.self_pid, words, &its, at)) {
                         return Some(one_of(2));
                     }
                     // Beside a tick box, the box is what they are about.
@@ -2233,8 +2277,8 @@ impl Finder {
                 if ct == UIA_DocumentControlTypeId {
                     return None;
                 }
-                // Someone may click in it, but nothing about it is read.
-                if el.CurrentIsPassword().is_ok_and(|p| p.as_bool()) {
+                // Someone may click in it, but nothing about it is read (fail closed on COM error).
+                if el.CurrentIsPassword().map(|p| p.as_bool()).unwrap_or(true) {
                     let rect = el.CurrentBoundingRectangle().ok()?;
                     return Some((el, Named { name: String::new(), kind: UIA_EditControlTypeId, rect }));
                 }
@@ -2251,9 +2295,19 @@ impl Finder {
 
     /// Whether the app tells that the link or the text at a place has the words in it that can be read `there`.
     /// Many pages tell that a link is a text.
-    fn says_so(&self, words: &str, there: &RECT, at: POINT) -> bool {
+    fn says_so(&self, self_pid: u32, words: &str, there: &RECT, at: POINT) -> bool {
         let is_so = || unsafe {
+            let root = GetAncestor(WindowFromPoint(at), GA_ROOT);
+            if root.0.is_null() || owner_of(root) == self_pid {
+                return None;
+            }
             let el = self.uia.ElementFromPoint(at).ok()?;
+            if el.CurrentProcessId().ok().is_none_or(|p| p <= 0 || p == self_pid as i32) {
+                return None;
+            }
+            if el.CurrentIsPassword().map(|p| p.as_bool()).unwrap_or(true) {
+                return None;
+            }
             let kind = el.CurrentControlType().ok()?;
             let is_one = kind == UIA_TextControlTypeId || is_clickable(kind);
             Some(is_one && overlaps(&el.CurrentBoundingRectangle().ok()?, there) && unlike(words, &el.CurrentName().ok()?.to_string()).is_some())
@@ -2281,16 +2335,23 @@ impl Finder {
     }
 
     /// What scrolls at a place: the list there, or else the page.
-    fn scrolls_at(&self, at: POINT) -> Option<IUIAutomationElement> {
+    fn scrolls_at(&self, self_pid: u32, window: HWND, at: POINT) -> Option<IUIAutomationElement> {
         /// Further out than so many boxes is only the window.
         const DEEP: usize = 40;
         /// A box that shows more of itself than this, in percent, only has a few pixels too many.
         const ALL_OF_IT: f64 = 99.0;
         unsafe {
+            let root = GetAncestor(WindowFromPoint(at), GA_ROOT);
+            if root.0.is_null() || root != window || owner_of(root) == self_pid {
+                return None;
+            }
             let (walker, cache) = (self.uia.RawViewWalker().ok()?, self.uia.CreateCacheRequest().ok()?);
             cache.AddProperty(UIA_ScrollVerticallyScrollablePropertyId).ok()?;
             cache.AddProperty(UIA_ScrollVerticalViewSizePropertyId).ok()?;
             let mut el = self.uia.ElementFromPointBuildCache(at, &cache).ok()?;
+            if el.CurrentProcessId().ok().is_none_or(|p| p <= 0 || p == self_pid as i32) {
+                return None;
+            }
             for _ in 0..DEEP {
                 let scrolls = el.GetCachedPropertyValue(UIA_ScrollVerticallyScrollablePropertyId);
                 let shows = el.GetCachedPropertyValue(UIA_ScrollVerticalViewSizePropertyId);
@@ -2308,11 +2369,22 @@ impl Finder {
     fn pane_of(&self, list: &IUIAutomationElement) -> Option<Pane> {
         let part = |property| unsafe { list.GetCurrentPropertyValue(property) }.ok().and_then(|part| f64::try_from(&part).ok());
         let (scrolled, shows) = (part(UIA_ScrollVerticalScrollPercentPropertyId)?, part(UIA_ScrollVerticalViewSizePropertyId)?);
+        if !scrolled.is_finite() || !shows.is_finite() {
+            return None;
+        }
         let r = unsafe { list.CurrentBoundingRectangle() }.ok()?;
+        let (width, height) = (r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top));
+        if width <= 0 || height <= 0 {
+            return None;
+        }
         let hidden = (100.0 - shows).max(0.0) / shows.max(0.01);
         let above = hidden * scrolled.clamp(0.0, 100.0) / 100.0;
+        let below = hidden - above;
+        if !above.is_finite() || !below.is_finite() {
+            return None;
+        }
         let id = runtime_id_identity(list, "").and_then(|id| u64::from_str_radix(id.get(..16)?, 16).ok()).unwrap_or(0);
-        Some(Pane { id, left: r.left, top: r.top, width: r.right - r.left, height: r.bottom - r.top, above, below: hidden - above })
+        Some(Pane { id, left: r.left, top: r.top, width, height, above, below })
     }
 
     /// Whether some words can be seen in the window at a place, or only in the list there.
@@ -2322,9 +2394,9 @@ impl Finder {
         // that is asked about may just have gone.
         let again = || {
             std::thread::sleep(KNOWS);
-            self.scrolls_at(at)
+            self.scrolls_at(self_pid, window, at)
         };
-        let list = wanted.list.then(|| self.scrolls_at(at).or_else(again)).flatten();
+        let list = wanted.list.then(|| self.scrolls_at(self_pid, window, at).or_else(again)).flatten();
         let mut r = RECT::default();
         let whole = unsafe { GetWindowRect(window, &mut r) }.ok().and_then(|_| both(&r, &screen_at(at)?));
         let area = whole.and_then(|whole| match &list {
@@ -2388,7 +2460,7 @@ impl Finder {
         // Never in another window, which may be on a screen that the AI doesn't see.
         let Some(window) = windows_to_search(self_pid, wanted.first()).into_iter().next() else { return Answer::default() };
         let until = began + MOST;
-        let list = at.and_then(|at| self.scrolls_at(at));
+        let list = at.and_then(|at| self.scrolls_at(self_pid, window, at));
         let has_a_list = list.is_some();
         let all = unsafe { self.uia.ElementFromHandle(window) }.ok();
         for (root, elsewhere) in list.map(|list| (list, false)).into_iter().chain(all.map(|all| (all, has_a_list))) {

@@ -156,6 +156,14 @@ pub fn validate_steps_with_options(
             if utf16_len == 0 || utf16_len > 5000 {
                 return Err(ValidationError::InvalidField(said!("`text` must have 1 to 5000 characters", "Texten måste ha 1 till 5000 tecken")));
             }
+            let bad_ctrl = text.chars().any(|c| {
+                c == '\0'
+                    || (c.is_control()
+                        && !(s.action == "type" && matches!(c, '\n' | '\r' | '\t')))
+            });
+            if bad_ctrl {
+                return Err(ValidationError::InvalidField(said!("`text` contains invalid control characters", "Texten innehåller ogiltiga kontrolltecken")));
+            }
             if s.action == "label" && (utf16_len > MAX_LABEL || text.trim().is_empty()) {
                 return Err(ValidationError::InvalidField(said!("A label has 1 to {MAX_LABEL} characters", "En etikett har 1 till {MAX_LABEL} tecken")));
             }

@@ -66,14 +66,16 @@ impl Canvas<'_> {
                 return rx.min(ry);
             }
             // The distance to an oval, close enough near the line.
-            (far - 1.0) * far / (dx / rx).hypot(dy / ry)
+            (far - 1.0) * far / (dx / rx).hypot(dy / ry).max(1e-6)
         });
     }
 
     pub fn boxed(&mut self, around: Area) {
         let area = around.grow(self.room());
         let (cx, cy) = area.center();
-        let round = 6.0 * self.scale;
+        let round = (6.0 * self.scale)
+            .min((area.right - cx).max(0.0))
+            .min((area.bottom - cy).max(0.0));
         let (hx, hy) = (area.right - cx - round, area.bottom - cy - round);
         self.stroke(area, |x, y| {
             let (qx, qy) = ((x - cx).abs() - hx, (y - cy).abs() - hy);
@@ -109,7 +111,9 @@ impl Canvas<'_> {
     /// The background of a label.
     pub fn plate(&mut self, area: Area) {
         let (cx, cy) = area.center();
-        let round = 4.0 * self.scale;
+        let round = (4.0 * self.scale)
+            .min((area.right - cx).max(0.0))
+            .min((area.bottom - cy).max(0.0));
         let (hx, hy) = (area.right - cx - round, area.bottom - cy - round);
         let line = 1.5 * self.scale;
         let (ink, edge) = (self.ink, self.edge);
@@ -176,8 +180,8 @@ pub fn place_label(
     gap: f32,
 ) -> Area {
     let put = |cx: f32, cy: f32| {
-        let left = (cx - width / 2.0).min(screen_w - width - gap).max(gap);
-        let top = (cy - height / 2.0).min(screen_h - height - gap).max(gap);
+        let left = (cx - width / 2.0).clamp(gap, (screen_w - width - gap).max(gap));
+        let top = (cy - height / 2.0).clamp(gap, (screen_h - height - gap).max(gap));
         Area::new(left, top, width, height)
     };
     let first = put(wanted.0, wanted.1);

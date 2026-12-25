@@ -61,6 +61,9 @@ fn ask_shell<T: Send>(question: impl FnOnce() -> T + Send) -> Option<T> {
 
 /// Copy a text that Windows made, and let go of it.
 unsafe fn taken(text: PWSTR) -> Option<String> {
+    if text.0.is_null() {
+        return None;
+    }
     let copy = text.to_string().ok().filter(|t| !t.is_empty());
     CoTaskMemFree(Some(text.0 as *const _));
     copy

@@ -183,17 +183,32 @@ pub fn web_address(text: &str) -> Option<String> {
             && !label.ends_with('-')
             && label.chars().all(|c| c.is_alphanumeric() || c == '-')
     };
-    let surely_a_site = scheme > 0 || (others.len() > 1 && others[0] == "www");
+    let surely_a_site = scheme > 0 || (others.len() > 1 && others[0] == "www" && !matches!(
+        *last,
+        "csv" | "exe" | "bat" | "cmd" | "ps1" | "vbs" | "dll" | "msi" | "zip" | "7z" | "rar"
+            | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "txt"
+            | "json" | "xml" | "yaml" | "yml" | "toml" | "html" | "htm" | "css" | "js" | "ts"
+            | "rs" | "py" | "sh" | "iso" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"
+            | "mp3" | "mp4" | "wav" | "mov" | "avi" | "mkv"
+    ));
     let ends_well = match surely_a_site {
         true => last.chars().count() >= 2 && last.chars().all(char::is_alphabetic),
         false => SITES.contains(last),
     };
-    if others.is_empty() || !others.iter().all(plain) || !ends_well {
+    let has_mixed_script = labels.iter().any(|label| {
+        let has_ascii = label.chars().any(|c| c.is_ascii_alphabetic());
+        let has_confusable = label.chars().any(|c| {
+            ('\u{0400}'..='\u{04FF}').contains(&c) || ('\u{0370}'..='\u{03FF}').contains(&c)
+        });
+        has_ascii && has_confusable
+    });
+    if others.is_empty() || !others.iter().all(plain) || !ends_well || has_mixed_script {
         return None;
     }
     // What someone searches for often has these in it, such as “don't stop me now”.
     let page = page.replace(' ', "%20").replace('\'', "%27").replace('"', "%22");
     let address = format!("https://{host}{page}");
+    url::Url::parse(&address).ok()?;
     system::is_safe_https_url(&address).then_some(address)
 }
 
@@ -218,7 +233,11 @@ fn folder(name: &str) -> Option<Result<Thing, Said>> {
 fn place(pc: &dyn Pc, name: &str) -> Option<Result<Thing, Said>> {
     let scheme = name.split_once(':').map_or("", |(scheme, _)| scheme);
     let on_a_disk = scheme.len() == 1 && scheme.chars().all(|c| c.is_ascii_alphabetic());
-    if on_a_disk || name.starts_with(r"\\") {
+    if on_a_disk {
+        // Reject drive-relative paths like "C:foo.exe"; require "C:\..." or "C:/...".
+        if !matches!(name.as_bytes().get(2), Some(b'\\' | b'/')) {
+            return None;
+        }
         if Path::new(name).exists() {
             return Some(Ok(Thing::Other(name.to_string())));
         }
@@ -228,10 +247,21 @@ fn place(pc: &dyn Pc, name: &str) -> Option<Result<Thing, Said>> {
             "”{name}” finns inte. Kontrollera sökvägen, eller sök efter filen med Windows+S."
         )));
     }
+    // Do not call `exists()` on UNC paths (`\\server\share`), which triggers outbound SMB/NTLM auth.
+    if name.starts_with(r"\\") {
+        let name = visible(name);
+        return Some(Err(said!(
+            "Glide won’t open network paths (“{name}”) automatically.",
+            "Glide öppnar inte nätverkssökvägar (”{name}”) automatiskt."
+        )));
+    }
     if scheme.eq_ignore_ascii_case("shell") {
         return Some(Ok(Thing::Folder(name.into())));
     }
-    let plain = scheme.len() > 1 && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    let plain = scheme.len() > 1
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && !scheme.contains("..")
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
     (plain && pc.usual_app(scheme).is_some()).then(|| Ok(Thing::Other(name.to_string())))
 }
 
@@ -599,7 +629,7 @@ fn open_on(
         Ok(Opened { window: Some(where_it_is(window)), was_open: true, in_front, name: other.or(name.clone()), unfinished: false })
     };
     let begun = {
-        let mut started = started.lock().unwrap();
+        let mut started = started.lock().unwrap_or_else(|e| e.into_inner());
         started.retain(|wait| pc.now() - wait.asked < NOT_AGAIN);
         started.iter().position(|wait| same(&wait.thing, thing)).map(|i| started.swap_remove(i))
     };
@@ -657,12 +687,17 @@ fn open_on(
         }
     };
     let mut since = pc.now();
+    let started_at = since;
+    const MAX_STARTING_WAIT: Duration = Duration::from_secs(120);
     let window = loop {
         if stop() {
             break None;
         }
         let long = pc.now() - since > Duration::from_secs(2);
         if let Some(starting) = &wait.starting {
+            if pc.now() - started_at > MAX_STARTING_WAIT {
+                break None;
+            }
             match starting.done(Duration::from_millis(50)) {
                 Some(process) => {
                     wait.process = process?;
@@ -710,7 +745,7 @@ fn open_on(
     let unfinished = window.as_ref().is_some_and(|w| w.looks_unfinished() && wait.is_new(w));
     let pressed = wait.pressed;
     if window.is_none() || unfinished {
-        started.lock().unwrap().push(wait);
+        started.lock().unwrap_or_else(|e| e.into_inner()).push(wait);
     }
     let in_front = window.as_ref().is_some_and(|w| bring_forward(pc, w, pressed, stop, busy));
     Ok(Opened { window: window.map(where_it_is), was_open: false, in_front, name, unfinished })

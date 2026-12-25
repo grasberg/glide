@@ -6,9 +6,10 @@ SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.0.2"
+  !define APP_VERSION "2.3.1"
 !endif
 !ifndef SOURCE_DIR
   !define SOURCE_DIR "..\dist\Glide-${APP_VERSION}-win-x64"
@@ -40,11 +41,24 @@ VIAddVersionKey "LegalCopyright" "Copyright © Neonex AB"
 !define MUI_UNICON "${ICON_FILE}"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Glide.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Start Glide now"
+!define MUI_FINISHPAGE_RUN_TEXT "$(FINISH_RUN)"
+
+!macro CheckGlideNotRunning
+  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\Glide by Neonex runs") p .r0'
+  ${If} $0 != 0
+    System::Call 'kernel32::CloseHandle(p r0)'
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(GLIDE_RUNNING)"
+    Abort
+  ${EndIf}
+!macroend
 
 !ifdef GENERATE_UNINST
   ; Pass 1: silent stub that solely writes Uninstall Glide.exe so it can be Authenticode-signed
   SilentInstall silent
+  !insertmacro MUI_UNPAGE_CONFIRM
+  !insertmacro MUI_UNPAGE_INSTFILES
+  !insertmacro MUI_LANGUAGE "English"
+  !insertmacro MUI_LANGUAGE "Swedish"
   Section "GenUninst"
     WriteUninstaller "${UNINST_OUT}"
     Quit
@@ -60,6 +74,10 @@ VIAddVersionKey "LegalCopyright" "Copyright © Neonex AB"
 
   !insertmacro MUI_LANGUAGE "English"
   !insertmacro MUI_LANGUAGE "Swedish"
+
+  Function .onInit
+    !insertmacro CheckGlideNotRunning
+  FunctionEnd
 
   Section "Glide" SecMain
     SetOutPath "$INSTDIR"
@@ -95,6 +113,15 @@ VIAddVersionKey "LegalCopyright" "Copyright © Neonex AB"
     WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Glide" "EstimatedSize" "$0"
   SectionEnd
 !endif
+
+LangString FINISH_RUN ${LANG_ENGLISH} "Start Glide now"
+LangString FINISH_RUN ${LANG_SWEDISH} "Starta Glide nu"
+LangString GLIDE_RUNNING ${LANG_ENGLISH} "Glide is running. Please close Glide first, then try again."
+LangString GLIDE_RUNNING ${LANG_SWEDISH} "Glide körs. Stäng Glide först och försök igen."
+
+Function un.onInit
+  !insertmacro CheckGlideNotRunning
+FunctionEnd
 
 Section "Uninstall"
   ; Remove autostart entry if enabled

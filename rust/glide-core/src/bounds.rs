@@ -56,6 +56,9 @@ pub fn overlap(a: BoxRect, b: BoxRect) -> Option<BoxRect> {
 }
 
 pub fn guard_key_area(seen: &FocusSnapshot, now: &FocusSnapshot, touched: bool) -> KeyAreaResult {
+    if seen.window.is_none() || now.window.is_none() {
+        return KeyAreaResult::Unknown;
+    }
     if seen.window != now.window {
         return KeyAreaResult::Changed;
     }
@@ -66,6 +69,10 @@ pub fn guard_key_area(seen: &FocusSnapshot, now: &FocusSnapshot, touched: bool) 
         w: 1000.0,
         h: 1000.0,
     };
+
+    if seen.field.is_some() != now.field.is_some() {
+        return KeyAreaResult::Changed;
+    }
 
     if let (Some(sf), Some(nf)) = (&seen.field, &now.field) {
         if sf.id != nf.id || !still(sf.rect, nf.rect) {
@@ -163,5 +170,49 @@ pub fn place_bar_bounds(
         y,
         w: width,
         h: height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_rect(x: f64, y: f64, w: f64, h: f64) -> BoxRect {
+        BoxRect { x, y, w, h }
+    }
+
+    #[test]
+    fn guard_key_area_rejects_missing_window_and_field_transitions() {
+        let frame = box_rect(0.0, 0.0, 800.0, 600.0);
+        let field = FocusField {
+            id: Some("edit-1".into()),
+            rect: box_rect(100.0, 100.0, 200.0, 40.0),
+        };
+        let with_field = FocusSnapshot {
+            window: Some("w1".into()),
+            frame: Some(frame),
+            field: Some(field),
+            writes: Some(true),
+            one_line: true,
+            menu: false,
+        };
+        let no_field = FocusSnapshot {
+            field: None,
+            writes: Some(false),
+            ..with_field.clone()
+        };
+        let no_win = FocusSnapshot {
+            window: None,
+            ..no_field.clone()
+        };
+
+        assert_eq!(guard_key_area(&no_win, &no_win, false), KeyAreaResult::Unknown);
+        assert_eq!(guard_key_area(&with_field, &no_win, false), KeyAreaResult::Unknown);
+        assert_eq!(guard_key_area(&with_field, &no_field, false), KeyAreaResult::Changed);
+        assert_eq!(guard_key_area(&no_field, &with_field, false), KeyAreaResult::Changed);
+        assert_eq!(
+            guard_key_area(&with_field, &with_field, false),
+            KeyAreaResult::Area(box_rect(100.0, 100.0, 200.0, 40.0))
+        );
     }
 }

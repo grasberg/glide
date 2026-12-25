@@ -151,15 +151,36 @@ pub fn normalize_shortcut(value: &str) -> String {
     // Plus is a key of its own, too: “ctrl++” makes things larger.
     let plus = trimmed.strip_suffix('+').filter(|rest| rest.is_empty() || rest.trim_end().ends_with('+'));
     let keys = plus.map_or_else(|| trimmed.to_string(), |rest| format!("{rest}plus"));
-    let mut out = String::with_capacity(keys.len());
-    for (i, raw_part) in keys.split('+').enumerate() {
-        if i > 0 {
-            out.push('+');
+    let mut mods: Vec<(u8, &str)> = Vec::new();
+    let mut non_mods: Vec<&str> = Vec::new();
+    for raw_part in keys.split('+') {
+        let part = alias_key(raw_part.trim());
+        let rank = match part {
+            "primary" | "ctrl" => Some(0u8),
+            "alt" => Some(1),
+            "shift" => Some(2),
+            "meta" => Some(3),
+            _ => None,
+        };
+        if let Some(r) = rank {
+            if !mods.iter().any(|(existing, _)| *existing == r) {
+                mods.push((r, part));
+            }
+        } else {
+            // Preserve empty segments (e.g. malformed "ctrl++s") so validation still rejects them.
+            non_mods.push(part);
         }
-        let part = raw_part.trim();
-        out.push_str(alias_key(part));
     }
-    out
+    // Single modifier key like "meta" stays untouched; otherwise sort modifiers canonically.
+    if non_mods.is_empty() && !mods.is_empty() {
+        mods.sort_by_key(|(r, _)| *r);
+        return mods.into_iter().map(|(_, p)| p).collect::<Vec<_>>().join("+");
+    }
+    mods.sort_by_key(|(r, _)| *r);
+    let mut out = Vec::with_capacity(mods.len() + non_mods.len());
+    out.extend(mods.into_iter().map(|(_, p)| p));
+    out.extend(non_mods);
+    out.join("+")
 }
 
 pub fn without_command_prefix(input: &str) -> String {
@@ -200,7 +221,7 @@ fn without_trailing_punct(s: &str) -> &str {
 }
 
 pub fn spoken(input: &str) -> String {
-    let lowered = input.trim().to_lowercase();
+    let lowered = input.trim().nfc().collect::<String>().to_lowercase();
     let no_punct = without_trailing_punct(&lowered).trim();
     let collapsed = collapse_ws(no_punct);
     let stripped = without_command_prefix(&collapsed);
@@ -346,9 +367,15 @@ pub fn is_known_app(name: &str) -> bool {
     is_folder(name) || is_program_or_win_app(name)
 }
 
-/// Programs where any command can be written, or that change Windows itself.
+/// Programs where any command can be written, script hosts/files, or tools that change Windows itself.
 pub fn is_shell(name: &str) -> bool {
     let lower = name.trim().to_lowercase();
+    const SCRIPT_EXTS: &[&str] = &[
+        ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".com", ".scr", ".msc",
+    ];
+    if SCRIPT_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+        return true;
+    }
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
     matches!(
         stem,
@@ -367,10 +394,34 @@ pub fn is_shell(name: &str) -> bool {
             | "bitsadmin"
             | "bash"
             | "sh"
+            | "zsh"
+            | "fish"
+            | "nu"
             | "wsl"
             | "conhost"
             | "openconsole"
             | "mintty"
+            | "conemu"
+            | "cmder"
+            | "alacritty"
+            | "wezterm"
+            | "kitty"
+            | "warp"
+            | "ghostty"
+            | "iterm"
+            | "hyper"
+            | "tabby"
+            | "rio"
+            | "putty"
+            | "node"
+            | "deno"
+            | "bun"
+            | "pythonw"
+            | "mmc"
+            | "msiexec"
+            | "forfiles"
+            | "pcalua"
+            | "msconfig"
             | "regedit"
             | "regedt32"
             | "reg"

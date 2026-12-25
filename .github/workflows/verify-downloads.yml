@@ -26,6 +26,7 @@ jobs:
           if ($env:TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Expected vMAJOR.MINOR.PATCH" }
           $ver = $env:TAG.Substring(1)
           $zip = "Glide-$ver-win-x64.zip"
+          $setup = "Glide-$ver-win-x64-Setup.exe"
           $base = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:TAG"
           Set-Location $env:RUNNER_TEMP
           Invoke-WebRequest "$base/SHA256SUMS" -OutFile "SHA256SUMS"
@@ -33,10 +34,27 @@ jobs:
           $sums = Get-Content -LiteralPath SHA256SUMS
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower()
           if ("$hash  $zip" -notin $sums) { throw "SHA-256 mismatch for $zip" }
+          if ($sums -match [regex]::Escape($setup)) {
+            Invoke-WebRequest "$base/$setup" -OutFile $setup
+            $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLower()
+            if ("$setupHash  $setup" -notin $sums) { throw "SHA-256 mismatch for $setup" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $setup
+            if ($sig.Status -ne "Valid") { throw "Invalid Authenticode signature on $setup ($($sig.Status))" }
+          }
           $portable = Join-Path $env:RUNNER_TEMP "portable"
           Expand-Archive -LiteralPath $zip -DestinationPath $portable -Force
+          foreach ($inner in @("Glide.exe", "glide-uia.exe")) {
+            $rel = "Glide-$ver-win-x64/$inner"
+            if ($sums -match [regex]::Escape($rel)) {
+              $ih = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $portable $inner)).Hash.ToLower()
+              if ("$ih  $rel" -notin $sums) { throw "SHA-256 mismatch for $rel" }
+            }
+          }
           $tmp = New-TemporaryFile
           $p = Start-Process -FilePath (Join-Path $portable "Glide.exe") -ArgumentList "--check" -PassThru -Wait -RedirectStandardOutput $tmp.FullName
-          Get-Content $tmp.FullName
+          $checkOut = Get-Content $tmp.FullName -Raw
+          Write-Output $checkOut
           Remove-Item $tmp.FullName -Force
           if ($p.ExitCode -ne 0) { throw "Packaged Glide.exe --check failed with code $($p.ExitCode)" }
+          $check = $checkOut | ConvertFrom-Json
+          if (-not $check.uia_helper_found) { throw "Packaged glide-uia.exe not found by --check" }

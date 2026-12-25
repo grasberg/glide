@@ -106,6 +106,11 @@ impl Arrival {
     }
 
     pub fn look(&mut self, at: Glance, now: Instant) {
+        if (at.columns, at.cells.len()) != (self.last.columns, self.last.cells.len()) {
+            // Resolution or orientation changed: cell indices no longer align with `self.past`.
+            self.last = at;
+            return;
+        }
         self.looks += 1;
         let looks = self.looks;
         for (past, shade) in self.past.iter_mut().zip(&at.cells).filter(|(past, shade)| shade.abs_diff(past.shade) >= Glance::DIFFERS) {
@@ -491,5 +496,17 @@ mod tests {
             vec![[1300.0, 400.0, 18.0, 30.0, [60.0, 120.0, 90.0, 150.0, 75.0][second % 5]], [1322.0, 400.0, 18.0, 30.0, [140.0, 80.0, 160.0, 100.0][second % 4]]]
         };
         assert_eq!(comes_up(clock), None, "a clock");
+    }
+
+    #[test]
+    fn shrinking_resolution_mid_echo_does_not_panic() {
+        let start = Instant::now();
+        let big = Glance { columns: 8, rows: 4, cells: vec![100; 32] };
+        let small = Glance { columns: 4, rows: 2, cells: vec![120; 8] };
+        let mut arrival = Arrival::new(big).after(Some(Spot { at: (8, 8), thing: Some([0, 0, 16, 16]) }), start);
+        arrival.look(small, start + ms(1000));
+        assert!(arrival.has_news());
+        assert!(arrival.is_here(start + ms(1500)));
+        assert!(!arrival.looks_clicked());
     }
 }

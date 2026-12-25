@@ -89,12 +89,12 @@ pub fn number_command(input: &str, active: bool, language: &str) -> Option<Numbe
     let swedish = language == "auto" || language == "sv";
 
     if swedish {
-        if text == "visa nummer" || text == "visa nummerna" {
+        if matches!(text.as_str(), "visa nummer" | "visa numren" | "visa nummerna") {
             return Some(NumberCmd::Show);
         }
         if matches!(
             text.as_str(),
-            "dölj nummer" | "dölj nummerna" | "göm nummer" | "göm nummerna"
+            "dölj nummer" | "dölj numren" | "dölj nummerna" | "göm nummer" | "göm numren" | "göm nummerna"
         ) {
             return Some(NumberCmd::Hide);
         }

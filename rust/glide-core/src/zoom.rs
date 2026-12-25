@@ -116,9 +116,11 @@ pub fn encode_rgb_jpeg(picture: &DecodedRgb, quality: u8) -> Option<String> {
 
 /// A picture as a JPEG in base64, the way Google takes it.
 pub fn jpeg_base64(picture: &DecodedRgb, quality: u8) -> Option<String> {
-    let mut jpeg = Vec::with_capacity(picture.width * picture.height / 4);
+    let w = u16::try_from(picture.width).ok()?;
+    let h = u16::try_from(picture.height).ok()?;
+    let mut jpeg = Vec::with_capacity(picture.width.saturating_mul(picture.height) / 4);
     Encoder::new(&mut jpeg, quality)
-        .encode(&picture.rgb, picture.width as u16, picture.height as u16, ColorType::Rgb)
+        .encode(&picture.rgb, w, h, ColorType::Rgb)
         .ok()?;
     Some(STANDARD.encode(&jpeg))
 }
@@ -150,20 +152,25 @@ pub fn scale_bgra_by(
     crop_h: usize,
     scale: f64,
 ) -> Option<DecodedRgb> {
+    let expected_bgra = sw.checked_mul(sh)?.checked_mul(4)?;
+    let end_x = crop_x.checked_add(crop_w)?;
+    let end_y = crop_y.checked_add(crop_h)?;
     if sw == 0
         || sh == 0
         || crop_w == 0
         || crop_h == 0
-        || crop_x + crop_w > sw
-        || crop_y + crop_h > sh
-        || bgra.len() < sw * sh * 4
+        || !scale.is_finite()
+        || scale <= 0.0
+        || end_x > sw
+        || end_y > sh
+        || bgra.len() < expected_bgra
     {
         return None;
     }
-    let dw = ((crop_w as f64) * scale).round().max(1.0) as usize;
-    let dh = ((crop_h as f64) * scale).round().max(1.0) as usize;
-
-    let mut rgb = vec![0u8; dw * dh * 3];
+    let dw = ((crop_w as f64) * scale).round().clamp(1.0, 16_384.0) as usize;
+    let dh = ((crop_h as f64) * scale).round().clamp(1.0, 16_384.0) as usize;
+    let out_bytes = dw.checked_mul(dh)?.checked_mul(3)?;
+    let mut rgb = vec![0u8; out_bytes];
     let stride = sw * 4;
     if dw == crop_w && dh == crop_h {
         for y in 0..crop_h {

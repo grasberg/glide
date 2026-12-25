@@ -7,6 +7,6 @@ fn main() {
         res.set("CompanyName", "Neonex AB");
         res.set("FileDescription", "Glide — Pure-Rust Desktop Assistant");
         res.set("LegalCopyright", "Copyright © Neonex AB");
-        let _ = res.compile();
+        res.compile().expect("failed to compile Windows resource icon/metadata");
     }
 }

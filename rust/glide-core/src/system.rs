@@ -17,7 +17,7 @@ use std::ptr;
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, GlobalFree, LocalFree, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_CLOAKED, DWM_CLOAKED_SHELL,
@@ -41,9 +41,10 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
+use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, InitializeSecurityDescriptor, SetSecurityDescriptorDacl,
-    TokenIntegrityLevel, ACL, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    SECURITY_ATTRIBUTES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS};
 use windows_sys::Win32::System::Threading::{
@@ -55,7 +56,7 @@ use windows_sys::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    mouse_event, GetAsyncKeyState, GetKeyboardLayout, MapVirtualKeyW, SendInput, VkKeyScanExW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    GetAsyncKeyState, GetKeyboardLayout, MapVirtualKeyW, SendInput, VkKeyScanExW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_WHEEL,
     MOUSEINPUT,
 };
@@ -300,13 +301,24 @@ pub fn monitor_for_window(hwnd: u64) -> Option<MonitorRect> {
 
 // --- Windows DPAPI secret storage (replaces Electron safeStorage) ---
 
+const MAX_DPAPI_B64: usize = 1024 * 1024;
+
+fn zero_slice(buf: &mut [u8]) {
+    for b in buf {
+        unsafe { ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn dpapi_encrypt(plaintext: &str) -> Result<String, &'static str> {
     if plaintext.is_empty() {
         return Ok(String::new());
     }
     let bytes = plaintext.as_bytes();
+    let cb_data = u32::try_from(bytes.len())
+        .map_err(|_| t("Secret is too large to encrypt.", "Hemligheten är för stor för att krypteras."))?;
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len() as u32,
+        cbData: cb_data,
         pbData: bytes.as_ptr() as *mut u8,
     };
     let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -339,11 +351,16 @@ pub fn dpapi_decrypt(ciphertext_b64: &str) -> Result<String, &'static str> {
     if ciphertext_b64.is_empty() {
         return Ok(String::new());
     }
+    if ciphertext_b64.len() > MAX_DPAPI_B64 {
+        return Err(t("Invalid encrypted secret.", "Den krypterade nyckeln är skadad."));
+    }
     let raw = STANDARD
         .decode(ciphertext_b64)
         .map_err(|_| t("Invalid encrypted secret.", "Den krypterade nyckeln är skadad."))?;
+    let cb_data = u32::try_from(raw.len())
+        .map_err(|_| t("Invalid encrypted secret.", "Den krypterade nyckeln är skadad."))?;
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: raw.len() as u32,
+        cbData: cb_data,
         pbData: raw.as_ptr() as *mut u8,
     };
     let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -364,12 +381,20 @@ pub fn dpapi_decrypt(ciphertext_b64: &str) -> Result<String, &'static str> {
     if ok == 0 || out_blob.pbData.is_null() {
         return Err(t("Windows DPAPI decryption failed.", "Windows kunde inte läsa den krypterade nyckeln."));
     }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    let text = String::from_utf8(slice.to_vec()).map_err(|_| t("Invalid UTF-8 secret.", "Den krypterade nyckeln är skadad."))?;
+    let slice = unsafe { std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize) };
+    let mut copy = slice.to_vec();
+    zero_slice(slice);
     unsafe {
         LocalFree(out_blob.pbData as _);
     }
-    Ok(text)
+    match String::from_utf8(copy) {
+        Ok(text) => Ok(text),
+        Err(e) => {
+            copy = e.into_bytes();
+            zero_slice(&mut copy);
+            Err(t("Invalid UTF-8 secret.", "Den krypterade nyckeln är skadad."))
+        }
+    }
 }
 
 // --- Direct GDI multi-monitor screen capture & clipboard DIB copy ---
@@ -460,7 +485,10 @@ pub fn look_closer(mon: MonitorRect, area: crate::look::Area) -> Option<crate::i
     let (w, h) = (mon.width as usize, mon.height as usize);
     let part = |start: f64, whole: usize| (start * whole as f64 / 1000.0).round() as usize;
     let (cw, ch) = (part(area.size, w), part(area.size, h));
-    let (x, y) = (part(area.x, w).min(w - cw), part(area.y, h).min(h - ch));
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    let (x, y) = (part(area.x, w).min(w.saturating_sub(cw)), part(area.y, h).min(h.saturating_sub(ch)));
     crate::zoom::scale_bgra_by(&bgra, w, h, x, y, cw, ch, 1280.0 / cw.max(ch).max(1) as f64)
 }
 
@@ -495,6 +523,12 @@ pub fn copy_region_to_clipboard(
     rw: f64,
     rh: f64,
 ) -> Result<(), &'static str> {
+    if mon.width <= 0
+        || mon.height <= 0
+        || !(rx.is_finite() && ry.is_finite() && rw.is_finite() && rh.is_finite())
+    {
+        return Err(t("Invalid screen region.", "Ogiltig del av skärmen."));
+    }
     let left = (((mon.width as f64) * rx) / 1000.0)
         .floor()
         .clamp(0.0, (mon.width - 1) as f64) as i32;
@@ -510,24 +544,21 @@ pub fn copy_region_to_clipboard(
 
     let bgra = capture_rect_bgra(mon.x + left, mon.y + top, width, height)?;
 
-    // Build bottom-up 32-bit DIB for CF_DIB (8).
+    // Build bottom-up 32-bit DIB for CF_DIB (8) BEFORE opening/emptying the clipboard.
     let header_size = size_of::<BITMAPINFOHEADER>();
     let pixel_bytes = bgra.len();
-    let total = header_size + pixel_bytes;
+    let total = header_size
+        .checked_add(pixel_bytes)
+        .ok_or_else(|| t("Clipboard memory allocation failed.", "Bilden fick inte plats i urklipp."))?;
 
     unsafe {
-        if OpenClipboard(ptr::null_mut()) == 0 {
-            return Err(t("Could not open clipboard.", "Urklipp gick inte att öppna."));
-        }
-        EmptyClipboard();
         let hmem = GlobalAlloc(GMEM_MOVEABLE, total);
         if hmem.is_null() {
-            CloseClipboard();
             return Err(t("Clipboard memory allocation failed.", "Bilden fick inte plats i urklipp."));
         }
         let ptr_mem = GlobalLock(hmem) as *mut u8;
         if ptr_mem.is_null() {
-            CloseClipboard();
+            GlobalFree(hmem);
             return Err(t("Clipboard lock failed.", "Urklipp gick inte att skriva till."));
         }
         let hdr = BITMAPINFOHEADER {
@@ -551,12 +582,18 @@ pub fn copy_region_to_clipboard(
             ptr::copy_nonoverlapping(bgra.as_ptr().add(src_row), ptr_mem.add(dst_row), row_bytes);
         }
         GlobalUnlock(hmem);
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            GlobalFree(hmem);
+            return Err(t("Could not open clipboard.", "Urklipp gick inte att öppna."));
+        }
+        EmptyClipboard();
         const CF_DIB: u32 = 8;
         let ok = !SetClipboardData(CF_DIB, hmem).is_null();
         CloseClipboard();
         if ok {
             Ok(())
         } else {
+            GlobalFree(hmem);
             Err(t("Could not copy image to clipboard.", "Bilden kunde inte kopieras till urklipp."))
         }
     }
@@ -904,9 +941,12 @@ pub fn is_the_only_one(name: &str) -> bool {
     unsafe {
         // Kept for as long as this one runs. One that runs as administrator lets nobody else
         // touch it.
-        CreateMutexW(ptr::null(), 0, runs.as_ptr());
+        let mutex = CreateMutexW(ptr::null(), 0, runs.as_ptr());
         if !matches!(GetLastError(), ERROR_ALREADY_EXISTS | ERROR_ACCESS_DENIED) {
             return true;
+        }
+        if !mutex.is_null() {
+            CloseHandle(mutex);
         }
         AllowSetForegroundWindow(ASFW_ANY);
         // It may only just have started itself.
@@ -924,26 +964,48 @@ pub fn is_the_only_one(name: &str) -> bool {
     true
 }
 
-/// Make something that those in `list` may use, or anyone when it's null.
-unsafe fn with_access<T>(list: *const ACL, make: impl FnOnce(*const SECURITY_ATTRIBUTES) -> T) -> T {
-    /// The only one there is.
-    const REVISION: u32 = 1;
-    let mut access: SECURITY_DESCRIPTOR = zeroed();
-    let access = (&raw mut access).cast();
-    InitializeSecurityDescriptor(access, REVISION);
-    SetSecurityDescriptorDacl(access, 1, list, 0);
-    make(&SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: access, bInheritHandle: 0 })
+/// Build a security descriptor granting only `SYNCHRONIZE | EVENT_MODIFY_STATE` to
+/// authenticated users (and full access to the owner/SYSTEM/Administrators), with a
+/// Medium integrity label so a normal second launch can signal an elevated instance
+/// while Low-IL / AppContainer processes cannot hijack or modify the event.
+unsafe fn with_signal_access<T>(make: impl FnOnce(*const SECURITY_ATTRIBUTES) -> T) -> Option<T> {
+    const SDDL_REVISION_1: u32 = 1;
+    let sddl = to_wide("D:(A;;0x00100002;;;AU)(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;ME)");
+    let mut sd = ptr::null_mut();
+    if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl.as_ptr(),
+        SDDL_REVISION_1,
+        &mut sd,
+        ptr::null_mut(),
+    ) == 0
+        || sd.is_null()
+    {
+        return None;
+    }
+    let out = make(&SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    });
+    LocalFree(sd);
+    Some(out)
 }
 
 /// Call `come_up` each time someone starts Glide although this one runs. They may do that also
-/// when this one runs as administrator, so anyone may ask for it.
+/// when this one runs as administrator, so authenticated users in the session may signal it.
 pub fn when_started_again(name: &str, come_up: impl Fn() + Send + 'static) {
     let comes_up = to_wide(&format!("Local\\{name} comes up"));
     std::thread::spawn(move || unsafe {
-        let event = with_access(ptr::null(), |access| CreateEventW(access, 0, 0, comes_up.as_ptr()));
-        while !event.is_null() && WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 {
+        let Some(event) = with_signal_access(|access| CreateEventW(access, 0, 0, comes_up.as_ptr())) else {
+            return;
+        };
+        if event.is_null() {
+            return;
+        }
+        while WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 {
             come_up();
         }
+        CloseHandle(event);
     });
 }
 
@@ -1404,7 +1466,10 @@ impl Drop for LetThrough {
     fn drop(&mut self) {
         for (hwnd, added) in self.0.drain(..) {
             // The rest of the style may have changed since, if someone hid Glide.
-            unsafe { SetWindowLongW(hwnd as HWND, GWL_EXSTYLE, GetWindowLongW(hwnd as HWND, GWL_EXSTYLE) & !added) };
+            let h = hwnd as HWND;
+            if unsafe { IsWindow(h) } != 0 {
+                unsafe { SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) & !added) };
+            }
         }
     }
 }
@@ -1510,12 +1575,23 @@ fn integrity(pid: u32) -> Result<Option<u32>, ()> {
         let (mut label, mut len) = ([0u64; 16], 0u32);
         let read = GetTokenInformation(token, TokenIntegrityLevel, label.as_mut_ptr().cast(), size_of_val(&label) as u32, &mut len) != 0;
         CloseHandle(token);
-        if !read {
+        if !read || (len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
             return Ok(None);
         }
         let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-        let parts = *GetSidSubAuthorityCount(sid);
-        Ok((parts > 0).then(|| *GetSidSubAuthority(sid, u32::from(parts) - 1)))
+        if sid.is_null() {
+            return Ok(None);
+        }
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if count_ptr.is_null() {
+            return Ok(None);
+        }
+        let parts = *count_ptr;
+        if parts == 0 {
+            return Ok(None);
+        }
+        let sub_ptr = GetSidSubAuthority(sid, u32::from(parts) - 1);
+        Ok((!sub_ptr.is_null()).then(|| *sub_ptr))
     }
 }
 
@@ -1550,11 +1626,24 @@ pub fn middle_of(hwnd: u64) -> Option<(i32, i32)> {
 /// notch, and many apps only understand whole ones. Blocks.
 pub fn send_scroll(dy: i32, stop: &dyn Fn() -> bool) {
     const NOTCH: i32 = 120;
-    let (mut left, way) = (dy.abs(), if dy < 0 { NOTCH } else { -NOTCH });
+    let (mut left, way) = (dy.saturating_abs(), if dy < 0 { NOTCH } else { -NOTCH });
     while left > 0 && !stop() {
         let part = if left >= NOTCH { way } else { way.signum() * left };
-        unsafe { mouse_event(MOUSEEVENTF_WHEEL, 0, 0, part, 0) };
-        left -= NOTCH;
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: part as u32,
+                    dwFlags: MOUSEEVENTF_WHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let _ = send(&[input]);
+        left = left.saturating_sub(NOTCH);
         std::thread::sleep(std::time::Duration::from_millis(12));
     }
 }
@@ -1607,8 +1696,12 @@ pub fn send_drag(
         pause(30);
     } else {
         // What it's dropped on needs a moment to notice.
-        let _ = send(&[glide_to(to.0 - dx.signum() as i32, to.1 - dy.signum() as i32)]);
-        pause(40);
+        if dx != 0.0 || dy != 0.0 {
+            let nudge_x = if dx == 0.0 { 0 } else { dx.signum() as i32 };
+            let nudge_y = if dy == 0.0 { 0 } else { dy.signum() as i32 };
+            let _ = send(&[glide_to(to.0 - nudge_x, to.1 - nudge_y)]);
+            pause(40);
+        }
         let _ = send(&[glide_to(to.0, to.1)]);
         on_frame(to.0, to.1);
         pause(150);
@@ -1760,6 +1853,9 @@ fn is_text_box(class: &str) -> bool {
 
 /// Put text where the cursor is, as typing would, and wait until it's there.
 fn give_text(to: &TextBox, text: &str) -> Result<(), &'static str> {
+    if text.contains('\0') {
+        return Err(t("Text contains a NUL character.", "Texten innehåller ett ogiltigt nolltecken."));
+    }
     const EM_REPLACESEL: u32 = 0xC2;
     let text = text.replace("\r\n", "\n").replace(['\n', '\r'], "\r\n");
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1798,7 +1894,10 @@ fn enter_may_send() -> bool {
     if crate::controls::is_an_editor(&app) {
         // In a file with Python, that runs the line.
         let title = window_title(unsafe { GetForegroundWindow() }).to_lowercase();
-        return ![".py", ".ipynb"].iter().any(|python| title.contains(python));
+        let is_python = title
+            .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '_' || c == '-'))
+            .any(|tok| tok.ends_with(".py") || tok.ends_with(".ipynb"));
+        return !is_python;
     }
     crate::controls::is_a_chat(&app) || is_a_page()
 }
@@ -2003,7 +2102,7 @@ fn _keep_jpeg_types(_: Option<(Encoder<Vec<u8>>, ColorType)>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Security::{GetKernelObjectSecurity, GetSecurityDescriptorDacl, InitializeAcl, ACL_REVISION, DACL_SECURITY_INFORMATION};
+    use windows_sys::Win32::Security::{GetKernelObjectSecurity, GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION};
 
     #[test]
     fn a_sign_is_pressed_as_on_the_persons_own_keyboard() {
@@ -2042,21 +2141,34 @@ mod tests {
         // When the first one runs as administrator, Windows lets nobody else touch what it has made.
         let name = format!("Glide test {} as administrator", std::process::id());
         unsafe {
-            let mut nobody: ACL = zeroed();
-            InitializeAcl(&mut nobody, size_of::<ACL>() as u32, ACL_REVISION);
+            let mut empty_sd = ptr::null_mut();
+            assert!(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                to_wide("D:").as_ptr(),
+                1,
+                &mut empty_sd,
+                ptr::null_mut(),
+            ) != 0);
+            let access = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: empty_sd,
+                bInheritHandle: 0,
+            };
             let runs = to_wide(&format!("Local\\{name} runs"));
-            assert!(!with_access(&nobody, |access| CreateMutexW(access, 0, runs.as_ptr())).is_null());
+            assert!(!CreateMutexW(&access, 0, runs.as_ptr()).is_null());
+            LocalFree(empty_sd);
         }
         brings_up(&name);
-        // But anyone may ask it to come up.
+        // The event uses an explicit DACL (never a NULL DACL), while still letting anyone signal it.
         const READ_CONTROL: u32 = 0x2_0000;
         unsafe {
             let event = OpenEventW(READ_CONTROL, 0, to_wide(&format!("Local\\{name} comes up")).as_ptr());
+            assert!(!event.is_null());
             let (mut access, mut size) = ([0u64; 64], 0);
             assert!(GetKernelObjectSecurity(event, DACL_SECURITY_INFORMATION, access.as_mut_ptr().cast(), 512, &mut size) != 0);
             let (mut has_list, mut list, mut default) = (0, ptr::null_mut(), 0);
-            GetSecurityDescriptorDacl(access.as_mut_ptr().cast(), &mut has_list, &mut list, &mut default);
-            assert!(has_list != 0 && list.is_null());
+            assert!(GetSecurityDescriptorDacl(access.as_mut_ptr().cast(), &mut has_list, &mut list, &mut default) != 0);
+            assert!(has_list != 0 && !list.is_null());
+            CloseHandle(event);
         }
     }
 

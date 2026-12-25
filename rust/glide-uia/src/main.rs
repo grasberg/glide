@@ -23,8 +23,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
-    SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -114,8 +114,8 @@ struct Place {
 
 impl Place {
     fn from_rect(r: RECT) -> Option<Self> {
-        let w = (r.right - r.left) as f64;
-        let h = (r.bottom - r.top) as f64;
+        let w = r.right.saturating_sub(r.left) as f64;
+        let h = r.bottom.saturating_sub(r.top) as f64;
         if w < 1.0 || h < 1.0 {
             return None;
         }
@@ -133,8 +133,8 @@ impl Place {
             id: None,
             x: r.left as f64,
             y: r.top as f64,
-            width: (r.right - r.left) as f64,
-            height: (r.bottom - r.top) as f64,
+            width: r.right.saturating_sub(r.left).max(0) as f64,
+            height: r.bottom.saturating_sub(r.top).max(0) as f64,
         }
     }
 }
@@ -213,31 +213,37 @@ fn process_start_ticks(pid: u32) -> Option<u64> {
 }
 
 fn runtime_id_identity(element: &IUIAutomationElement, prefix: &str) -> Option<String> {
+    const MAX_RUNTIME_ID_LEN: i64 = 4096;
     unsafe {
         let sa = element.GetRuntimeId().ok()?;
         if sa.is_null() {
             return None;
         }
-        let lb = SafeArrayGetLBound(sa, 1).ok();
-        let ub = SafeArrayGetUBound(sa, 1).ok();
         let mut result = None;
-        if let (Some(l), Some(u)) = (lb, ub) {
-            if u >= l {
-                let len = (u - l + 1) as usize;
-                let mut ptr = std::ptr::null_mut();
-                if SafeArrayAccessData(sa, &mut ptr).is_ok() && !ptr.is_null() {
-                    let slice = std::slice::from_raw_parts(ptr as *const i32, len);
-                    let mut buf = String::with_capacity(prefix.len() + 1 + len * 6);
-                    buf.push_str(prefix);
-                    buf.push(':');
-                    for (i, v) in slice.iter().enumerate() {
-                        if i > 0 {
-                            buf.push('.');
+        let dim_ok = SafeArrayGetDim(sa) == 1
+            && SafeArrayGetElemsize(sa) == size_of::<i32>() as u32
+            && SafeArrayGetVartype(sa).is_ok_and(|vt| vt == VT_I4);
+        if dim_ok {
+            if let (Ok(l), Ok(u)) = (SafeArrayGetLBound(sa, 1), SafeArrayGetUBound(sa, 1)) {
+                let len = i64::from(u) - i64::from(l) + 1;
+                if (1..=MAX_RUNTIME_ID_LEN).contains(&len) {
+                    let mut ptr = std::ptr::null_mut();
+                    if SafeArrayAccessData(sa, &mut ptr).is_ok() && !ptr.is_null() {
+                        if (ptr as usize).is_multiple_of(std::mem::align_of::<i32>()) {
+                            let slice = std::slice::from_raw_parts(ptr as *const i32, len as usize);
+                            let mut buf = String::with_capacity(prefix.len() + 1 + len as usize * 6);
+                            buf.push_str(prefix);
+                            buf.push(':');
+                            for (i, v) in slice.iter().enumerate() {
+                                if i > 0 {
+                                    buf.push('.');
+                                }
+                                buf.push_str(&v.to_string());
+                            }
+                            result = Some(sha256_hex(&buf));
                         }
-                        buf.push_str(&v.to_string());
+                        let _ = SafeArrayUnaccessData(sa);
                     }
-                    result = Some(sha256_hex(&buf));
-                    let _ = SafeArrayUnaccessData(sa);
                 }
             }
         }
@@ -880,7 +886,47 @@ fn run() -> i32 {
     code
 }
 
+/// Read one UTF-8 JSON line from `reader`, capping allocation to `max_bytes`.
+fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(c) => c,
+            Err(_) => return None,
+        };
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total.saturating_add(take) > max_bytes {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = chunk.len();
+        if total.saturating_add(len) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(chunk);
+        total += len;
+        reader.consume(len);
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn run_inner() -> i32 {
+    const MAX_LINE_BYTES: usize = 1024 * 1024;
     // Places are in real pixels on every screen, whatever its scale.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -904,11 +950,11 @@ fn run_inner() -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
-    let mut lines = stdin.lock().lines();
+    let mut reader = stdin.lock();
 
-    let first_line = match lines.next() {
-        Some(Ok(l)) => l,
-        _ => return 0,
+    let first_line = match read_line_bounded(&mut reader, MAX_LINE_BYTES) {
+        Some(l) => l,
+        None => return 0,
     };
     let clean_first = first_line.trim_start_matches('\u{feff}');
     let req: Request = match serde_json::from_str(clean_first) {
@@ -967,8 +1013,11 @@ fn run_inner() -> i32 {
                 }
             } else if let Some(ref win) = r.window {
                 if !win.is_empty() && r.self_pid > 0 {
-                    if let Some(mut view) = ActiveWindow::new(&uia, r.self_pid, None) {
-                        if view.window == *win {
+                    let pt = POINT { x: r.x, y: r.y };
+                    let (under, front) = unsafe { (GetAncestor(WindowFromPoint(pt), GA_ROOT), GetForegroundWindow()) };
+                    let anchor = (!under.0.is_null() && under != front).then_some(pt);
+                    if let Some(mut view) = ActiveWindow::new(&uia, r.self_pid, anchor) {
+                        if win == "*" || view.window == *win {
                             view.probe(r.x, r.y);
                             if view.active() {
                                 reply.view = Some(view.into_output());
@@ -985,10 +1034,8 @@ fn run_inner() -> i32 {
             {
                 return 0;
             }
-            current = match lines.next() {
-                Some(Ok(l)) => serde_json::from_str(&l).ok(),
-                _ => None,
-            };
+            current = read_line_bounded(&mut reader, MAX_LINE_BYTES)
+                .and_then(|l| serde_json::from_str(&l).ok());
         }
         return 0;
     }
@@ -1035,7 +1082,7 @@ fn run_inner() -> i32 {
     }
 
     if req.press {
-        if let Some(Ok(ack)) = lines.next() {
+        if let Some(ack) = read_line_bounded(&mut reader, MAX_LINE_BYTES) {
             if ack == "invoke" {
                 let ok = view.press();
                 let _ = writeln!(out, "{}", if ok { "true" } else { "false" });

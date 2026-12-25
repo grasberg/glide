@@ -130,16 +130,6 @@ impl SpeechVad {
         (level as f32, None, early)
     }
 
-    /// Force flush any in-progress utterance (e.g. when user toggles mic off).
-    pub fn flush(&mut self) -> Option<Vec<u8>> {
-        if self.speaking && self.chunks.len() >= 8 {
-            self.finish_wav()
-        } else {
-            self.reset();
-            None
-        }
-    }
-
     fn finish_wav(&mut self) -> Option<Vec<u8>> {
         let slices: Vec<&[u8]> = self.chunks.iter().map(|c| c.as_slice()).collect();
         let wav = if slices.len() >= 8 {
@@ -446,65 +436,79 @@ impl MicCapture {
 
         let active = Arc::new(AtomicBool::new(true));
         let active_cb = active.clone();
+        let active_worker = active.clone();
         let vad = Arc::new(Mutex::new(SpeechVad::new(target_rate)));
-        let vad_cb = vad.clone();
-        let tx_cb = tx;
+        let vad_worker = vad.clone();
+        let tx_worker = tx;
 
-        let resampler = Arc::new(Mutex::new(MonoResampler::new(in_rate, target_rate)));
-        let pcm_acc = Arc::new(Mutex::new(Vec::<u8>::with_capacity(4096)));
+        let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(128);
         let block_bytes = (target_rate as usize / 50) * 2;
+        let _ = std::thread::Builder::new()
+            .name("glide-mic-worker".into())
+            .spawn(move || {
+                let mut resampler = MonoResampler::new(in_rate, target_rate);
+                let mut pcm_acc = Vec::<u8>::with_capacity(4096);
+                let mut echo = playback.map(|peak| (peak, EchoGate::new()));
+                let mut talking = Talking::default();
 
-        let echo = Mutex::new(playback.map(|peak| (peak, EchoGate::new())));
-        let talking = Mutex::new(Talking::default());
+                while let Ok(mono) = raw_rx.recv() {
+                    if !active_worker.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    resampler.push_mono(&mono, &mut pcm_acc);
+                    while pcm_acc.len() >= block_bytes {
+                        let block: Vec<u8> = pcm_acc.drain(..block_bytes).collect();
+                        if live_mode {
+                            let (_, lvl) = glide_core::audio::measure_audio(&block);
+                            level_bits.store((lvl as f32).to_bits(), Ordering::Relaxed);
+                            let blocks = match echo.as_mut() {
+                                Some((peak, gate)) => {
+                                    let played = f32::from_bits(peak.swap(0, Ordering::Relaxed));
+                                    gate.process(block, played)
+                                }
+                                None => vec![block],
+                            };
+                            for block in blocks {
+                                let changed = talking.hear(glide_core::audio::is_loud(&block));
+                                if let (Some(person), Some(on)) = (&person, changed) {
+                                    let now = std::time::Instant::now();
+                                    if on {
+                                        person.voice.begins(now);
+                                    } else {
+                                        person.voice.ends(now);
+                                    }
+                                }
+                                let mine = if emit_early {
+                                    let mut v = vad_worker.lock().unwrap_or_else(|e| e.into_inner());
+                                    beside_live(&mut v, &block)
+                                } else {
+                                    None
+                                };
+                                let _ = tx_worker.send(MicEvent::LivePcm16(block));
+                                if let Some(event) = mine {
+                                    let _ = tx_worker.send(event);
+                                }
+                            }
+                        } else {
+                            let mut v = vad_worker.lock().unwrap_or_else(|e| e.into_inner());
+                            let (lvl, done_wav, _) = v.push_block_streaming(&block, false);
+                            drop(v);
+                            level_bits.store(lvl.to_bits(), Ordering::Relaxed);
+                            if let Some(wav) = done_wav {
+                                let _ = tx_worker.send(MicEvent::UtteranceWav(wav));
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| tf!("Could not start microphone worker: {e}", "Kunde inte starta mikrofonens ljudtråd: {e}"))?;
 
-        let process_mono = move |mono: &[f32]| {
+        // Real-time WASAPI callback: downmix and non-blocking bounded send only (no mutexes, no WAV encoding).
+        let process_mono = move |mono: Vec<f32>| {
             if !active_cb.load(Ordering::Relaxed) {
                 return;
             }
-            let mut pcm_guard = pcm_acc.lock().unwrap();
-            if let Ok(mut rs) = resampler.lock() {
-                rs.push_mono(mono, &mut pcm_guard);
-            }
-            while pcm_guard.len() >= block_bytes {
-                let block: Vec<u8> = pcm_guard.drain(..block_bytes).collect();
-                if live_mode {
-                    let (_, lvl) = glide_core::audio::measure_audio(&block);
-                    level_bits.store((lvl as f32).to_bits(), Ordering::Relaxed);
-                    // Decided here, next to the sound itself: the app's event loop can
-                    // be busy with a desktop action and see the block much later.
-                    let blocks = match echo.lock().unwrap().as_mut() {
-                        Some((peak, gate)) => {
-                            let played = f32::from_bits(peak.swap(0, Ordering::Relaxed));
-                            gate.process(block, played)
-                        }
-                        None => vec![block],
-                    };
-                    for block in blocks {
-                        let changed = talking.lock().unwrap().hear(glide_core::audio::is_loud(&block));
-                        if let (Some(person), Some(on)) = (&person, changed) {
-                            let now = std::time::Instant::now();
-                            if on {
-                                person.voice.begins(now);
-                            } else {
-                                person.voice.ends(now);
-                            }
-                        }
-                        let mine = emit_early
-                            .then(|| beside_live(&mut vad_cb.lock().unwrap(), &block))
-                            .flatten();
-                        let _ = tx_cb.send(MicEvent::LivePcm16(block));
-                        if let Some(event) = mine {
-                            let _ = tx_cb.send(event);
-                        }
-                    }
-                } else if let Ok(mut v) = vad_cb.lock() {
-                    let (lvl, done_wav, _) = v.push_block_streaming(&block, false);
-                    level_bits.store(lvl.to_bits(), Ordering::Relaxed);
-                    if let Some(wav) = done_wav {
-                        let _ = tx_cb.send(MicEvent::UtteranceWav(wav));
-                    }
-                }
-            }
+            let _ = raw_tx.try_send(mono);
         };
 
         // After an error, nothing more comes from this microphone.
@@ -520,7 +524,7 @@ impl MicCapture {
                         &config,
                         move |data: &[f32], _| {
                             let mono = downmix_f32(data, in_channels);
-                            cb(&mono);
+                            cb(mono);
                         },
                         err_fn,
                         None,
@@ -534,7 +538,7 @@ impl MicCapture {
                         &config,
                         move |data: &[i16], _| {
                             let mono = downmix_i16(data, in_channels);
-                            cb(&mono);
+                            cb(mono);
                         },
                         err_fn,
                         None,
@@ -548,7 +552,7 @@ impl MicCapture {
                         &config,
                         move |data: &[u16], _| {
                             let mono = downmix_u16(data, in_channels);
-                            cb(&mono);
+                            cb(mono);
                         },
                         err_fn,
                         None,
@@ -579,7 +583,7 @@ impl MicCapture {
     pub fn stop_and_discard(self) {
         self.active.store(false, Ordering::Relaxed);
         if let Ok(mut v) = self.vad.lock() {
-            let _ = v.flush();
+            v.reset();
         }
     }
 }
@@ -610,12 +614,20 @@ fn downmix_u16(data: &[u16], ch: usize) -> Vec<f32> {
         .collect()
 }
 
+struct PlayerQueue {
+    samples: VecDeque<f32>,
+    fade_remaining: u32,
+    phase: f64,
+    prev: f32,
+    last_in_rate: u32,
+}
+
 /// Streaming PCM16 audio output (24 kHz mono) with 5 ms fade-out on interrupt/barge-in.
 pub struct AudioPlayer {
     _stream: Stream,
-    queue: Arc<Mutex<VecDeque<f32>>>,
-    fade_samples: Arc<AtomicU32>,
+    queue: Arc<Mutex<PlayerQueue>>,
     out_rate: u32,
+    max_samples: usize,
     level_bits: Arc<AtomicU32>,
     peak: PlaybackPeak,
     lost: Arc<AtomicBool>,
@@ -632,30 +644,38 @@ impl AudioPlayer {
             .map_err(|e| tf!("Audio output config error: {e}", "Högtalarens inställningar gick inte att läsa: {e}"))?;
         let out_rate = supported.sample_rate().0;
         let out_ch = supported.channels() as usize;
+        if out_rate == 0 || out_ch == 0 {
+            return Err(t("Invalid audio output configuration.", "Ogiltig ljudinställning för högtalaren.").to_string());
+        }
         let sample_format = supported.sample_format();
         let config: StreamConfig = supported.into();
+        let max_samples = (out_rate as usize).saturating_mul(30);
 
-        let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(out_rate as usize * 4)));
+        let queue = Arc::new(Mutex::new(PlayerQueue {
+            samples: VecDeque::with_capacity((out_rate as usize).saturating_mul(4)),
+            fade_remaining: 0,
+            phase: 0.0,
+            prev: 0.0,
+            last_in_rate: 0,
+        }));
         let q_cb = queue.clone();
-        let fade_samples = Arc::new(AtomicU32::new(0));
-        let fade_cb = fade_samples.clone();
         let lvl_cb = level_bits.clone();
         let peak = PlaybackPeak::default();
         let peak_cb = peak.clone();
         let fade_total = ((out_rate as f32) * 0.005).max(1.0); // 5 ms anti-pop ramp
 
-        let next_sample = move |q: &mut VecDeque<f32>| -> f32 {
-            let fade = fade_cb.load(Ordering::Relaxed);
-            if fade > 0 {
-                let s = q.pop_front().unwrap_or(0.0);
+        let next_sample = move |q: &mut PlayerQueue| -> f32 {
+            if q.fade_remaining > 0 {
+                let fade = q.fade_remaining;
+                let s = q.samples.pop_front().unwrap_or(0.0);
                 let gain = (fade as f32) / fade_total;
                 if fade == 1 {
-                    q.clear();
+                    q.samples.clear();
                 }
-                fade_cb.store(fade - 1, Ordering::Relaxed);
+                q.fade_remaining = fade - 1;
                 return s * gain;
             }
-            q.pop_front().unwrap_or(0.0)
+            q.samples.pop_front().unwrap_or(0.0)
         };
 
         let lost = Arc::new(AtomicBool::new(false));
@@ -667,7 +687,10 @@ impl AudioPlayer {
                 .build_output_stream(
                     &config,
                     move |data: &mut [f32], _| {
-                        let mut q = q_cb.lock().unwrap();
+                        let Ok(mut q) = q_cb.try_lock() else {
+                            data.fill(0.0);
+                            return;
+                        };
                         let mut sum_sq = 0.0f32;
                         let mut n = 0usize;
                         for frame in data.chunks_exact_mut(out_ch) {
@@ -681,7 +704,6 @@ impl AudioPlayer {
                         if n > 0 {
                             let rms = (sum_sq / n as f32).sqrt().clamp(0.0, 1.0);
                             lvl_cb.store((rms * 2.5).min(1.0).to_bits(), Ordering::Relaxed);
-                            // Non-negative floats sort the same as their bits.
                             peak_cb.fetch_max(rms.to_bits(), Ordering::Relaxed);
                         }
                     },
@@ -693,7 +715,10 @@ impl AudioPlayer {
                 .build_output_stream(
                     &config,
                     move |data: &mut [i16], _| {
-                        let mut q = q_cb.lock().unwrap();
+                        let Ok(mut q) = q_cb.try_lock() else {
+                            data.fill(0);
+                            return;
+                        };
                         let mut sum_sq = 0.0f32;
                         let mut n = 0usize;
                         for frame in data.chunks_exact_mut(out_ch) {
@@ -708,7 +733,6 @@ impl AudioPlayer {
                         if n > 0 {
                             let rms = (sum_sq / n as f32).sqrt().clamp(0.0, 1.0);
                             lvl_cb.store((rms * 2.5).min(1.0).to_bits(), Ordering::Relaxed);
-                            // Non-negative floats sort the same as their bits.
                             peak_cb.fetch_max(rms.to_bits(), Ordering::Relaxed);
                         }
                     },
@@ -724,8 +748,8 @@ impl AudioPlayer {
         Ok(Self {
             _stream: stream,
             queue,
-            fade_samples,
             out_rate,
+            max_samples,
             level_bits,
             peak,
             lost,
@@ -744,33 +768,62 @@ impl AudioPlayer {
 
     /// Push little-endian PCM16 mono audio (e.g. 24 kHz from Gemini Live).
     pub fn push_pcm16(&self, pcm16: &[u8], in_rate: u32) {
-        if pcm16.len() < 2 {
+        if pcm16.len() < 2 || in_rate == 0 || self.out_rate == 0 {
             return;
         }
         let samples: Vec<f32> = pcm16
-            .as_chunks::<2>().0.iter()
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.0)
             .collect();
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.fade_remaining > 0 {
+            q.samples.clear();
+            q.fade_remaining = 0;
+            q.phase = 0.0;
+            q.prev = 0.0;
+        }
+        if q.last_in_rate != in_rate {
+            q.last_in_rate = in_rate;
+            q.phase = 0.0;
+            q.prev = 0.0;
+        }
         if in_rate == self.out_rate {
-            q.extend(samples);
+            q.samples.extend(samples);
         } else {
-            let ratio = (in_rate as f64) / (self.out_rate as f64);
-            let out_len = ((samples.len() as f64) / ratio).round() as usize;
-            for i in 0..out_len {
-                let pos = i as f64 * ratio;
-                let idx = (pos.floor() as usize).min(samples.len() - 1);
-                let next = (idx + 1).min(samples.len() - 1);
-                let frac = (pos - idx as f64) as f32;
-                q.push_back(samples[idx] + (samples[next] - samples[idx]) * frac);
+            let step = (in_rate as f64) / (self.out_rate as f64);
+            let len = samples.len() as f64;
+            while q.phase < len {
+                let idx = q.phase.floor() as isize;
+                let frac = (q.phase - (idx as f64)) as f32;
+                let s0 = if idx < 0 { q.prev } else { samples[idx as usize] };
+                let s1 = if idx + 1 < samples.len() as isize {
+                    samples[(idx + 1).max(0) as usize]
+                } else {
+                    s0
+                };
+                q.samples.push_back((s0 + (s1 - s0) * frac).clamp(-1.0, 1.0));
+                q.phase += step;
             }
+            q.phase -= len;
+            q.prev = *samples.last().unwrap_or(&0.0);
+        }
+        if q.samples.len() > self.max_samples {
+            let excess = q.samples.len() - self.max_samples;
+            q.samples.drain(..excess);
         }
     }
 
     /// Barge-in / stop: smooth 5 ms fade-out and drain queue.
     pub fn interrupt(&self) {
         let fade = ((self.out_rate as f32) * 0.005).ceil() as u32;
-        self.fade_samples.store(fade.max(1), Ordering::Relaxed);
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.samples.is_empty() {
+            q.fade_remaining = fade.max(1);
+        }
+        q.phase = 0.0;
+        q.prev = 0.0;
         self.level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
     }
 }

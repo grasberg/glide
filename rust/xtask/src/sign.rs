@@ -43,6 +43,7 @@ impl Signer {
         let tools = Path::new(&local).join(r"Microsoft\MicrosoftArtifactSigningClientTools");
         let dlib = files_in(&tools)
             .into_iter()
+            .rev()
             .find(|file| is_x64_dlib(file))
             .ok_or_else(|| {
                 format!(
@@ -69,15 +70,10 @@ impl Signer {
             .arg("/dmdf")
             .arg(&metadata)
             .args(files);
-        // The signing library runs `az` itself. Without the Azure CLI, `uvx` can fetch and run it.
+        // The signing library runs `az` itself. Never fetch an unpinned remote CLI into the
+        // production signing context — require `az` on PATH.
         if on_path(&["az.cmd", "az.exe"]).is_none() {
-            let uvx = find_uvx().ok_or("The Azure CLI (az) isn't on PATH, and uvx isn't either")?;
-            std::fs::write(temp.0.join("az.cmd"), az_shim(&uvx))
-                .map_err(|e| format!("Couldn't write az.cmd: {e}"))?;
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let dirs = std::iter::once(temp.0.clone()).chain(std::env::split_paths(&path));
-            let path = std::env::join_paths(dirs).map_err(|e| format!("Couldn't set PATH: {e}"))?;
-            signtool.env("PATH", path);
+            return Err("The Azure CLI (az) isn't on PATH. Install Azure CLI and run `az login` before signing.".into());
         }
         run("signtool", &mut signtool)?;
         files.iter().try_for_each(|file| self.verify(file))
@@ -118,18 +114,16 @@ fn is_x64_dlib(file: &Path) -> bool {
         && file.components().any(|part| part.as_os_str() == "x64")
 }
 
-fn find_uvx() -> Option<PathBuf> {
-    on_path(&["uvx.exe"]).or_else(|| {
-        let home = std::env::var_os("USERPROFILE")?;
-        Some(Path::new(&home).join(r".local\bin\uvx.exe")).filter(|file| file.is_file())
-    })
-}
-
-fn az_shim(uvx: &Path) -> String {
-    format!(
-        "@echo off\r\n\"{}\" --python 3.12 --from azure-cli az %*\r\n",
-        uvx.display()
-    )
+#[cfg(test)]
+fn az_shim(uvx: &Path) -> Result<String> {
+    let text = uvx.display().to_string();
+    if text.contains('"') || text.contains('\r') || text.contains('\n') {
+        return Err("uvx path contains disallowed characters for a batch shim".into());
+    }
+    let escaped = text.replace('%', "%%");
+    Ok(format!(
+        "@echo off\r\n\"{escaped}\" --python 3.12 --from azure-cli az %*\r\n"
+    ))
 }
 
 fn metadata_json() -> String {
@@ -206,9 +200,9 @@ Timestamp Verified by:
     }
 
     #[test]
-    fn the_shim_quotes_the_path() {
-        let shim = az_shim(Path::new(r"C:\Users\A B\uvx.exe"));
-        assert!(shim
-            .contains("\r\n\"C:\\Users\\A B\\uvx.exe\" --python 3.12 --from azure-cli az %*\r\n"));
+    fn the_shim_quotes_and_escapes_the_path() {
+        let shim = az_shim(Path::new(r"C:\Users\A%20B\uvx.exe")).unwrap();
+        assert!(shim.contains("\r\n\"C:\\Users\\A%%20B\\uvx.exe\" --python 3.12 --from azure-cli az %*\r\n"));
+        assert!(az_shim(Path::new("C:\\Bad\"Path\\uvx.exe")).is_err());
     }
 }

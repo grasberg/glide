@@ -207,12 +207,12 @@ pub fn mask_contrast(data: &mut [u8], w: usize, h: usize) {
     }
 
     let stride = w + 1;
-    let mut sum = vec![0u32; stride * (h + 1)];
+    let mut sum = vec![0u64; stride * (h + 1)];
     let mut gray = vec![0u8; w * h];
 
     // Pass 1: compute grayscale and build summed-area table.
     for y in 0..h {
-        let mut row_acc: u32 = 0;
+        let mut row_acc: u64 = 0;
         let row_pix = y * w;
         let prev_sum_row = y * stride;
         let curr_sum_row = (y + 1) * stride;
@@ -222,7 +222,7 @@ pub fn mask_contrast(data: &mut [u8], w: usize, h: usize) {
             let g =
                 ((data[k] as u32) + (data[k + 1] as u32) * 6 + (data[k + 2] as u32) * 3) / 10;
             gray[row_pix + x] = g as u8;
-            row_acc += g;
+            row_acc += u64::from(g);
             sum[curr_sum_row + x + 1] = sum[prev_sum_row + x + 1] + row_acc;
         }
     }
@@ -236,7 +236,7 @@ pub fn mask_contrast(data: &mut [u8], w: usize, h: usize) {
         let bottom = (y + RADIUS).min(h);
         let a = top * stride;
         let b = bottom * stride;
-        let dy = (bottom - top) as u32;
+        let dy = (bottom - top) as u64;
         let row_pix = y * w;
         let row_bytes = row_pix * 4;
 
@@ -249,9 +249,9 @@ pub fn mask_contrast(data: &mut [u8], w: usize, h: usize) {
             let fill = if g > 194 {
                 let left = x.saturating_sub(RADIUS);
                 let right = (x + RADIUS).min(w);
-                let box_sum = sum_b[right] - sum_b[left] - sum_a[right] + sum_a[left];
-                let area = ((right - left) as u32) * dy;
-                if box_sum < 165 * area && ((g - 33) as u32) * area > box_sum {
+                let box_sum = (sum_b[right] - sum_a[right]) - (sum_b[left] - sum_a[left]);
+                let area = ((right - left) as u64) * dy;
+                if box_sum < 165 * area && ((g - 33) as u64) * area > box_sum {
                     0u8
                 } else {
                     255u8

@@ -57,7 +57,7 @@ impl View {
     /// hundredths of a second.
     pub fn take(pc: &Desktop, in_use: usize, all: bool, window: u64) -> Option<Self> {
         let mons = pc.enum_monitors();
-        let last = mons.get(in_use).copied().unwrap_or(mons[0]);
+        let last = mons.get(in_use).or_else(|| mons.first()).copied()?;
         let others: Vec<MonitorRect> = mons.iter().filter(|mon| all && mon.index != last.index).copied().collect();
         let screens: Vec<Shown> = std::thread::scope(|at_once| {
             let looks: Vec<_> = others.iter().map(|mon| at_once.spawn(|| Shown::take(pc, *mon, window))).collect();
@@ -614,8 +614,9 @@ impl Memory {
     pub fn ai(&mut self, piece: &str, anew: bool) {
         match self.lines.back_mut() {
             Some(("You", words)) if !anew => {
-                if words.chars().count() < Self::LONGEST {
-                    words.push_str(piece);
+                let left = Self::LONGEST.saturating_sub(words.chars().count());
+                if left > 0 {
+                    words.extend(piece.chars().take(left));
                 }
             }
             _ => self.add("You", piece),
@@ -748,6 +749,8 @@ pub struct Live {
     /// How many written words are on their way, and when Google got the last ones.
     on_their_way: usize,
     arrived: Option<Instant>,
+    /// Incremented on each stop so stale `Arrived` events from before a stop are ignored.
+    stop_gen: u64,
     /// When the last words or answer that it has got left the PC, and it was the AI's turn. A
     /// picture that left after them comes too late for that turn, also when it takes long to send.
     got: Option<Instant>,
@@ -817,15 +820,12 @@ impl Live {
         memory: Memory,
         opening: Opening,
     ) -> (Self, mpsc::UnboundedReceiver<LiveServerEvent>) {
-        let mut prompt = build_system_prompt(cfg, &opening.screens);
-        if let Some(earlier) = memory.text() {
-            prompt.push_str("\n\nThis conversation has gone on for a while. Lately in it:\n");
-            prompt.push_str(&earlier);
-        }
+        let prompt = build_system_prompt(cfg, &opening.screens);
+        let history = memory.text();
         let sees_all = opening.screens.all_are_seen();
         let (tx, rx_in) = mpsc::unbounded_channel();
         let (tx_out, events) = mpsc::unbounded_channel();
-        google::start(key, Opening { voice: cfg.gemini_live_voice.clone(), prompt, ..opening }, rx_in, tx_out);
+        google::start(key, Opening { voice: cfg.gemini_live_voice.clone(), prompt, history, ..opening }, rx_in, tx_out);
         let now = Instant::now();
         let live = Self {
             tx,
@@ -862,6 +862,7 @@ impl Live {
             changed: false,
             on_their_way: 0,
             arrived: None,
+            stop_gen: 0,
             got: None,
             left: VecDeque::new(),
             replied: true,
@@ -910,7 +911,11 @@ impl Live {
         let new = view.new.clone();
         self.sees(view);
         if self.doing.is_some() {
-            self.must_look.extend(new);
+            for screen in new {
+                if !self.must_look.contains(&screen) {
+                    self.must_look.push(screen);
+                }
+            }
         }
     }
 
@@ -1018,7 +1023,9 @@ impl Live {
     /// Show this screen again, also when it looks the same. What the AI is writing now was still
     /// planned from the old pictures.
     pub fn must_look_at(&mut self, screen: usize) {
-        self.must_look.push(screen);
+        if !self.must_look.contains(&screen) {
+            self.must_look.push(screen);
+        }
     }
 
     /// Whether the AI may need a new picture for what someone has been saying since `began`.
@@ -1065,9 +1072,12 @@ impl Live {
         (self.request, self.begun) = (None, false);
         (self.doubt, self.held, self.told) = (None, None, None);
         self.rest = None;
+        self.owed.clear();
         self.held_back.clear();
         self.waits_no_more();
-        self.send(LiveClientInput::Forget { sound: wrote.is_some() });
+        self.stop_gen += 1;
+        let gen = self.stop_gen;
+        self.send(LiveClientInput::Forget { sound: wrote.is_some(), gen });
         (self.on_their_way, self.arrived) = (0, None);
         self.left.clear();
         // What it asked for before it could know doesn't count as going on all the same.
@@ -1103,11 +1113,11 @@ impl Live {
         self.answer(id, format!("Nothing was done. {}", Self::SAID_STOP));
         self.waits_no_more();
         let Some(stopped) = &mut self.stopped else { return true };
-        // Several that come together are only once.
+        // Several that come together are only once. Only advance `told` when counting a new attempt.
         if came > stopped.told + LastSteps::TO_READ {
             stopped.again += 1;
+            stopped.told = came;
         }
-        stopped.told = Instant::now();
         stopped.again < MOST
     }
 
@@ -1221,7 +1231,10 @@ impl Live {
     }
 
     /// Google has got words or an answer, with the picture that came with them.
-    pub fn has_arrived(&mut self, words: usize, now: Instant) {
+    pub fn has_arrived(&mut self, words: usize, now: Instant, gen: u64) {
+        if gen < self.stop_gen {
+            return;
+        }
         self.on_their_way = self.on_their_way.saturating_sub(words);
         if words > 0 {
             // Whatever it has said up to now was about something before them.
@@ -1243,7 +1256,9 @@ impl Live {
     pub fn answer_and_show(&mut self, id: String, result: String, view: Option<View>, part: Option<(usize, String)>) {
         let whole = self.gets(view);
         // Places are never counted in the enlarged part here.
-        self.must_look.extend(part.as_ref().map(|(screen, _)| *screen));
+        if let Some((screen, _)) = &part {
+            self.must_look_at(*screen);
+        }
         let says = |screen: usize| if self.sees_all { format!("[Glide] An enlarged part of screen {}:", screen + 1) } else { String::new() };
         let part = part.map(|(screen, jpeg)| Picture { screen, says: says(screen), jpeg });
         self.left.push_back(Instant::now());
@@ -1374,7 +1389,7 @@ impl Live {
     pub fn hears_nothing(&self, now: Instant, sound: Option<Instant>) -> bool {
         let at_work = self.request.is_some() || self.rounds > 0;
         let for_too_long = |since: Instant| match sound.filter(|ended| *ended > since) {
-            Some(ended) => now - ended > Self::NOTHING_AFTER_A_SOUND,
+            Some(ended) => now > (ended + Self::NOTHING_AFTER_A_SOUND).min(since + Self::NOTHING),
             None => now - since > Self::NOTHING,
         };
         at_work && self.is_idle() && self.waits_since.is_some_and(for_too_long)
@@ -1527,7 +1542,7 @@ mod tests {
         live.was_interrupted();
         let now = Instant::now();
         assert!(!live.turn_over(now));
-        live.has_arrived(0, now);
+        live.has_arrived(0, now, 0);
         assert!(!live.fell_silent(now + Duration::from_secs(8)), "it would be told to go on, and begin all over again");
         assert!(live.hears_nothing(now + Duration::from_secs(26), None), "but not for ever");
     }
@@ -1821,6 +1836,7 @@ mod tests {
             changed: false,
             on_their_way: 0,
             arrived: None,
+            stop_gen: 0,
             got: None,
             left: VecDeque::new(),
             replied: true,
@@ -2098,12 +2114,12 @@ mod tests {
         // Something was added while the AI answered, and that turn was cut off.
         let (mut live, _sent) = a_conversation();
         live.write("skriv ett mejl", None);
-        live.has_arrived(1, read);
+        live.has_arrived(1, read, 0);
         live.replies();
         live.write("till Johan", None);
         live.was_interrupted();
         assert!(!live.turn_over(now));
-        live.has_arrived(1, read);
+        live.has_arrived(1, read, 0);
         live.replies();
         assert!(live.turn_over(now));
 
@@ -2112,7 +2128,7 @@ mod tests {
         live.replies();
         assert!(!live.turn_over(now), "the words hadn't arrived");
         live.write("nu", None);
-        live.has_arrived(2, now);
+        live.has_arrived(2, now, 0);
         live.replies();
         assert!(!live.turn_over(now) && !live.fell_silent(now + Duration::from_secs(6)), "nor had it read them");
         live.arrived = Some(read);
@@ -2121,7 +2137,7 @@ mod tests {
 
         // The last of an older answer comes just after them, and then nothing.
         live.write("och en sak till", None);
-        live.has_arrived(1, now);
+        live.has_arrived(1, now, 0);
         live.replies();
         live.arrived = Some(read);
         assert!(!live.turn_over(now), "it hasn't said anything about them");
@@ -2129,7 +2145,7 @@ mod tests {
         // The AI says something while its steps are being done.
         let (mut live, _sent) = a_conversation();
         live.write("skriv ett mejl", None);
-        live.has_arrived(1, read);
+        live.has_arrived(1, read, 0);
         live.replies();
         live.waiting.push_back(call("a"));
         assert!(!live.turn_over(now));
@@ -2142,7 +2158,7 @@ mod tests {
         // Nothing at all came of it. Then it's asked once more, and only once.
         let (mut live, mut sent) = a_conversation();
         live.write("skriv ett mejl", None);
-        live.has_arrived(1, read);
+        live.has_arrived(1, read, 0);
         assert!(!live.turn_over(now) && !live.fell_silent(now + Duration::from_secs(4)));
         assert!(live.fell_silent(now + Duration::from_secs(6)));
         assert!(live.nudge(false, 1) && !live.nudge(false, 1));
@@ -2152,7 +2168,7 @@ mod tests {
         let (mut live, _sent) = a_conversation();
         live.write("skriv ett mejl", None);
         assert!(!live.hears_nothing(now + Duration::from_secs(60), None), "they haven't arrived yet");
-        live.has_arrived(1, now);
+        live.has_arrived(1, now, 0);
         live.arrived = Some(read);
         assert!(!live.hears_nothing(now + Duration::from_secs(20), None) && live.hears_nothing(now + Duration::from_secs(26), None));
         live.replies();
@@ -2169,7 +2185,7 @@ mod tests {
         let asked = || {
             let (mut live, sent) = a_conversation();
             live.write("when is it due", None);
-            live.has_arrived(1, now);
+            live.has_arrived(1, now, 0);
             // Long enough ago for the AI to have read it.
             live.arrived = Some(now - Duration::from_secs(1));
             (live, sent)
@@ -2192,7 +2208,7 @@ mod tests {
         let (mut live, mut sent) = a_conversation();
         (live.typed, live.request, live.rounds) = (false, None, 2);
         live.answer("a".into(), "Clicked".into());
-        live.has_arrived(0, now);
+        live.has_arrived(0, now, 0);
         assert!(!live.nudge(false, 1), "it has nothing to add");
         assert!(stops(&live) && live.nudge(true, 1) && !live.nudge(true, 1));
         assert!(matches!(sent.try_recv(), Ok(LiveClientInput::ToolResponse { .. })));
@@ -2201,7 +2217,7 @@ mod tests {
         let (mut live, _sent) = a_conversation();
         (live.typed, live.request, live.rounds) = (false, None, 2);
         live.answer("a".into(), "Clicked".into());
-        live.has_arrived(0, now);
+        live.has_arrived(0, now, 0);
         let soon_after = |ended: Instant, secs: u64| live.hears_nothing(ended + Duration::from_secs(secs), Some(ended));
         let ends = now + Duration::from_secs(1);
         assert!(!soon_after(ends, 7) && soon_after(ends, 9));
@@ -2277,13 +2293,13 @@ mod tests {
         live.brought_on.push("Nästa".into());
         live.person_spoke();
         assert!(live.brought_on.is_empty());
-        live.has_arrived(1, at(0));
+        live.has_arrived(1, at(0), 0);
         live.write("nej, till Johan", None);
         // There may be a picture with them, however long that takes to send.
         assert!(live.is_for_old_words(at(5000)));
-        live.has_arrived(0, at(5000));
+        live.has_arrived(0, at(5000), 0);
         assert!(live.is_for_old_words(at(5000)), "that was an answer to a call");
-        live.has_arrived(1, at(6000));
+        live.has_arrived(1, at(6000), 0);
         assert!(live.is_for_old_words(at(6200)));
         assert!(!live.is_for_old_words(at(6300)));
         // Someone talks to Glide, and then writes that it shouldn't after all.
@@ -2291,6 +2307,24 @@ mod tests {
         live.typed = false;
         live.write("nej, skicka det inte", None);
         assert!(live.is_for_old_words(at(0)));
+    }
+
+    #[test]
+    fn stale_arrived_after_stop_is_ignored() {
+        let (mut live, _sent) = a_conversation();
+        let now = Instant::now();
+        live.replies();
+        live.stops("stopp", 1, Some(now));
+        assert!(live.silenced);
+        live.write("ny fråga", None);
+        assert_eq!(live.on_their_way, 1);
+        live.has_arrived(1, now, 0);
+        assert!(live.silenced, "stale pre-stop Arrived must not un-silence");
+        assert_eq!(live.on_their_way, 1);
+        assert_eq!(live.left.len(), 1);
+        live.has_arrived(1, now, 1);
+        assert!(!live.silenced);
+        assert_eq!(live.on_their_way, 0);
     }
 
     #[test]
